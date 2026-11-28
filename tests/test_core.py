@@ -2204,7 +2204,21 @@ class YostarLocalTest(unittest.TestCase):
     SALT = "0123456789abcdef0123456789abcdef"
 
     def tearDown(self):
-        yostar._salt = None
+        yostar.configure()
+
+    def test_salt_from_custom_launcher_and_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = root / "AZUPRO_JP_Gamelauncher" / "AZUPRO_JP_Gamelauncher.exe"
+            resources = launcher.parent / "resources"
+            resources.mkdir(parents=True)
+            launcher.write_bytes(b"")
+            (resources / "app.asar").write_bytes(
+                b'junk\nsalt: "' + self.SALT.encode() + b'"\n')
+            yostar.configure(launcher=launcher, roots=["F:/custom-root"])
+            with mock.patch.object(detect, "find_installs", return_value=[]) as find:
+                self.assertEqual(yostar._salt_from_launcher(), self.SALT)
+            find.assert_called_once_with(["F:/custom-root"])
 
     def test_salt_from_launcher_asar(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2460,7 +2474,7 @@ class DetectMoreTest(unittest.TestCase):
             self.assertIsNone(installs[0].game_dir)
 
             manual = detect.from_path(launcher.parent)
-            self.assertEqual(manual.root, launcher.parent)
+            self.assertEqual(manual.root, launcher.parent.parent)
             self.assertEqual(manual.launcher_exe, launcher)
             manual = detect.from_path(base)
             self.assertEqual(manual.root, base)
@@ -2489,6 +2503,72 @@ class DetectMoreTest(unittest.TestCase):
             self.assertEqual(len(installs), 1)
             self.assertEqual(installs[0].launcher_exe, launcher)
             self.assertEqual(installs[0].kind, "yostar")
+
+    def test_registry_guid_uses_display_name_and_icon(self):
+        root_key = mock.MagicMock()
+        root_key.__enter__.return_value = root_key
+        items = {}
+
+        def open_key(_hive, name):
+            if name in detect.UNINSTALL_ROOTS:
+                return root_key
+            if name not in items:
+                item = mock.MagicMock()
+                item.__enter__.return_value = item
+                items[name] = item
+            return items[name]
+
+        def query_value(item, name):
+            key = next(key for key, value in items.items() if value is item)
+            if key != "{GUID}":
+                if name == "DisplayName":
+                    return "Unrelated", 1
+                raise AssertionError("无关项不应继续读取路径")
+            if name == "DisplayName":
+                return "Yostar AZUPRO_JP_Gamelauncher", 1
+            if name == "DisplayIcon":
+                return '"F:\\PlayStation\\AzurPromilia\\YostarGames\\AZUPRO_JP_Gamelauncher\\AZUPRO_JP_Gamelauncher.exe",0', 1
+            raise OSError(name)
+
+        fake = mock.MagicMock()
+        fake.HKEY_LOCAL_MACHINE = 1
+        fake.HKEY_CURRENT_USER = 2
+        fake.OpenKey.side_effect = open_key
+        fake.QueryInfoKey.return_value = (2, 0)
+        fake.EnumKey.side_effect = lambda _key, index: ("{GUID}", "Unrelated")[index]
+        fake.QueryValueEx.side_effect = query_value
+        expected = Path("F:/PlayStation/AzurPromilia/YostarGames/AZUPRO_JP_Gamelauncher")
+        with mock.patch.object(detect, "winreg", fake):
+            found = detect._registry_game_dirs()
+        self.assertTrue(found)
+        self.assertEqual(set(found), {expected})
+        self.assertIsNone(detect._registry_path("https://example.invalid/a.exe"))
+
+    def test_yostar_nested_custom_parent_and_sibling_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive = Path(tmp)
+            base = drive / "PlayStation" / "AzurPromilia"
+            launcher = (base / "YostarGames" / "AZUPRO_JP_Gamelauncher"
+                        / "AZUPRO_JP_Gamelauncher.exe")
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"")
+            game = base / "YostarGames" / "AZUPRO_JP"
+            (game / "AzurPromiliaJP_Data").mkdir(parents=True)
+
+            self.assertIn(base, detect._scan_roots(drive))
+            installs = detect._installs_in(base)
+            self.assertEqual(len(installs), 1)
+            self.assertEqual(installs[0].launcher_exe, launcher)
+            self.assertEqual(installs[0].game_dir, game)
+            self.assertEqual(detect.from_path(base).game_dir, game)
+            self.assertEqual(detect.from_path(launcher).game_dir, game)
+            with mock.patch.object(detect, "_registry_game_dirs", return_value=[]), \
+                 mock.patch.object(detect, "_manual_paths", return_value=[]), \
+                 mock.patch.object(detect.string, "ascii_uppercase", ""):
+                found = detect.find_installs([str(base)])
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].launcher_exe, launcher)
+            self.assertEqual(found[0].game_dir, game)
 
     def test_version_key_ordering(self):
         self.assertEqual(detect._version_key("1.2.3"), (1, 2, 3))
@@ -2708,6 +2788,7 @@ class QuickstartJpTest(unittest.TestCase):
         game = mock.patch.object(cli.preflight, "running_games", return_value=[])
         game.start()
         self.addCleanup(game.stop)
+        self.addCleanup(yostar.configure)
 
     def _setup(self, root: Path):
         base_dir = root / "cn" / "AzurPromilia_Game"
@@ -2756,6 +2837,32 @@ class QuickstartJpTest(unittest.TestCase):
             self.assertTrue((target_dir / "manifest.json").exists())
             self.assertTrue((target_dir / "game-launcher-config.json").exists())
             self.assertIn("校验方式不同", out.getvalue())
+
+    def test_quickstart_accepts_custom_jp_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _base, inst, ch, base_man, jp_man, crc = self._setup(root)
+            launcher = (root / "custom" / "YostarGames" / "AZUPRO_JP_Gamelauncher"
+                        / "AZUPRO_JP_Gamelauncher.exe")
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"")
+            target_dir = root / "jp" / "AZUPRO_JP"
+            argv = self._argv(root, target_dir) + ["--launcher", str(launcher)]
+            with mock.patch.object(cli.detect, "find_installs", return_value=[inst]), \
+                 mock.patch.object(cli.channels, "load", return_value=ch), \
+                 mock.patch.object(cli.manifest, "fetch", return_value=base_man), \
+                 mock.patch.object(cli.yostar, "fetch", return_value=jp_man), \
+                 mock.patch.object(cli.native, "find", return_value=Path("7za")), \
+                 mock.patch.object(native, "crc64_for",
+                                   side_effect=lambda b, rels, cache=None:
+                                   {r: int(crc) for r in rels}), \
+                 mock.patch.object(journal, "JOURNAL_DIR", root / "journal"), \
+                 mock.patch.object(journal, "BACKUP_DIR", root / "backup"), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                code = cli.main(argv)
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(yostar._launcher, launcher)
+            self.assertTrue((target_dir / "manifest.json").exists())
 
     def test_quickstart_jp_rejects_lowercase_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2821,6 +2928,20 @@ class CliDetectTest(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(["detect"]), 0)
         self.assertIn("渠道读取失败", out.getvalue())
+
+    def test_manifests_skip_yostar_channel_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jp = detect.Install(root=root / "jp",
+                                launcher_exe=root / "jp" / "AZUPRO_Gamelauncher.exe",
+                                kind="yostar")
+            with mock.patch.object(cli.detect, "find_installs", return_value=[jp]), \
+                 mock.patch.object(cli.channels, "load",
+                                   side_effect=AssertionError("日服不应读取渠道配置")), \
+                 mock.patch.object(cli.yostar, "fetch", return_value={"files": {}}), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(["manifests", "--out", str(root)]), 0)
+            self.assertNotIn("找不到 app_config.dat", out.getvalue())
 
     def test_region_hint_for_unknown_channel(self):
         unknown = channels.Channel("999", "X", "l", "g", secret="s")

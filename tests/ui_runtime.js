@@ -2,17 +2,24 @@ const assert = require("assert");
 const fs = require("fs");
 const vm = require("vm");
 
-const elements = new Proxy({}, {
-  get: (items, key) => items[key] || (items[key] = {
+function makeElement() {
+  return {
     disabled: false, hidden: true, textContent: "", innerHTML: "", value: "",
-    style: {}, dataset: {}, selectedOptions: [], scrollHeight: 0,
+    style: {}, dataset: {}, selectedOptions: [], scrollHeight: 0, options: [],
     classList: { add() {} }, addEventListener() {},
-  }),
+    appendChild(child) {
+      this.options.push(child);
+      if (!this.value) this.value = child.value || "";
+    },
+  };
+}
+const elements = new Proxy({}, {
+  get: (items, key) => items[key] || (items[key] = makeElement()),
 });
 const document = {
   querySelector: () => ({ content: "" }),
   getElementById: (id) => elements[id],
-  createElement: () => ({}),
+  createElement: () => makeElement(),
 };
 const requests = [];
 const fetch = (path, options) => {
@@ -68,6 +75,28 @@ async function main() {
   assert.strictEqual(elements.calc.textContent, "计算计划");
   assert.strictEqual(elements.planBadge.textContent, "计算失败");
   assert.strictEqual(elements.run.disabled, true);
+
+  vm.runInContext(`
+    state.base = "cn";
+    state.defaults = {};
+    state.installs = [
+      { key: "cn", label: "国服", root: "D:/cn", game: "D:/cn/game", installed: true, kind: "manjuu" },
+      { key: "jp", label: "日服", root: "F:/PlayStation/AzurPromilia/YostarGames/AZUPRO_JP_Gamelauncher", game: "", installed: false, kind: "yostar" },
+      { key: "global", label: "台服", root: "", game: "", installed: false, kind: "manjuu" },
+    ];
+  `, context);
+  elements.target.options = [];
+  elements.target.value = "";
+  context.renderTargets();
+  assert.strictEqual(elements.target.value, "jp");
+  assert.strictEqual(elements.calc.disabled, false);
+  assert.match(elements.target.options[0].textContent, /启动器已安装/);
+  assert.match(elements.targetHint.textContent, /尚未安装游戏/);
+
+  vm.runInContext(`state.target = "global";`, context);
+  context.updateTargetHint();
+  assert.strictEqual(elements.calc.disabled, true);
+  assert.match(elements.targetHint.textContent, /未检测到启动器/);
   console.log("UI runtime OK");
 }
 

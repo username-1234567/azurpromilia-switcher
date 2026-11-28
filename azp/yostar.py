@@ -31,6 +31,15 @@ FOLDER = "AZUPRO_JP"
 
 _SALT_RE = re.compile(rb"""salt\s*[:=]\s*["']([0-9A-Fa-f]{32})["']""")
 _salt: str | None = None
+_launcher: Path | None = None
+_extra_roots: list[str] = []
+
+
+def configure(launcher: str | Path | None = None, roots: list[str] | None = None) -> None:
+    global _launcher, _extra_roots, _salt
+    _launcher = Path(launcher) if launcher else None
+    _extra_roots = list(roots or [])
+    _salt = None
 
 # 日服与国服的根目录名不同，建链接时按这个映射找源文件
 PATH_MAP = (
@@ -48,10 +57,17 @@ def _salt_from_launcher() -> str | None:
     """从日服启动器的 asar 里读 `salt: "..."`，仓库里不存这个常量。"""
     from . import detect
 
+    installs = []
+    if _launcher:
+        try:
+            installs.append(detect.from_path(_launcher))
+        except (OSError, ValueError):
+            pass
     try:
-        installs = detect.find_installs()
+        installs.extend(detect.find_installs(_extra_roots) if _extra_roots
+                        else detect.find_installs())
     except Exception:  # noqa: BLE001
-        return None
+        pass
     for inst in installs:
         if inst.kind != "yostar":
             continue

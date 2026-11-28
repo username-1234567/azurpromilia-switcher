@@ -91,11 +91,11 @@ function renderCards() {
       : state.base === item.key;
     const card = document.createElement("article");
     card.className = "card" + (active ? " active" : "");
-    const status = item.installed ? "游戏已安装" : "未安装";
-    const installer = !item.installed && item.installer
+    const status = item.installed ? "游戏已安装" : item.root ? "启动器已安装" : "未安装";
+    const installer = !item.root && item.installer
       ? `<button class="ghost">打开启动器安装包</button>`
       : "";
-    const home = !item.installed && !item.installer && item.homepage
+    const home = !item.root && !item.installer && item.homepage
       ? `<button class="ghost">打开官网安装</button>`
       : "";
     const currentChannel = state.channel ? state.channel.current : null;
@@ -195,8 +195,8 @@ function renderTargets() {
     const option = document.createElement("option");
     option.value = item.key;
     option.textContent = item.installed
-      ? `${item.label}（已安装，只补缺失）`
-      : `${item.label}（需先安装启动器）`;
+      ? `${item.label}（游戏已安装）`
+      : item.root ? `${item.label}（启动器已安装）` : `${item.label}（需先安装启动器）`;
     select.appendChild(option);
   }
   if (!select.options.length) {
@@ -216,18 +216,19 @@ function renderTargets() {
 
 function updateTargetHint() {
   const dir = state.defaults[state.target] || "";
-  const installed = state.installs.find((x) => x.key === state.target);
+  const item = state.installs.find((x) => x.key === state.target);
   $("targetDir").placeholder = dir || "留空则使用源区同盘的默认目录";
-  if (installed && !installed.installed) {
-    $("targetHint").textContent =
-      `${installed.label}还没有安装启动器。先从官网下载安装，装完点「重新检测」。`;
+  if (!item || !item.root) {
+    $("targetHint").textContent = item
+      ? `${item.label}未检测到启动器，请先安装或手动添加。`
+      : "没有可用目标区。";
     $("calc").disabled = true;
     return;
   }
   $("calc").disabled = false;
-  $("targetHint").textContent = installed && installed.installed
-    ? `目标区已有客户端：${installed.game}。已有且大小一致的文件不会重新下载。`
-    : "目标区还没有游戏目录，将按源区复用文件，只下载差异部分。";
+  $("targetHint").textContent = item.installed
+    ? `目标区已有客户端：${item.game}。已有且大小一致的文件不会重新下载。`
+    : "启动器已安装，尚未安装游戏；将创建目录并复用源区文件。";
 }
 
 async function detect() {
@@ -246,9 +247,10 @@ async function detect() {
     renderTargets();
     renderMaintDirs();
     refreshRegions();
-    $("conn").textContent = `已找到 ${state.installs.length} 个客户端`;
+    const launchers = state.installs.filter((x) => x.root);
+    $("conn").textContent = `已找到 ${launchers.length} 个启动器`;
     $("conn").className = "badge ok";
-    log(`检测完成：${state.installs.map((x) => x.label).join("、") || "无"}`);
+    log(`检测完成：${launchers.map((x) => x.label).join("、") || "无"}`);
   } catch (err) {
     $("conn").textContent = "检测失败";
     $("conn").className = "badge fail";

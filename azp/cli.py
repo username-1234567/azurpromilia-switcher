@@ -239,6 +239,8 @@ def cmd_manifests(args) -> int:
     ok = 0
     seen: set[str] = set()
     for inst in detect.find_installs():
+        if inst.kind == "yostar":
+            continue
         try:
             ch = channels.load(inst.launcher_exe)
         except Exception as exc:  # noqa: BLE001
@@ -573,6 +575,7 @@ def cmd_quickstart(args) -> int:
     print("需要：至少一个区已装好当源；目标区可以是空目录，也可以已装好客户端")
     print("      目标区已有的同大小文件不重新下载，只补差异")
     out = Path(args.out)
+    yostar.configure(launcher=args.launcher, roots=args.root or [])
     prefs = _load_prefs(out)
     if prefs.get("base") and prefs.get("target"):
         last = f"上次：{_region_label(prefs['base'])} → {_region_label(prefs['target'])}"
@@ -589,9 +592,7 @@ def cmd_quickstart(args) -> int:
         except (OSError, FileNotFoundError, ValueError) as exc:
             print(f"  手动指定的启动器读不了：{exc}")
             return 1
-        if manual.kind == "yostar":
-            print("  这是日服启动器，日服不用指定；把 --target 设成 jp 就行。")
-            return 1
+
         if all(i.launcher_exe != manual.launcher_exe for i in installs):
             installs.append(manual)
     if not installs:

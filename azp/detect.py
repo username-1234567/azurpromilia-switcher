@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import string
 from dataclasses import dataclass, field
@@ -51,6 +52,25 @@ def looks_like_yostar(launcher_exe: Path) -> bool:
     return "azupro" in text or "yo-star" in text
 
 
+def _registry_path(raw: object) -> Path | None:
+    text = os.path.expandvars(str(raw or "")).strip()
+    if not text or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", text):
+        return None
+    quoted = re.search(r'"([^"]+)"', text)
+    if quoted:
+        text = quoted.group(1)
+    else:
+        executable = re.search(
+            r'(?:[A-Za-z]:[\\/]|\\\\).*?\.exe(?=\s|$)', text, re.IGNORECASE)
+        if executable:
+            text = executable.group(0)
+    text = text.strip().strip('"').rstrip(",")
+    if not re.match(r'^(?:[A-Za-z]:[\\/]|\\\\)', text):
+        return None
+    path = Path(text)
+    return path.parent if path.suffix.lower() == ".exe" else path
+
+
 def _registry_game_dirs() -> list[Path]:
     found: list[Path] = []
     if winreg is None:
@@ -65,14 +85,23 @@ def _registry_game_dirs() -> list[Path]:
                 for i in range(winreg.QueryInfoKey(key)[0]):
                     try:
                         name = winreg.EnumKey(key, i)
-                        if "azurpromilia" not in name.lower():
-                            continue
                         with winreg.OpenKey(key, name) as item:
-                            loc, _ = winreg.QueryValueEx(item, "InstallLocation")
+                            try:
+                                display, _ = winreg.QueryValueEx(item, "DisplayName")
+                            except OSError:
+                                display = ""
+                            if not any(hint in f"{name} {display}".lower() for hint in HINTS):
+                                continue
+                            for value in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                                try:
+                                    raw, _ = winreg.QueryValueEx(item, value)
+                                except OSError:
+                                    continue
+                                path = _registry_path(raw)
+                                if path:
+                                    found.append(path)
                     except OSError:
                         continue
-                    if loc:
-                        found.append(Path(str(loc)))
     return found
 
 
@@ -98,34 +127,51 @@ def _game_dirs_in(root: Path, kind: str = "manjuu") -> list[Path]:
     return sorted(out)
 
 
-def _installs_in(root: Path) -> list[Install]:
-    """root 下形如 <版本号>/launcher.exe（或 *Gamelauncher.exe）的启动器目录。"""
-    out = []
+def _game_dirs_for(root: Path, launcher_exe: Path, kind: str) -> list[Path]:
+    candidates = [root]
+    if kind == "yostar":
+        candidates.extend((launcher_exe.parent, launcher_exe.parent.parent,
+                           root / "YostarGames"))
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        for game in _game_dirs_in(candidate, kind):
+            resolved = game.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append(game)
+    return sorted(out)
+
+
+def _launchers_in(root: Path) -> list[Path]:
     if not root.is_dir():
+        return []
+    out = [root / "launcher.exe"] if (root / "launcher.exe").is_file() else []
+    out += sorted(p for p in root.glob("*amelauncher.exe") if p.is_file())
+    try:
+        children = [child for child in root.iterdir() if child.is_dir()]
+    except OSError:
         return out
-    direct = [root / "launcher.exe"] if (root / "launcher.exe").is_file() else []
-    direct += sorted(p for p in root.glob("*amelauncher.exe") if p.is_file())
-    for exe in direct:
+    for child in children:
+        exe = child / "launcher.exe"
+        if exe.is_file():
+            out.append(exe)
+        out += sorted(p for p in child.glob("*amelauncher.exe") if p.is_file())
+        try:
+            grandchildren = [item for item in child.iterdir() if item.is_dir()]
+        except OSError:
+            continue
+        for grandchild in grandchildren:
+            out += sorted(p for p in grandchild.glob("*amelauncher.exe") if p.is_file())
+    return out
+
+
+def _installs_in(root: Path) -> list[Install]:
+    out = []
+    for exe in _launchers_in(root):
         kind = "yostar" if looks_like_yostar(exe) else "manjuu"
         out.append(Install(root=root, launcher_exe=exe,
-                           game_dirs=_game_dirs_in(root, kind), kind=kind))
-    for child in root.iterdir():
-        if not child.is_dir():
-            continue
-        exe = child / "launcher.exe"
-        kind = "manjuu"
-        if not exe.exists():
-            candidates = sorted(p for p in child.glob("*amelauncher.exe") if p.is_file())
-            if not candidates:
-                continue
-            exe = candidates[0]
-            kind = "yostar"
-        try:
-            exe.relative_to(root)
-        except ValueError:
-            continue
-        out.append(Install(root=root, launcher_exe=exe,
-                           game_dirs=_game_dirs_in(root, kind), kind=kind))
+                           game_dirs=_game_dirs_for(root, exe, kind), kind=kind))
     return out
 
 
@@ -143,31 +189,21 @@ def from_path(raw: str | Path) -> Install:
         raise ValueError(f"不要指向盘符根：{p}，给安装根或 launcher.exe")
     if p.is_file():
         exe = p
-    elif (p / "launcher.exe").exists():
-        exe = p / "launcher.exe"
     else:
-        cands = [e for e in p.glob("*amelauncher.exe") if e.is_file()]
-        cands += [
-            c / "launcher.exe"
-            for c in p.iterdir()
-            if c.is_dir() and (c / "launcher.exe").exists()
-        ]
-        cands += [
-            e
-            for c in p.iterdir()
-            if c.is_dir()
-            for e in c.glob("*amelauncher.exe")
-            if e.is_file()
-        ]
+        cands = _launchers_in(p)
         if not cands:
             raise FileNotFoundError(f"{p} 下没有 launcher.exe 或 *Gamelauncher.exe")
         exe = max(cands, key=lambda e: _version_key(e.parent.name))
 
     kind = "yostar" if looks_like_yostar(exe) else "manjuu"
-    root = exe.parent.parent if _is_version_dir(exe.parent.name) else exe.parent
+    if kind == "yostar" and exe.parent.name.lower().endswith("gamelauncher"):
+        root = exe.parent.parent
+    else:
+        root = exe.parent.parent if _is_version_dir(exe.parent.name) else exe.parent
     if p.is_dir() and exe.parent != p and not _is_version_dir(exe.parent.name):
         root = p
-    return Install(root=root, launcher_exe=exe, game_dirs=_game_dirs_in(root, kind), kind=kind)
+    return Install(root=root, launcher_exe=exe,
+                   game_dirs=_game_dirs_for(root, exe, kind), kind=kind)
 
 
 def _install_root_of(path: Path) -> Path:
@@ -181,6 +217,7 @@ def _install_root_of(path: Path) -> Path:
 
 
 HINTS = ("azurpromilia", "azupro", "yostar")
+SCAN_PARENTS = ("program files", "program files (x86)", "playstation", "games", "game")
 
 
 def _scan_roots(base: Path) -> list[Path]:
@@ -198,7 +235,7 @@ def _scan_roots(base: Path) -> list[Path]:
         low = child.name.lower()
         if low.startswith(HINTS):
             out.append(child)
-        elif low in ("program files", "program files (x86)"):
+        elif low in SCAN_PARENTS:
             try:
                 for sub in child.iterdir():
                     if sub.is_dir() and sub.name.lower().startswith(HINTS):
