@@ -116,9 +116,9 @@ def serve(out: str = "out", port: int = 0, open_browser: bool = True) -> int:
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     update.start_auto()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/?token={TOKEN}"
-    print(f"界面地址：{url}")
-    print(f"清单与计划输出目录：{Path(out).resolve()}")
-    print("关闭浏览器不会结束服务；在本窗口按 Ctrl+C 停止。")
+    print(f"界面地址：{url}", flush=True)
+    print(f"清单与计划输出目录：{Path(out).resolve()}", flush=True)
+    print("关闭浏览器不会结束服务；在本窗口按 Ctrl+C 停止。", flush=True)
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

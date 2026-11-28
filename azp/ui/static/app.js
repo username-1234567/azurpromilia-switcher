@@ -1,5 +1,5 @@
 const TOKEN = document.querySelector('meta[name="azp-token"]').content;
-const state = { installs: [], base: "", target: "", defaults: {}, lastPlan: null, channel: null, jobId: "", jobKind: "", timer: null };
+const state = { installs: [], base: "", target: "", defaults: {}, lastPlan: null, planId: "", channel: null, jobId: "", jobKind: "", timer: null };
 
 const $ = (id) => document.getElementById(id);
 
@@ -100,7 +100,7 @@ function renderCards() {
       : "";
     const currentChannel = state.channel ? state.channel.current : null;
     const variants = (item.variants || []).map((v) => (
-      `<button class="seg${currentChannel === v.key ? " on" : ""}" data-key="${v.key}">${v.label}</button>`
+      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${v.key}" data-server="${v.server}">${v.label}</button>`
     )).join("");
     let channelHint = "";
     if (item.variants && item.variants.length && state.channel) {
@@ -123,6 +123,7 @@ function renderCards() {
       </div>`;
     card.querySelector(".card-foot button").addEventListener("click", () => {
       if (!item.installed) return;
+      invalidatePlan();
       state.base = item.key;
       renderCards();
       renderTargets();
@@ -136,7 +137,7 @@ function renderCards() {
       });
     }
     card.querySelectorAll(".seg").forEach((btn) => {
-      btn.addEventListener("click", () => switchChannel(btn.dataset.key));
+      btn.addEventListener("click", () => switchChannel(btn.dataset.server));
     });
     box.appendChild(card);
   }
@@ -207,6 +208,7 @@ function renderTargets() {
   state.target = select.value;
   updateTargetHint();
   select.onchange = () => {
+    invalidatePlan();
     state.target = select.value;
     updateTargetHint();
   };
@@ -290,6 +292,15 @@ function renderStats(stats) {
     </div>`).join("");
 }
 
+function invalidatePlan() {
+  if (!state.planId && !state.lastPlan) return;
+  state.planId = "";
+  state.lastPlan = null;
+  $("run").disabled = true;
+  $("planPanel").hidden = true;
+  $("envPanel").hidden = true;
+}
+
 function resetCalc() {
   $("calc").disabled = false;
   $("calc").textContent = "计算计划";
@@ -322,6 +333,7 @@ function showPlan(data) {
       <span class="env-detail">${escapeHtml(item.detail || item.status)}</span>
     </li>`).join("");
   state.lastPlan = data;
+  state.planId = data.plan_id || "";
   $("run").disabled = !data.env_ok;
   renderMaintDirs();
   $("maintDir").value = data.target.dir;
@@ -338,6 +350,7 @@ async function calc() {
     return;
   }
   state.lastPlan = null;
+  state.planId = "";
   state.jobKind = "plan";
   $("calc").disabled = true;
   $("calc").textContent = "计算中…";
@@ -369,8 +382,9 @@ async function calc() {
 
 async function runJob() {
   const p = state.lastPlan;
-  if (!p) {
-    log("先计算计划。");
+  const planId = state.planId;
+  if (!p || !planId) {
+    log("计划已失效，请重新计算。");
     return;
   }
   const lines = [
@@ -387,12 +401,8 @@ async function runJob() {
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "正在启动…";
   try {
-    const r = await call("/api/run", {
-      base: state.base,
-      target: $("target").value,
-      target_dir: $("targetDir").value.trim(),
-      out: "out",
-    });
+    const r = await call("/api/run", { plan_id: planId });
+    state.planId = "";
     state.jobId = r.id;
     log(`任务已启动：${r.id}`);
     pollJob();
@@ -416,7 +426,7 @@ async function pollJob() {
       state.timer = setTimeout(pollJob, 600);
       return;
     }
-    $("run").disabled = false;
+    $("run").disabled = !state.planId;
     $("cancel").disabled = true;
     ["btnNofadeInstall", "btnNofadeRestore", "btnVerify", "btnVerifyFull",
      "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
@@ -513,38 +523,68 @@ async function openInstaller(path) {
   }
 }
 
+function updateMaintBadge() {
+  const option = $("maintDir").selectedOptions[0];
+  const label = option ? option.dataset.label : "";
+  $("maintBadge").textContent = label || "未识别区服";
+  $("maintBadge").className = `badge ${option && option.dataset.key ? "ok" : "fail"}`;
+}
+
 function renderMaintDirs() {
   const select = $("maintDir");
-  const items = [];
+  const items = new Map();
   for (const item of state.installs) {
-    if (item.installed && item.game) items.push([item.game, `${item.label}  ${item.game}`]);
+    if (item.installed && item.game) {
+      items.set(item.game, { dir: item.game, key: item.key, base: "", label: item.label });
+    }
   }
   if (state.lastPlan && state.lastPlan.target.dir) {
-    items.push([state.lastPlan.target.dir, `目标区  ${state.lastPlan.target.dir}`]);
+    const p = state.lastPlan;
+    items.set(p.target.dir, {
+      dir: p.target.dir, key: p.target.key, base: p.base.game, label: `目标区 · ${p.target.label}`,
+    });
   }
   const current = select.value;
   select.innerHTML = "";
-  if (!items.length) {
+  if (!items.size) {
     const opt = document.createElement("option");
     opt.value = "";
     opt.textContent = "没有可用目录";
     select.appendChild(opt);
+    updateMaintBadge();
     return;
   }
-  for (const [value, text] of items) {
+  for (const item of items.values()) {
     const opt = document.createElement("option");
-    opt.value = value;
-    opt.textContent = text;
+    opt.value = item.dir;
+    opt.textContent = `${item.label}  ${item.dir}`;
+    opt.dataset.key = item.key || "";
+    opt.dataset.base = item.base || "";
+    opt.dataset.label = item.label;
     select.appendChild(opt);
   }
-  if (items.some(([value]) => value === current)) select.value = current;
-  select.onchange = () => { refreshJournals(); refreshNofadeState(); };
+  if (items.has(current)) select.value = current;
+  select.onchange = () => {
+    updateMaintBadge();
+    refreshJournals();
+    refreshNofadeState();
+  };
+  updateMaintBadge();
   refreshJournals();
   refreshNofadeState();
 }
 
 function maintTarget() {
   return $("maintDir").value || (state.lastPlan ? state.lastPlan.target.dir : "");
+}
+
+function maintContext() {
+  const option = $("maintDir").selectedOptions[0];
+  return {
+    dir: maintTarget(),
+    key: option ? option.dataset.key || "" : "",
+    base: option ? option.dataset.base || "" : "",
+  };
 }
 
 async function nofadeStatus() {
@@ -705,9 +745,15 @@ async function runJournalClean() {
 }
 
 async function runMaint(action, title, warning, extra) {
-  const dir = maintTarget();
+  const context = maintContext();
+  const dir = context.dir;
   if (!dir) {
     log("先指定维护目录。");
+    return;
+  }
+  if ((action === "repair" || action === "verify") && !context.key) {
+    $("maintHint").textContent = "无法识别这个目录的区服，请重新计算计划后再维护。";
+    log("维护已阻止：目录与区服未绑定。");
     return;
   }
   if (action.startsWith("nofade-")) {
@@ -742,14 +788,13 @@ async function runMaint(action, title, warning, extra) {
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "正在启动…";
-  const p = state.lastPlan;
   try {
     const r = await call("/api/run", {
       action,
       target: dir,
       out: "out",
-      base: p ? p.base.game : "",
-      key: p ? p.target.key : "",
+      base: context.base,
+      key: context.key,
       ...(extra || {}),
     });
     state.jobId = r.id;
@@ -765,6 +810,7 @@ $("refresh").addEventListener("click", detect);
 $("addLauncher").addEventListener("click", addLauncher);
 $("updateCheck").addEventListener("click", checkUpdate);
 $("calc").addEventListener("click", calc);
+$("targetDir").addEventListener("input", invalidatePlan);
 $("run").addEventListener("click", runJob);
 $("cancel").addEventListener("click", cancelJob);
 $("btnNofadeStatus").addEventListener("click", nofadeStatus);
@@ -799,18 +845,12 @@ $("btnJournalRollback").addEventListener("click", () => {
 $("btnRemove").addEventListener("click", () => runMaint(
   "remove", "删除客户端目录", "整个目录会移入回收站，不是彻底删除。"));
 $("btnManifests").addEventListener("click", runManifests);
-$("btnVerify").addEventListener("click", () => {
-  if (!state.lastPlan) { log("先计算计划。"); return; }
-  runMaint("verify", "抽检目录", "按清单抽样核对 20 个文件，不改动文件。", { full: false });
-});
-$("btnVerifyFull").addEventListener("click", () => {
-  if (!state.lastPlan) { log("先计算计划。"); return; }
-  runMaint("verify", "全量校验", "逐个核对清单里的所有文件，耗时较长。", { full: true });
-});
-$("btnRepairFull").addEventListener("click", () => {
-  if (!state.lastPlan) { log("先计算计划。"); return; }
-  runMaint("repair", "全量修复", "重新下载所有与清单不符的文件。", { full: true });
-});
+$("btnVerify").addEventListener("click", () => runMaint(
+  "verify", "抽检目录", "按清单抽样核对 20 个文件，不改动文件。", { full: false }));
+$("btnVerifyFull").addEventListener("click", () => runMaint(
+  "verify", "全量校验", "逐个核对清单里的所有文件，耗时较长。", { full: true }));
+$("btnRepairFull").addEventListener("click", () => runMaint(
+  "repair", "全量修复", "重新下载所有与清单不符的文件。", { full: true }));
 $("btnRemovePreview").addEventListener("click", () => runMaint(
   "remove", "预览删除", "只列出会删除的内容，不会真的删除。", { dry: true }));
 $("btnJournalClean").addEventListener("click", runJournalClean);

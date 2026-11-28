@@ -7,7 +7,7 @@ set "AZP_PYCRYPTODOME_VERSION=4.4.0"
 
 for /f "delims=" %%I in ('where python 2^>nul') do if not defined PYEXE set "PYEXE=%%I"
 if not defined PYEXE (
-    echo [错误] 找不到 python。请安装 Python 3.11+，安装时勾选 "Add python.exe to PATH"。
+    echo [错误] 找不到 python。请安装 Python 3.10+，安装时勾选 "Add python.exe to PATH"。
     pause
     exit /b 1
 )

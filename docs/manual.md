@@ -169,7 +169,7 @@ python -m azp remove --target "D:\AzurPromiliaGlobal\AzurPromilia_TC_game" --bas
 
 ## 故障处理
 
-撤销本次写入：`python -m azp rollback --target "<目录>"`。仅删除本次新建的文件并还原被覆盖的 `_index`，源区不受影响。
+撤销本次写入：`python -m azp rollback --target "<目录>"`。删除本工具新建的文件，并还原下载、修复、索引、补丁或渠道操作覆盖前的备份；已被其他程序后续修改的文件会保留，不再用旧备份覆盖。源区不受影响。
 
 修复损坏文件：`python -m azp repair --target "<目录>" --manifest out\<区服>\manifest.json --base "<源区>"`。源区存在同内容文件时重建链接，否则仅下载该文件；加 `--full` 执行全量校验。
 
@@ -189,7 +189,7 @@ python -m azp remove --target "D:\AzurPromiliaGlobal\AzurPromilia_TC_game" --bas
 
 ## 说明
 
-- 日服未经过实测，仅在国服与台服间测试过，理论上可行。若出现问题请提供 `out\plan_cn_to_jp.csv`、`out\plan_global_to_jp.csv`、`out\jp\manifest.json`、`out\jp\game-launcher-config.json` 及 `out/cache/crc64.json`，并提交 issue。
+- 日服问题反馈请提供 `out\plan_cn_to_jp.csv`、`out\plan_global_to_jp.csv`、`out\jp\manifest.json` 及 `out/cache/crc64.json`；请勿提交账号凭据或 token。
 - 大版本更新会替换共享文件并断开链接，重跑 `manifests --force`、`plan`、`link` 即可恢复，无需整包重装。
 - `plan --local` 按文件名与大小匹配本地额外文件，命中后校验内容。跨校验方式（国服 ↔ 日服）需加 `--base-dir`，按映射在源区逐个计算 CRC64。按内容全盘匹配尚未实现，预计可再节省约 1 GiB。
 - 仅支持 Windows。Manjuu 清单接口偶发缓慢，15 MB 清单可能耗时十几分钟，属 CDN 侧问题；日服接口通常数秒完成。
@@ -230,4 +230,4 @@ python -m azp nofade restore --target "C:\AzurPromilia\AzurPromilia_Game"
 python -m unittest discover -s tests -v
 ```
 
-当前 230 个用例，覆盖区服与清单解析、硬链接、断点续传（含 416 与忽略 Range 的服务端）、账本与回退、`quickstart` 全流程（含日服与选择记忆，基于假清单离线运行）、已装文件的就绪判定、反虚化补丁的保留规则、渠道切换以及各入口的越界路径防护。
+覆盖区服与清单解析、硬链接、断点续传、覆盖备份与回滚、计划快照、目录与维护区服校验、`quickstart` 全流程、补丁保留、渠道切换及各入口的越界路径防护。

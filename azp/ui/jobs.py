@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 
 from .. import fetch, indexfile, journal, link, nofade, preflight, remove, repair, yostar
-from . import backend, channels_swap
+from . import backend, channels_swap, plans
 
 
 class _LogWriter(io.TextIOBase):
@@ -102,13 +102,16 @@ def _stop_if_cancelled(job: Job) -> bool:
 def start(payload: dict) -> dict:
     global _CURRENT
     action = str(payload.get("action") or "switch")
-    if action in ("switch", "plan"):
+    if action == "plan":
         base = str(payload.get("base") or "")
         target = str(payload.get("target") or "")
         if not base or not target:
             raise ValueError("先选择源区和目标区")
         if base == target:
             raise ValueError("源区和目标区不能相同")
+    elif action == "switch":
+        if not payload.get("plan_id"):
+            raise ValueError("请先计算并确认计划")
     elif action != "journal-clean" and not payload.get("target"):
         raise ValueError("没有指定目标目录")
     with _LOCK:
@@ -172,13 +175,13 @@ def _execute_plan(job: Job, payload: dict) -> None:
 
 
 def _execute(job: Job, payload: dict) -> None:
-    out = Path(payload.get("out") or "out")
+    data = plans.take(str(payload.get("plan_id") or ""))
+    out = Path(data["out"])
     out.mkdir(parents=True, exist_ok=True)
     journal.JOURNAL_DIR = out / "journal"
     journal.BACKUP_DIR = out / "backup"
 
-    job.log("准备清单并计算计划")
-    data = backend.prepare(payload)
+    job.log("使用已确认的计划；目录、清单和文件列表不再重新生成")
     base_dir: Path = data["base_dir"]
     target_dir: Path = data["target_dir"]
     rows = data["rows"]
@@ -203,7 +206,9 @@ def _execute(job: Job, payload: dict) -> None:
     suffix = nofade.rel_path()
     if suffix and nofade.state(target_dir) == "patched":
         ignore.add(suffix)
-        job.log("目标区已装反虚化补丁，本次跳过该文件，不覆盖")
+        before = len(rows)
+        rows = [row for row in rows if not any(row["path"].endswith(item) for item in ignore)]
+        job.log(f"目标区已装反虚化补丁，本次跳过 {before - len(rows)} 个计划项，不覆盖")
     if nofade.state(base_dir) == "patched":
         job.log("源区已装反虚化补丁，硬链接会把它带到目标区")
 
@@ -228,7 +233,7 @@ def _execute(job: Job, payload: dict) -> None:
         return
 
     job.phase = "下载差异"
-    workers = int(payload.get("jobs") or 16)
+    workers = int(data["jobs"])
     result = fetch.run(rows, target_dir, workers=workers, journal=entry,
                        on_change=lambda s: _on_fetch(job, s))
     if result.failed:
@@ -263,11 +268,11 @@ def _execute(job: Job, payload: dict) -> None:
     from ..cli import _verify_dir
 
     cache = out / "cache" / "crc64.json"
-    sample = int(payload.get("sample") or 20)
+    sample = int(data["sample"])
     if not _verify_dir(target_man, target_dir, sample, cache, ignore):
         job.log("校验不一致，按清单修复")
         fixed = repair.run(target_dir, target_man, base=base_dir, workers=workers,
-                           sample=sample, cache=cache, ignore=ignore)
+                           sample=sample, cache=cache, ignore=ignore, journal=entry)
         if fixed["failed"]:
             raise RuntimeError(f"{len(fixed['failed'])} 个文件修复失败，可运行 repair --full")
         if not _verify_dir(target_man, target_dir, sample, cache, ignore):
@@ -332,7 +337,9 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         key = str(payload.get("key") or "")
         if not key:
             raise ValueError("缺少区服代号")
+        backend.validate_maintenance_key(target, key)
         manifest_data, _ = backend._manifest_for(key, out, bool(payload.get("force")))
+        entry = journal.Entry("repair", target)
         ignore: set[str] = set()
         suffix = nofade.rel_path()
         if suffix and nofade.state(target) == "patched":
@@ -345,6 +352,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             full=bool(payload.get("full")),
             cache=out / "cache" / "crc64.json",
             ignore=ignore,
+            journal=entry,
         )
         if fixed["failed"]:
             raise RuntimeError(f"{len(fixed['failed'])} 个文件修复失败，可运行 repair --full")
@@ -363,6 +371,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         key = str(payload.get("key") or "")
         if not key:
             raise ValueError("缺少区服代号")
+        backend.validate_maintenance_key(target, key)
         manifest_data, _ = backend._manifest_for(key, out, False)
         ignore: set[str] = set()
         suffix = nofade.rel_path()

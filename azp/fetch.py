@@ -98,8 +98,15 @@ class Connections:
                 pass
 
 
+def _backup_before_write(journal: Entry | None, dest: Path) -> None:
+    if journal is not None and dest.exists():
+        journal.backup(dest)
+        journal.save()
+
+
 def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str,
-                 kind: str = hashes.MD5, retries: int = 4) -> tuple[bool, str]:
+                 kind: str = hashes.MD5, retries: int = 4,
+                 journal: Entry | None = None) -> tuple[bool, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         try:
@@ -121,6 +128,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                 return False, f"服务端返回 {len(body)} 字节，清单写的是 0"
             if hashes.digest_bytes(b"", kind) != expect:
                 return False, f"{hashes.label(kind)} 不符"
+            _backup_before_write(journal, dest)
             dest.write_bytes(b"")
             return True, "ok"
         except Exception as exc:  # noqa: BLE001
@@ -140,6 +148,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
             offset = 0
         if part.exists() and offset == size:
             if _match(part, expect, kind):
+                _backup_before_write(journal, dest)
                 os.replace(part, dest)
                 return True, "ok"
             try:
@@ -179,6 +188,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                 part.unlink(missing_ok=True)
                 pool.drop(url)
                 continue
+            _backup_before_write(journal, dest)
             os.replace(part, dest)
             return True, "ok"
         except Exception as exc:  # noqa: BLE001
@@ -218,7 +228,7 @@ def run(rows: list[dict], target: Path, workers: int = 16,
                 dest = target / row["path"]
                 try:
                     ok, msg = download_one(pool, row["src_or_url"], dest, row["size"],
-                                           row["md5"], kind)
+                                           row["md5"], kind, journal=journal)
                 except Exception as exc:  # noqa: BLE001
                     ok, msg = False, f"{type(exc).__name__}: {exc}"
                 stats.add(row["size"], ok, row["path"], msg)
@@ -247,7 +257,7 @@ def run(rows: list[dict], target: Path, workers: int = 16,
             t.start()
         for t in threads:
             t.join()
-        if journal is not None and journal.created:
+        if journal is not None and (journal.created or journal.backups):
             journal.save()
     finally:
         stop.set()
@@ -256,7 +266,7 @@ def run(rows: list[dict], target: Path, workers: int = 16,
                 t.join()
         if tick.is_alive():
             tick.join()
-        if journal is not None and journal.created:
+        if journal is not None and (journal.created or journal.backups):
             journal.save()
     if errors:
         raise errors[0]

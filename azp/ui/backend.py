@@ -1,7 +1,6 @@
 """GUI 后端：把检测、清单、计划、环境检查包成可 JSON 序列化的结果。
 
-只做只读计算，不建链接、不下载、不写客户端目录；真正执行仍由 CLI 的流程负责，
-后续接入时复用同一批底层模块。
+计划计算只读，不建链接、不下载、不写客户端目录；执行由后台任务消费已确认的快照。
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from urllib.parse import urlparse
 
 from .. import channels, detect, journal, manifest, nofade, plan, preflight, regions, yostar
 from ..api import Api
-from . import channels_swap
+from . import channels_swap, plans
 
 
 def _install_rows() -> list[dict]:
@@ -67,15 +66,13 @@ def _group(key: str) -> str:
 
 
 def _game_dir(key: str) -> Path | None:
-    group = _group(key)
     for row in _install_rows():
-        if row["key"] == group and row["installed"]:
+        if row["key"] == key and row["installed"]:
             return Path(row["game"])
     return None
 
 
 def _api_for(key: str) -> Api | None:
-    group = _group(key)
     for inst in detect.find_installs():
         if inst.kind == "yostar":
             continue
@@ -83,9 +80,20 @@ def _api_for(key: str) -> Api | None:
             ch = channels.load(inst.launcher_exe)
         except Exception:  # noqa: BLE001
             continue
-        if regions.key_for(ch.app_id, ch.channel_code) == group:
+        if regions.key_for(ch.app_id, ch.channel_code) == key:
             return Api(ch)
     return None
+
+
+def validate_maintenance_key(target: Path, key: str) -> None:
+    if not key:
+        raise ValueError("无法识别维护目录的区服，请重新计算计划")
+    resolved = target.resolve()
+    for row in _install_rows():
+        if row["installed"] and row["game"] and Path(row["game"]).resolve() == resolved:
+            if row["key"] != key:
+                raise ValueError(f"目录属于 {row['label']}，不能使用 {key} 的清单")
+            return
 
 
 def _manifest_for(key: str, out: Path, force: bool) -> tuple[dict, list[str]]:
@@ -154,8 +162,8 @@ def _variants_for(key: str) -> list[dict]:
     if _group(key) != "cn":
         return []
     return [
-        {"key": "cn", "label": "官服"},
-        {"key": "bili", "label": "哔哩哔哩服"},
+        {"key": "cn", "server": "official", "label": "官服"},
+        {"key": "bili", "server": "bilibili", "label": "哔哩哔哩服"},
     ]
 
 
@@ -241,6 +249,8 @@ def prepare(payload: dict) -> dict:
         else:
             raise ValueError("目标区没有配置目录名，请手动填写目标目录")
 
+    plan.validate_dirs(base_dir, target_dir)
+
     notes: list[str] = []
     base_man, lines = _manifest_for(base_key, out, force)
     notes += lines
@@ -268,6 +278,9 @@ def prepare(payload: dict) -> dict:
         "stats": stats,
         "notes": notes,
         "reinstall": reinstall,
+        "out": out,
+        "jobs": int(payload.get("jobs") or 16),
+        "sample": int(payload.get("sample") or 20),
     }
 
 
@@ -293,7 +306,9 @@ def plan_preview(payload: dict) -> dict:
     if target_state == "patched":
         notes.append("目标区已装反虚化补丁，正式执行时默认保留，不会被官方文件覆盖")
 
+    plan_id = plans.put(p)
     return {
+        "plan_id": plan_id,
         "base": {"key": p["base_key"], "label": p["base_label"], "game": str(base_dir)},
         "target": {"key": p["target_key"], "label": p["target_label"], "dir": str(target_dir)},
         "target_exists": target_dir.exists(),

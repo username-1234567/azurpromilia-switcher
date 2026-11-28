@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import fetch, hashes, native, plan
+from .journal import Entry
 
 
 def _url(manifest: dict, info: dict) -> str:
@@ -117,7 +118,8 @@ def _base_has(base: Path | None, path: str, info: dict, kind: str, map_path) -> 
 
 def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 16,
         sample: int = 20, full: bool = False, dry: bool = False,
-        cache: Path | None = None, ignore: set[str] | None = None) -> dict:
+        cache: Path | None = None, ignore: set[str] | None = None,
+        journal: Entry | None = None) -> dict:
     files = manifest.get("files") or {}
     kind = hashes.kind_of(manifest)
     map_path, _prefixes = plan.path_mapper(manifest)
@@ -162,9 +164,15 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
         dst = target / path
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if journal is not None:
+                journal.backup(dst)
+                journal.save()
             dst.unlink(missing_ok=True)
             os.link(src, dst)
             linked += 1
+            if journal is not None:
+                journal.add_created(dst, files[path]["size"])
+                journal.save()
         except OSError as exc:
             link_failed.append((path, str(exc)))
 
@@ -176,8 +184,12 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
     def one(path: str) -> None:
         nonlocal done
         info = files[path]
-        ok, msg = fetch.download_one(pool, _url(manifest, info), target / path,
-                                     info["size"], info["md5"], kind)
+        dest = target / path
+        ok, msg = fetch.download_one(pool, _url(manifest, info), dest,
+                                     info["size"], info["md5"], kind, journal=journal)
+        if ok and msg == "ok" and journal is not None:
+            journal.add_created(dest, info["size"])
+            journal.save()
         with counter:  # done += 1 不是原子操作，多线程下会丢计数
             done += 1
             current = done

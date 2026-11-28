@@ -34,6 +34,15 @@ def _as_int(text: str) -> int | None:
         return None
 
 
+def validate_dirs(base_dir: Path, target_dir: Path) -> None:
+    base_resolved = base_dir.resolve()
+    target_resolved = target_dir.resolve()
+    if target_resolved == base_resolved:
+        raise ValueError("目标目录和源区是同一个")
+    if target_resolved.is_relative_to(base_resolved) or base_resolved.is_relative_to(target_resolved):
+        raise ValueError("目标目录和源区不能互相包含")
+
+
 def path_mapper(target: dict, base: dict | None = None):
     """目录名换算规则：把目标区的路径换成基区里的路径。
 

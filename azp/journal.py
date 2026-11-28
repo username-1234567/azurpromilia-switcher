@@ -3,7 +3,7 @@
 每次往目标目录写东西之前记一笔：新建了哪些文件、覆盖了哪些文件（覆盖前先备份到
 out/backup/）。出问题就用 `python -m azp rollback` 按账本撤销。
 
-能退的：本次新建的文件、本次覆盖掉的 `_index`。
+能退的：本次新建的文件、本次覆盖前已备份的文件。
 退不了的：被删掉的文件、被别的程序（比如启动器更新）改写的文件——那种情况只能靠
 启动器自带的「校验修复」重新下回来。
 """
@@ -136,6 +136,7 @@ def rollback(path: Path, dry: bool = False) -> tuple[int, int, int, list[str]]:
     removed = skipped = 0
     notes: list[str] = []
     parents: set[Path] = set()
+    protected: set[Path] = set()
 
     for item in reversed(data["created"]):
         file_path = Path(item["path"])
@@ -153,12 +154,14 @@ def rollback(path: Path, dry: bool = False) -> tuple[int, int, int, list[str]]:
             stat = file_path.stat()
         except OSError:
             continue
-        if item.get("size") and stat.st_size != item["size"]:
+        if "size" in item and stat.st_size != item["size"]:
             notes.append(f"大小已变，保留 {file_path.name}")
+            protected.add(resolved)
             skipped += 1
             continue
         if stat.st_mtime > cutoff:
             notes.append(f"操作之后被改过，保留 {file_path.name}")
+            protected.add(resolved)
             skipped += 1
             continue
         if not dry:
@@ -166,6 +169,7 @@ def rollback(path: Path, dry: bool = False) -> tuple[int, int, int, list[str]]:
                 file_path.unlink()
             except OSError as exc:
                 notes.append(f"删不掉 {file_path}: {exc}")
+                protected.add(resolved)
                 skipped += 1
                 continue
         removed += 1
@@ -185,6 +189,9 @@ def rollback(path: Path, dry: bool = False) -> tuple[int, int, int, list[str]]:
         if orig_resolved != root_resolved and root_resolved not in orig_resolved.parents:
             notes.append(f"备份目标不在目标目录内，跳过 {orig}")
             skipped += 1
+            continue
+        if orig_resolved in protected:
+            notes.append(f"目标文件已保留，不再覆盖旧备份 {orig.name}")
             continue
         if not saved.exists():
             notes.append(f"备份缺失 {saved}")

@@ -25,7 +25,7 @@ from azp import (
     update, yostar,
 )
 from azp.api import Api
-from azp.ui import backend, channels_swap, jobs
+from azp.ui import backend, channels_swap, jobs, plans
 
 NO_CONFIG = "_no_such_regions_.json"
 
@@ -179,6 +179,71 @@ class YostarTest(unittest.TestCase):
             yostar._vc({"a": "1", "b": "2"}),
             yostar._vc({"b": "2", "a": "1"}),
         )
+
+
+class GuiSafetyTest(unittest.TestCase):
+    def tearDown(self):
+        plans.clear()
+
+    def test_validate_dirs_rejects_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            for target in (base, base / "child", root):
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    plan.validate_dirs(base, target)
+            plan.validate_dirs(base, root / "sibling")
+
+    def test_prepare_rejects_overlap_before_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for") as fetch_manifest:
+                with self.assertRaisesRegex(ValueError, "互相包含"):
+                    backend.prepare({"base": "cn", "target": "global",
+                                     "target_dir": str(base / "child")})
+            fetch_manifest.assert_not_called()
+
+    def test_channel_variants_keep_region_and_server_keys(self):
+        variants = backend._variants_for("cn")
+        self.assertEqual([item["key"] for item in variants], ["cn", "bili"])
+        self.assertEqual([item["server"] for item in variants], ["official", "bilibili"])
+
+    def test_plan_is_single_use_and_replaced_by_new_plan(self):
+        first = plans.put({"value": 1})
+        second = plans.put({"value": 2})
+        with self.assertRaises(ValueError):
+            plans.take(first)
+        self.assertEqual(plans.take(second)["value"], 2)
+        with self.assertRaises(ValueError):
+            plans.take(second)
+
+    def test_maintenance_rejects_region_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "cn"
+            rows = [{"installed": True, "game": str(target), "key": "cn", "label": "国服"}]
+            with mock.patch.object(backend, "_install_rows", return_value=rows):
+                backend.validate_maintenance_key(target, "cn")
+                with self.assertRaisesRegex(ValueError, "不能使用 global"):
+                    backend.validate_maintenance_key(target, "global")
+                with self.assertRaisesRegex(ValueError, "无法识别"):
+                    backend.validate_maintenance_key(target, "")
+
+    def test_execute_uses_snapshot_without_preparing_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = {
+                "out": root / "out", "base_dir": root / "base",
+                "target_dir": root / "target", "rows": [], "stats": plan.PlanStats(),
+                "target_man": {}, "target_key": "global", "reinstall": False,
+                "jobs": 1, "sample": 0,
+            }
+            with mock.patch.object(jobs.plans, "take", return_value=data), \
+                 mock.patch.object(jobs.backend, "prepare") as prepare_again, \
+                 mock.patch.object(jobs.preflight, "run", return_value=(False, [])):
+                with self.assertRaisesRegex(RuntimeError, "环境检查"):
+                    jobs._execute(jobs.Job(), {"plan_id": "confirmed"})
+            prepare_again.assert_not_called()
 
 
 class JobFeedbackTest(unittest.TestCase):
@@ -771,6 +836,24 @@ class JournalRollbackTest(unittest.TestCase):
             self.assertTrue(any("不在目标目录内" in n for n in notes))
             self.assertTrue(any("大小已变" in n for n in notes))
 
+    def test_rollback_does_not_overwrite_externally_changed_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            changed = target / "changed.bin"
+            changed.write_bytes(b"external")
+            saved = root / "saved.bin"
+            saved.write_bytes(b"old")
+            path = self._write_entry(
+                root, target, [{"path": str(changed), "size": 3}],
+                [{"orig": str(changed), "saved": str(saved)}],
+            )
+            removed, restored, skipped, notes = journal.rollback(path)
+            self.assertEqual((removed, restored, skipped), (0, 0, 1))
+            self.assertEqual(changed.read_bytes(), b"external")
+            self.assertTrue(any("不再覆盖旧备份" in note for note in notes))
+
     def test_rollback_dry_run_touches_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -973,6 +1056,28 @@ class RepairScanTest(unittest.TestCase):
             dl.assert_not_called()  # 源区有同内容文件就不该走下载
             self.assertEqual((target / "a.bin").read_bytes(), b"abc")
 
+    def test_repair_overwrite_can_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            target = root / "target"
+            base.mkdir()
+            target.mkdir()
+            (base / "a.bin").write_bytes(b"abc")
+            (target / "a.bin").write_bytes(b"bad")
+            man = {"files": {"a.bin": {"size": 3,
+                   "md5": "900150983cd24fb0d6963f7d28e17f72", "url": "a"}}}
+            entry = journal.Entry("repair", target)
+            with mock.patch.object(journal, "JOURNAL_DIR", root / "journal"), \
+                 mock.patch.object(journal, "BACKUP_DIR", root / "backup"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                stats = repair.run(target, man, base=base, full=True, journal=entry)
+                self.assertEqual(stats["linked"], 1)
+                self.assertEqual((target / "a.bin").read_bytes(), b"abc")
+                journal.rollback(entry.save())
+            self.assertEqual((target / "a.bin").read_bytes(), b"bad")
+            self.assertEqual((base / "a.bin").read_bytes(), b"abc")
+
     def test_repair_nothing_to_do(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1092,6 +1197,29 @@ class FetchDownloadTest(unittest.TestCase):
                 ok, msg = fetch.download_one(pool, "https://x/a", dest, 99, self.MD5, retries=1)
             self.assertFalse(ok)
             self.assertIn("大小不符", msg)
+
+    def test_overwrite_backup_roundtrip(self):
+        for payload in (self.PAYLOAD, b""):
+            with self.subTest(size=len(payload)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / "target"
+                target.mkdir()
+                dest = target / "a.bin"
+                dest.write_bytes(b"old")
+                entry = journal.Entry("fetch", target)
+                row = {"action": "download", "size": len(payload),
+                       "md5": hashlib.md5(payload).hexdigest(), "path": "a.bin",
+                       "src_or_url": "https://x/a", "hash_kind": "md5"}
+                with mock.patch.object(journal, "JOURNAL_DIR", root / "journal"), \
+                     mock.patch.object(journal, "BACKUP_DIR", root / "backup"), \
+                     mock.patch.object(fetch, "Connections", return_value=_FakePool(payload)):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        fetch.run([row], target, workers=1, journal=entry)
+                    self.assertEqual(dest.read_bytes(), payload)
+                    self.assertEqual(len(entry.backups), 1)
+                    book = entry.save()
+                    journal.rollback(book)
+                self.assertEqual(dest.read_bytes(), b"old")
 
     def test_run_without_downloads(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -2716,7 +2844,9 @@ class CliRepairCommandTest(unittest.TestCase):
             (base / "a.bin").write_bytes(b"abc")
             target = root / "target"
             target.mkdir()
-            with contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch.object(journal, "JOURNAL_DIR", root / "journal"), \
+                 mock.patch.object(journal, "BACKUP_DIR", root / "backup"), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(cli.main(["repair", "--target", str(target),
                                            "--manifest", str(self._manifest(root)),
                                            "--base", str(base), "--sample", "0"]), 0)

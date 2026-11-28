@@ -220,6 +220,7 @@ h2::before {
 }
 
 .seg {
+  min-height: 0;
   padding: 4px 12px;
   border: 0;
   border-radius: 999px;
@@ -254,6 +255,7 @@ h2::before {
 
 button {
   font: inherit;
+  min-height: 40px;
   cursor: pointer;
   border-radius: 10px;
   border: 1px solid var(--line);
@@ -528,9 +530,90 @@ details.advanced .actions { margin-top: 4px; }
   font-weight: 600;
 }
 
+.target-form {
+  display: grid;
+  grid-template-columns: minmax(160px, 0.7fr) minmax(300px, 1.8fr) auto;
+  gap: 12px;
+}
+
+.target-form label,
+.target-form label.grow {
+  min-width: 0;
+}
+
+.target-form select,
+.target-form input {
+  width: 100%;
+  min-width: 0;
+}
+
+.target-form .primary {
+  min-width: 120px;
+  padding-inline: 22px;
+}
+
+details.launcher-details {
+  margin-top: 0;
+  padding: 14px 16px;
+}
+
+details.launcher-details[open] {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.launcher-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.launcher-form label.grow,
+.launcher-form input {
+  min-width: 0;
+  width: 100%;
+}
+
+#maintPanel .form + .form {
+  margin-top: 14px;
+}
+
+.panel details.region-details {
+  margin-top: 16px;
+}
+
+.panel details.region-details > summary {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.advanced .actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+.advanced .actions .ghost {
+  width: 100%;
+}
+
+@media (max-width: 900px) {
+  .target-form {
+    grid-template-columns: minmax(150px, 0.7fr) minmax(0, 1.8fr);
+  }
+
+  .target-form .primary {
+    grid-column: 1 / -1;
+  }
+}
+
 @media (max-width: 640px) {
   .topbar, main { padding-left: 16px; padding-right: 16px; }
   .topbar { flex-direction: column; align-items: flex-start; gap: 12px; }
   .panel { padding: 18px; }
+  .target-form, .launcher-form { grid-template-columns: 1fr; }
+  .target-form .primary, .launcher-form .ghost { width: 100%; }
+  .advanced .actions { grid-template-columns: 1fr 1fr; }
   .footer { padding-left: 16px; padding-right: 16px; }
 }

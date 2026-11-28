@@ -26,31 +26,31 @@
         <button class="ghost" id="refresh">重新检测</button>
       </div>
       <div class="cards" id="cards"></div>
-      <details class="advanced">
-        <summary>启动器装在其他位置</summary>
-        <div class="form">
-          <label class="grow">
-            <span>启动器 exe 或安装目录</span>
-            <input id="launcherPath" placeholder="例如 D:\Tools\YostarGames\AZUPRO_JP_Gamelauncher">
-          </label>
-          <button class="ghost" id="addLauncher">添加并检测</button>
-        </div>
-        <p class="hint">路径仅保存在本机 out/launchers.json，下次启动仍会使用。</p>
-      </details>
     </section>
+
+    <details class="advanced launcher-details">
+      <summary>启动器装在其他位置</summary>
+      <div class="form launcher-form">
+        <label class="grow">
+          <span>启动器路径</span>
+          <input id="launcherPath" placeholder="启动器 exe 或安装目录">
+        </label>
+        <button class="ghost" id="addLauncher">添加</button>
+      </div>
+    </details>
 
     <section class="panel">
       <div class="panel-head">
         <h2>2. 选择目标区与目录</h2>
       </div>
-      <div class="form">
+      <div class="form target-form">
         <label>
           <span>目标区</span>
           <select id="target"></select>
         </label>
         <label class="grow">
           <span>目标目录</span>
-          <input id="targetDir" placeholder="留空则使用源区同盘的默认目录">
+          <input id="targetDir" placeholder="留空使用默认目录">
         </label>
         <button class="primary" id="calc">计算计划</button>
       </div>
@@ -96,21 +96,22 @@
         <button class="ghost" id="btnNofadeStatus">补丁状态</button>
         <button class="ghost" id="btnRepair">按清单修复</button>
       </div>
-      <p class="hint">反虚化仅支持国服客户端（AzurPromilia_Game），台服与日服不适用。</p>
       <div class="form">
         <label class="grow">
-          <span>账本（本工具的写入记录）</span>
+          <span>写入账本</span>
           <select id="journalList"></select>
         </label>
         <button class="ghost" id="btnJournalPreview">预览回滚</button>
         <button class="ghost" id="btnJournalRollback">回滚选中</button>
         <button class="ghost" id="btnJournalRefresh">刷新账本</button>
       </div>
-      <p class="hint" id="journalHint">账本只撤销本工具新建或覆盖的文件；你自己改动或删除的请用「按清单修复」。</p>
+      <p class="hint" id="journalHint">仅回滚本工具的写入；外部改动请用「按清单修复」。</p>
 
       <p class="hint" id="maintHint"></p>
-      <p class="hint">识别的区服</p>
-      <ul class="env" id="regionList"></ul>
+      <details class="advanced region-details">
+        <summary>区服信息</summary>
+        <ul class="env" id="regionList"></ul>
+      </details>
     </section>
 
     <section class="panel" id="advancedPanel">
@@ -129,7 +130,7 @@
           <button class="ghost" id="btnManifests">重抓清单</button>
           <button class="ghost" id="btnChannelExtract">提取当前渠道源</button>
         </div>
-        <p class="hint">校验、全量修复、删除、反虚化都会直接操作客户端目录，确认后再执行。</p>
+
       </details>
     </section>
 

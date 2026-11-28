@@ -491,6 +491,7 @@ def cmd_remove(args) -> int:
 def cmd_repair(args) -> int:
     target = Path(args.target)
     data = json.loads(Path(args.manifest).read_text("utf-8"))
+    entry = None if args.dry_run else journal.Entry("repair", target)
     stats = repair.run(
         target,
         data,
@@ -500,6 +501,7 @@ def cmd_repair(args) -> int:
         full=args.full,
         dry=args.dry_run,
         cache=Path("out") / "cache" / "crc64.json",
+        journal=entry,
     )
     return 0 if not stats["failed"] else 2
 
@@ -756,16 +758,9 @@ def cmd_quickstart(args) -> int:
         print(f"  清单要求目录名 {real_folder}，当前是 {target_dir.name}，否则启动器找不到")
         return 1
     try:
-        target_root = target_dir.resolve()
-        base_root = base_dir.resolve()
-    except OSError:
-        target_root = target_dir
-        base_root = base_dir
-    if target_root == base_root:
-        print("  目标目录和源区是同一个，换一个")
-        return 1
-    if target_root.is_relative_to(base_root) or base_root.is_relative_to(target_root):
-        print("  目标目录和源区不能互相包含")
+        plan.validate_dirs(base_dir, target_dir)
+    except ValueError as exc:
+        print(f"  {exc}")
         return 1
     print(f"\n目标目录：{target_dir}")
     if target_dir.exists() and not target_dir.is_dir():
@@ -877,7 +872,7 @@ def cmd_quickstart(args) -> int:
             print("\n  对不上的文件按清单修一遍")
             fixed = repair.run(
                 target_dir, target_man, base=base_dir, workers=args.jobs, sample=args.sample,
-                cache=cache, ignore=ignore,
+                cache=cache, ignore=ignore, journal=entry,
             )
             if fixed["failed"]:
                 print(f"  还有 {len(fixed['failed'])} 个修不好，先别进游戏；"

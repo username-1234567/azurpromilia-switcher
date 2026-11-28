@@ -2,7 +2,10 @@ name: build-exe
 
 "on":
   workflow_dispatch:
+  pull_request:
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
@@ -28,6 +31,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "pyinstaller==6.22.3" "pycryptodome==4.4.0"
 
+      - name: Run tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+          node --check azp/ui/static/app.js
+          node tests/ui_runtime.js
+
       - name: Build one-file exe
         shell: pwsh
         run: |
@@ -41,6 +51,7 @@ jobs:
             --hidden-import azp.ui.backend `
             --hidden-import azp.ui.jobs `
             --hidden-import azp.ui.channels_swap `
+            --hidden-import azp.ui.plans `
             run.py
 
       - name: Smoke test
@@ -48,6 +59,7 @@ jobs:
         run: |
           if (-not (Test-Path ".\dist\azp.exe")) { throw "dist\azp.exe 未生成" }
           .\dist\azp.exe --version
+          python tests/gui_smoke.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -61,3 +73,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/azp.exe
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: docs/release-notes.md

@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import argparse
+import json
+import queue
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+def _start_url(process: subprocess.Popen, lines: queue.Queue, output: list[str]) -> str:
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        try:
+            line = lines.get(timeout=0.25)
+        except queue.Empty:
+            if process.poll() is not None:
+                break
+            continue
+        if "界面地址：" in line:
+            return line.split("界面地址：", 1)[1].strip()
+    raise RuntimeError("GUI 未能启动：\n" + "".join(output))
+
+
+def run(source: bool, exe: str) -> None:
+    root = Path(__file__).resolve().parents[1]
+    command = [sys.executable, "-m", "azp"] if source else [str((root / exe).resolve())]
+    command += ["gui", "--no-browser", "--port", "0"]
+    process = subprocess.Popen(
+        command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    lines: queue.Queue = queue.Queue()
+    output: list[str] = []
+
+    def read_output() -> None:
+        for line in process.stdout:
+            output.append(line)
+            lines.put(line)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    try:
+        url = _start_url(process, lines, output)
+        parsed = urllib.parse.urlparse(url)
+        token = urllib.parse.parse_qs(parsed.query)["token"][0]
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        with urllib.request.urlopen(url, timeout=10) as response:
+            html = response.read().decode("utf-8")
+        if response.status != 200 or 'id="updateCheck"' not in html:
+            raise AssertionError("主页或更新按钮缺失")
+        with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
+            script = response.read().decode("utf-8")
+        if response.status != 200 or "function showPlanError" not in script \
+                or "function maintContext" not in script:
+            raise AssertionError("前端脚本缺少关键功能")
+        with urllib.request.urlopen(base + "/static/style.css", timeout=10) as response:
+            if response.status != 200 or not response.read():
+                raise AssertionError("样式文件为空")
+        request = urllib.request.Request(
+            base + "/api/update-status", data=b"{}",
+            headers={"Content-Type": "application/json", "X-Azp-Token": token},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not data.get("ok") or "status" not in data:
+            raise AssertionError("更新状态接口不可用")
+        print("GUI smoke OK")
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        reader.join(timeout=1)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", action="store_true")
+    parser.add_argument("--exe", default="dist/azp.exe")
+    args = parser.parse_args()
+    run(args.source, args.exe)

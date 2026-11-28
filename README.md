@@ -6,7 +6,7 @@
 
 ## 三步开始
 
-1. 安装 Python 3.11+，安装时勾选 **Add python.exe to PATH**
+1. 安装 Python 3.10+，安装时勾选 **Add python.exe to PATH**
 2. 双击项目目录下的 `start-gui.cmd`
 3. 浏览器打开后：选源区 → 选目标区 → 计算计划 → 开始执行
 

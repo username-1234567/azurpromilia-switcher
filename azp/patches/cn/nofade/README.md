@@ -16,7 +16,7 @@
 | 补丁 MD5 | `3c884b36b9a26061c107feb2a4603743` |
 | 大小 | 4,744,175 字节 |
 
-用法见仓库根 `README.md` 的「风险功能」一节：
+用法见 `docs/manual.md` 的「风险功能：反虚化」一节：
 
 ```bat
 python -m azp nofade status  --target "C:\AzurPromilia\AzurPromilia_Game"
