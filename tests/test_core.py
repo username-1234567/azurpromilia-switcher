@@ -2544,6 +2544,52 @@ class DetectMoreTest(unittest.TestCase):
         self.assertEqual(set(found), {expected})
         self.assertIsNone(detect._registry_path("https://example.invalid/a.exe"))
 
+    @unittest.skipUnless(os.name == "nt", "注册表安装路径必须是 Windows 绝对路径")
+    def test_registered_manjuu_game_separate_from_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = root / "Launcher" / "1.0.2.2" / "launcher.exe"
+            launcher.parent.mkdir(parents=True)
+            launcher.touch()
+            game = root / "Games" / "AzurPromilia_Game"
+            (game / "AzurPromilia_Data").mkdir(parents=True)
+            adjacent = launcher.parent.parent / "AzurPromilia_Game"
+            (adjacent / "AzurPromilia_Data").mkdir(parents=True)
+            other = root / "OtherLauncher" / "1.0.2.2" / "launcher.exe"
+            other.parent.mkdir(parents=True)
+            other.touch()
+
+            uninstall_name = "AzurPromilia_35_C000"
+            registry_values = {
+                (uninstall_name, "DisplayName"): "蓝色星原：旅谣",
+                (uninstall_name, "InstallLocation"): str(launcher.parent.parent),
+                (uninstall_name, "DisplayIcon"): str(launcher),
+                (r"Software\AzurPromilia\35_C000", "Path"): str(game),
+            }
+
+            def registry_value(key, name):
+                try:
+                    return registry_values[key, name], 1
+                except KeyError:
+                    raise OSError(name)
+
+            registry = mock.Mock()
+            registry.OpenKey.side_effect = lambda parent, key: contextlib.nullcontext(key)
+            registry.QueryInfoKey.return_value = (1, 0, 0)
+            registry.EnumKey.return_value = uninstall_name
+            registry.QueryValueEx.side_effect = registry_value
+            with mock.patch.object(detect, "winreg", registry), \
+                 mock.patch.object(detect, "_manual_paths", return_value=[]), \
+                 mock.patch.object(detect.string, "ascii_uppercase", ""):
+                installs = detect.find_installs()
+                self.assertEqual([(i.launcher_exe, i.game_dir) for i in installs],
+                                 [(launcher, game)])
+                self.assertEqual(detect.from_path(launcher).game_dir, game)
+                self.assertEqual(detect.from_path(launcher.parent.parent).game_dir, game)
+                self.assertIsNone(detect.from_path(other).game_dir)
+                (game / "AzurPromilia_Data").rmdir()
+                self.assertEqual(detect.from_path(launcher).game_dir, adjacent)
+
     def test_yostar_nested_custom_parent_and_sibling_game(self):
         with tempfile.TemporaryDirectory() as tmp:
             drive = Path(tmp)
