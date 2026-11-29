@@ -1,0 +1,361 @@
+"""定位本机已安装的启动器与游戏目录。
+
+优先读注册表中的启动器位置与对应渠道的游戏路径，再回退到常见盘符扫描。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import string
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import winreg  # type: ignore
+except ImportError:  # 非 Windows 平台仅支持手动 --launcher 指定
+    winreg = None
+
+UNINSTALL_ROOTS = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+)
+MANUAL_FILE = Path("out") / "launchers.json"
+
+
+@dataclass
+class Install:
+    root: Path
+    launcher_exe: Path
+    game_dirs: list[Path] = field(default_factory=list)
+    kind: str = "manjuu"  # manjuu / yostar
+
+    @property
+    def version(self) -> str:
+        return self.launcher_exe.parent.name
+
+    @property
+    def game_dir(self) -> Path | None:
+        return self.game_dirs[0] if self.game_dirs else None
+
+
+def looks_like_yostar(launcher_exe: Path) -> bool:
+    """日服启动器是 Electron 套壳，没有 app_config.dat，靠特征文件认。"""
+    if "azupro" in launcher_exe.name.lower():
+        return True
+    upd = launcher_exe.parent / "resources" / "app-update.yml"
+    try:
+        text = upd.read_text("utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+    return "azupro" in text or "yo-star" in text
+
+
+def _registry_path(raw: object) -> Path | None:
+    text = os.path.expandvars(str(raw or "")).strip()
+    if not text or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", text):
+        return None
+    quoted = re.search(r'"([^"]+)"', text)
+    if quoted:
+        text = quoted.group(1)
+    else:
+        executable = re.search(
+            r'(?:[A-Za-z]:[\\/]|\\\\).*?\.exe(?=\s|$)', text, re.IGNORECASE)
+        if executable:
+            text = executable.group(0)
+    text = text.strip().strip('"').rstrip(",")
+    if not re.match(r'^(?:[A-Za-z]:[\\/]|\\\\)', text):
+        return None
+    path = Path(text)
+    return path.parent if path.suffix.lower() == ".exe" else path
+
+
+def _registered_game(uninstall_name: str) -> Path | None:
+    match = re.fullmatch(r"AzurPromilia_(\d+_C\d+)", uninstall_name, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            rf"Software\AzurPromilia\{match[1]}") as key:
+            raw, _ = winreg.QueryValueEx(key, "Path")
+    except OSError:
+        return None
+    return _registry_path(raw)
+
+
+def _registry_game_dirs() -> dict[Path, Path | None]:
+    """卸载项记录启动器位置，蛮啾同一渠道的用户项另存实际游戏路径。"""
+    found: dict[Path, Path | None] = {}
+    if winreg is None:
+        return found
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for sub in UNINSTALL_ROOTS:
+            try:
+                key = winreg.OpenKey(hive, sub)
+            except OSError:
+                continue
+            with key:
+                for i in range(winreg.QueryInfoKey(key)[0]):
+                    try:
+                        name = winreg.EnumKey(key, i)
+                        with winreg.OpenKey(key, name) as item:
+                            try:
+                                display, _ = winreg.QueryValueEx(item, "DisplayName")
+                            except OSError:
+                                display = ""
+                            if not any(hint in f"{name} {display}".lower() for hint in HINTS):
+                                continue
+                            game = _registered_game(name)
+                            for value in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                                try:
+                                    raw, _ = winreg.QueryValueEx(item, value)
+                                except OSError:
+                                    continue
+                                path = _registry_path(raw)
+                                if path:
+                                    if game is not None and value != "UninstallString":
+                                        found[path] = game
+                                    else:
+                                        found.setdefault(path, None)
+                    except OSError:
+                        continue
+    return found
+
+
+def _game_dirs_in(root: Path, kind: str = "manjuu") -> list[Path]:
+    out = []
+    if not root.is_dir():
+        return out
+    if kind == "yostar" and root.name.upper() == "AZUPRO_JP" and (
+        root / "AzurPromiliaJP_Data"
+    ).is_dir():
+        return [root]
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        if kind == "yostar":
+            if child.name.upper() == "AZUPRO_JP" and (child / "AzurPromiliaJP_Data").is_dir():
+                out.append(child)
+            continue
+        if child.name.lower().endswith("_game") and any(
+            (child / n).exists() for n in ("AzurPromilia.exe", "AzurPromilia_Data")
+        ):
+            out.append(child)
+    return sorted(out)
+
+
+def _game_dirs_for(root: Path, launcher_exe: Path, kind: str,
+                   registered: dict[Path, Path | None]) -> list[Path]:
+    candidates = [root]
+    if kind == "manjuu":
+        parent = launcher_exe.absolute().parent
+        game = registered.get(parent)
+        if game is None and _is_version_dir(parent.name):
+            game = registered.get(parent.parent)
+        if game and ((game / "AzurPromilia.exe").is_file()
+                     or (game / "AzurPromilia_Data").is_dir()):
+            return [game]
+    elif kind == "yostar":
+        candidates.extend((launcher_exe.parent, launcher_exe.parent.parent,
+                           root / "YostarGames"))
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        for game in _game_dirs_in(candidate, kind):
+            resolved = game.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append(game)
+    return sorted(out)
+
+
+def _launchers_in(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    out = [root / "launcher.exe"] if (root / "launcher.exe").is_file() else []
+    out += sorted(p for p in root.glob("*amelauncher.exe") if p.is_file())
+    try:
+        children = [child for child in root.iterdir() if child.is_dir()]
+    except OSError:
+        return out
+    for child in children:
+        exe = child / "launcher.exe"
+        if exe.is_file():
+            out.append(exe)
+        out += sorted(p for p in child.glob("*amelauncher.exe") if p.is_file())
+        try:
+            grandchildren = [item for item in child.iterdir() if item.is_dir()]
+        except OSError:
+            continue
+        for grandchild in grandchildren:
+            out += sorted(p for p in grandchild.glob("*amelauncher.exe") if p.is_file())
+    return out
+
+
+def _installs_in(root: Path, registered: dict[Path, Path | None] | None = None) -> list[Install]:
+    out = []
+    for exe in _launchers_in(root):
+        kind = "yostar" if looks_like_yostar(exe) else "manjuu"
+        out.append(Install(root=root, launcher_exe=exe,
+                           game_dirs=_game_dirs_for(root, exe, kind, registered or {}), kind=kind))
+    return out
+
+
+def from_path(raw: str | Path, *, registered: dict[Path, Path | None] | None = None) -> Install:
+    """从 launcher.exe、版本目录或安装根手动构造一个 Install。
+
+    装在非标准位置、扫描扫不到时用。认不出启动器就抛 FileNotFoundError。
+    """
+    p = Path(raw).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"路径不存在：{p}")
+    if p.is_dir() and p.name.lower().endswith("_game"):
+        p = p.parent
+    if p.is_dir() and p.parent == p:
+        raise ValueError(f"不要指向盘符根：{p}，给安装根或 launcher.exe")
+    if p.is_file():
+        exe = p
+    else:
+        cands = _launchers_in(p)
+        if not cands:
+            raise FileNotFoundError(f"{p} 下没有 launcher.exe 或 *Gamelauncher.exe")
+        exe = max(cands, key=lambda e: _version_key(e.parent.name))
+
+    kind = "yostar" if looks_like_yostar(exe) else "manjuu"
+    if kind == "yostar" and exe.parent.name.lower().endswith("gamelauncher"):
+        root = exe.parent.parent
+    else:
+        root = exe.parent.parent if _is_version_dir(exe.parent.name) else exe.parent
+    if p.is_dir() and exe.parent != p and not _is_version_dir(exe.parent.name):
+        root = p
+    if registered is None and kind == "manjuu":
+        registered = _registry_game_dirs()
+    return Install(root=root, launcher_exe=exe,
+                   game_dirs=_game_dirs_for(root, exe, kind, registered or {}), kind=kind)
+
+
+def _install_root_of(path: Path) -> Path:
+    """注册表里可能是游戏目录，也可能直接是安装根；统一成安装根再扫。"""
+    p = path
+    if p.name.lower().endswith("_game") or any(
+        (p / n).exists() for n in ("AzurPromilia.exe", "AzurPromilia_Data", "AzurPromiliaJP_Data")
+    ):
+        return p.parent
+    return p
+
+
+HINTS = ("azurpromilia", "azupro", "yostar")
+SCAN_PARENTS = ("program files", "program files (x86)", "playstation", "games", "game")
+
+
+def _scan_roots(base: Path) -> list[Path]:
+    """盘符根或 Program Files 下，名字像启动器安装目录的目录。"""
+    out: list[Path] = []
+    if not base.is_dir():
+        return out
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return out
+    for child in children:
+        if not child.is_dir():
+            continue
+        low = child.name.lower()
+        if low.startswith(HINTS):
+            out.append(child)
+        elif low in SCAN_PARENTS:
+            try:
+                for sub in child.iterdir():
+                    if sub.is_dir() and sub.name.lower().startswith(HINTS):
+                        out.append(sub)
+            except OSError:
+                pass
+    return out
+
+
+def _manual_paths() -> list[Path]:
+    try:
+        data = json.loads(MANUAL_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = data.get("launchers") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [Path(item) for item in items if isinstance(item, str) and item.strip()]
+
+
+def add_manual(raw: str | Path) -> Install:
+    path = Path(raw).expanduser()
+    install = from_path(path)
+    resolved = str(path.resolve())
+    paths = _manual_paths()
+    if all(str(item.resolve()).lower() != resolved.lower() for item in paths):
+        paths.append(path)
+    MANUAL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = MANUAL_FILE.with_suffix(MANUAL_FILE.suffix + ".tmp")
+    temp.write_text(json.dumps({"launchers": [str(p) for p in paths]},
+                               ensure_ascii=False, indent=2), "utf-8")
+    temp.replace(MANUAL_FILE)
+    return install
+
+
+def find_installs(extra_roots: list[str] | None = None) -> list[Install]:
+    roots: list[Path] = []
+    registered = _registry_game_dirs()
+    for game_dir in registered:
+        roots.append(_install_root_of(game_dir))
+    for drive in string.ascii_uppercase:
+        base = Path(f"{drive}:/")
+        if not base.exists():
+            continue
+        roots.extend(_scan_roots(base))
+    roots.extend(_manual_paths())
+    for extra in extra_roots or []:
+        roots.append(Path(extra))
+
+    seen: set[Path] = set()
+    installs: list[Install] = []
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if root.is_file():
+            try:
+                installs.append(from_path(root, registered=registered))
+            except (OSError, ValueError):
+                continue
+        else:
+            installs.extend(_installs_in(root, registered))
+
+    # 去重：同 root 只保留版本号最大的启动器
+    best: dict[str, Install] = {}
+    for inst in installs:
+        key = str(inst.root.resolve()).lower()
+        cur = best.get(key)
+        if cur is None or _version_key(inst.version) > _version_key(cur.version):
+            best[key] = inst
+    ordered = sorted(best.values(), key=lambda i: str(i.root).lower())
+    unique: dict[str, Install] = {}
+    for inst in ordered:
+        unique.setdefault(str(inst.launcher_exe.resolve()).lower(), inst)
+    return sorted(unique.values(), key=lambda i: str(i.root).lower())
+
+
+def _version_key(text: str) -> tuple:
+    parts = []
+    for chunk in text.replace("-", ".").split("."):
+        parts.append(int(chunk) if chunk.isdigit() else 0)
+    return tuple(parts)
+
+def _is_version_dir(name: str) -> bool:
+    """是不是 `1.0.0` 这种版本目录。
+
+    不能用 `_version_key(name) != (0,)` 判断：`azurpromilia-jp` 这种带横线的普通目录
+    会得到 (0, 0)，于是扁平安装的日服启动器会被多往上一层，root 直接算错。
+    """
+    return bool(re.fullmatch(r"[0-9][0-9.\-]*", name))
