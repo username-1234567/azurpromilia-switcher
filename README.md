@@ -11,6 +11,7 @@
 - **可检查、可回退**：执行前展示计划与环境检查；写入操作生成账本和必要的覆盖备份。
 - **多区与渠道管理**：支持三区共存，以及国服官服与哔哩哔哩服之间的渠道切换。
 - **本地界面**：GUI 仅监听 `127.0.0.1`，页面和写操作接口使用随机令牌保护。
+- 无需处理复杂环境依赖
 
 ## 快速开始
 
@@ -27,7 +28,9 @@
 
 双击项目目录中的 `start-gui.cmd`。也可以在项目目录执行：
 
-    python -m azp gui
+```
+python -m azp gui
+```
 
 浏览器打开本地界面后，点击「重新检测」。未自动识别时，展开「启动器装在其他位置」，添加启动器 exe 或安装目录。
 
@@ -43,26 +46,26 @@
 
 ## 区服与目录
 
-| 代号 | 区服 | 默认客户端目录名 |
-|---|---|---|
-| `cn` | 国服官服 | `AzurPromilia_Game` |
-| `bili` | 哔哩哔哩服 | `AzurPromilia_Game` |
-| `global` | 台服 | `AzurPromilia_TC_game` |
-| `jp` | 日服 Yostar | `AZUPRO_JP` |
+| 代号       | 区服        | 默认客户端目录名               |
+| -------- | --------- | ---------------------- |
+| `cn`     | 国服官服      | `AzurPromilia_Game`    |
+| `bili`   | 哔哩哔哩服     | `AzurPromilia_Game`    |
+| `global` | 台服        | `AzurPromilia_TC_game` |
+| `jp`     | 日服 Yostar | `AZUPRO_JP`            |
 
 国服官服与哔哩哔哩服共用目录名，但不能把同一个已安装目录同时当作两个独立目标区。两者的渠道切换需要先在相应客户端中提取渠道源。
 
 ## 图形界面功能
 
-| 分类 | 功能 |
-|---|---|
-| 客户端 | 自动检测、手动添加启动器、打开安装包或官方下载页 |
-| 计划 | 选择源区与目标区、预览文件数量与空间需求、检查运行环境 |
-| 执行 | 建立硬链接、并发下载、写入索引、抽检并按需修复 |
-| 维护 | 抽检、全量校验、按清单修复、重抓清单 |
+| 分类    | 功能                          |
+| ----- | --------------------------- |
+| 客户端   | 自动检测、手动添加启动器、打开安装包或官方下载页    |
+| 计划    | 选择源区与目标区、预览文件数量与空间需求、检查运行环境 |
+| 执行    | 建立硬链接、并发下载、写入索引、抽检并按需修复     |
+| 维护    | 抽检、全量校验、按清单修复、重抓清单          |
 | 回滚与删除 | 预览或执行账本回滚、删除预览、移入回收站、清理失效账本 |
-| 国服渠道 | 提取官服/B 服渠道源、切换渠道、还原渠道备份 |
-| 更新 | 自动或手动检查新版本 |
+| 国服渠道  | 提取官服/B 服渠道源、切换渠道、还原渠道备份     |
+| 更新    | 自动或手动检查新版本                  |
 
 关闭浏览器不会停止本地服务；需要停止时，在启动窗口按 `Ctrl+C`。
 
@@ -70,17 +73,23 @@
 
 交互式向导：
 
-    python -m azp quickstart
+```
+python -m azp quickstart
+```
 
 已知路径时，先进行只写计划、不写客户端目录的预演：
 
-    python -m azp quickstart --base cn --target global --target-dir "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+```
+python -m azp quickstart --base cn --target global --target-dir "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+```
 
 常用只读检查：
 
-    python -m azp detect
-    python -m azp regions
-    python -m azp check --base "C:/AzurPromilia/AzurPromilia_Game" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
+```
+python -m azp detect
+python -m azp regions
+python -m azp check --base "C:/AzurPromilia/AzurPromilia_Game" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
+```
 
 完整的分步命令、日服差异、迁移、导出导入和故障处理见 [详细使用手册](docs/manual.md)。
 
@@ -88,13 +97,13 @@
 
 默认输出目录为当前工作目录下的 `out/`：
 
-| 内容 | 位置 |
-|---|---|
-| 清单与索引中间文件 | `out/<区服>/` |
-| 计划表 | `out/plan_<源区>_to_<目标区>.csv` |
-| 写入账本 | `out/journal/` |
-| 覆盖备份 | `out/backup/` |
-| 渠道源 | `out/cn_sources/` |
+| 内容         | 位置                                         |
+| ---------- | ------------------------------------------ |
+| 清单与索引中间文件  | `out/<区服>/`                                |
+| 计划表        | `out/plan_<源区>_to_<目标区>.csv`               |
+| 写入账本       | `out/journal/`                             |
+| 覆盖备份       | `out/backup/`                              |
+| 渠道源        | `out/cn_sources/`                          |
 | 向导与手动启动器记录 | `out/quickstart.json`、`out/launchers.json` |
 
 不要随意清理 `out/`；其中的清单、计划、账本和备份是后续修复与回滚的依据。硬链接不是额外副本，共享文件损坏会同时影响多个区。操作前不要移动、改名或删除源区。
@@ -121,26 +130,35 @@
 
 在 GUI 的维护区域先预览回滚，再选择对应账本执行。命令行可先运行：
 
-    python -m azp rollback --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+```
+python -m azp rollback --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+```
 
 确认影响后再去掉 `--dry-run` 并按提示确认。
+
+如果有建议或未来展望，请到 [讨论区](https://github.com/username-1234567/azurpromilia-switcher/discussions) 参与讨论。
 
 ## 开发与验证
 
 核心测试离线运行，不访问真实游戏目录：
 
-    python -m unittest discover -s tests -v
-    node --check azp/ui/static/app.js
-    node tests/ui_runtime.js
-    python tests/gui_smoke.py --source
+```
+python -m unittest discover -s tests -v
+node --check azp/ui/static/app.js
+node tests/ui_runtime.js
+python tests/gui_smoke.py --source
+```
 
 Node.js 仅用于前端开发检查。打包配置与完整 CI 流程见 `.github/workflows/build-exe.yml`。
 
 ## 文档与许可
 
 - [详细使用手册](docs/manual.md)
+- [讨论区](https://github.com/username-1234567/azurpromilia-switcher/discussions)
 - [Agent 操作规范](AGENT.md)
 - [许可与第三方说明](NOTICE)
 - [MIT License](LICENSE)
 
 本项目是非官方第三方工具，与开发商、发行商及官方渠道无关。工具会写入目标客户端目录，修改本地文件可能违反游戏用户协议；账号与数据风险由使用者自行评估和承担。仓库不内置游戏客户端资源、渠道密钥或账号凭据。
+
+# 如果项目对你有帮助，可以对项目进行宣传或点一个star⭐
