@@ -24,7 +24,11 @@ class Stats:
         self.done_files = 0
         self.done_bytes = 0
         self.failed: list[tuple[str, str]] = []
-        self.started = time.time()
+        self.started = time.monotonic()
+        self._last_sample = self.started
+        self._last_sample_bytes = 0
+        self.rate = 0.0
+        self._sampled = False
         self.on_change = on_change
 
     def add(self, size: int, ok: bool, path: str, msg: str = "") -> None:
@@ -40,17 +44,44 @@ class Stats:
             except Exception:  # noqa: BLE001
                 pass
 
-    def report(self) -> str:
+    def sample(self) -> None:
+        """推进速率基线并更新平滑速率；由进度输出方定期调用。
+
+        report() 只读、不改变这里的状态，所以多个读取方互不干扰。
+        首个样本直接采用瞬时值，之后按 0.3 权重平滑，压掉 5 秒窗口的抖动。
+        """
         with self.lock:
-            elapsed = max(time.time() - self.started, 1e-6)
-            rate = self.done_bytes / elapsed / 2**20
-            left = self.total_bytes - self.done_bytes
-            eta = left / (self.done_bytes / elapsed) / 60 if self.done_bytes else 0
+            now = time.monotonic()
+            elapsed = max(now - self._last_sample, 1e-6)
+            gained = max(self.done_bytes - self._last_sample_bytes, 0)
+            instant = gained / elapsed
+            self.rate = instant if not self._sampled else 0.3 * instant + 0.7 * self.rate
+            self._sampled = True
+            self._last_sample = now
+            self._last_sample_bytes = self.done_bytes
+
+    def _head(self) -> str:
+        return (
+            f"{self.done_files}/{self.total_files} 个  "
+            f"{self.done_bytes / 2**30:.2f}/{self.total_bytes / 2**30:.2f} GiB  "
+        )
+
+    def report(self) -> str:
+        """当前进度与平滑后的瞬时速率。只读，可反复调用。"""
+        with self.lock:
+            left = max(self.total_bytes - self.done_bytes, 0)
+            eta = left / self.rate / 60 if self.rate > 0 else 0
             return (
-                f"{self.done_files}/{self.total_files} 个  "
-                f"{self.done_bytes / 2**30:.2f}/{self.total_bytes / 2**30:.2f} GiB  "
-                f"{rate:.2f} MiB/s  剩余 {eta:.0f} 分钟  失败 {len(self.failed)}"
+                f"{self._head()}{self.rate / 2**20:.2f} MiB/s  "
+                f"剩余 {eta:.0f} 分钟  失败 {len(self.failed)}"
             )
+
+    def summary(self) -> str:
+        """整体平均速率，用于收尾输出。"""
+        with self.lock:
+            elapsed = max(time.monotonic() - self.started, 1e-6)
+            rate = self.done_bytes / elapsed
+            return f"{self._head()}平均 {rate / 2**20:.2f} MiB/s  失败 {len(self.failed)}"
 
 
 def md5_of(path: Path) -> str:
@@ -247,6 +278,7 @@ def run(rows: list[dict], target: Path, workers: int = 16,
 
     def ticker() -> None:
         while not stop.wait(5):
+            stats.sample()
             print(f"  {stats.report()}")
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, workers))]
@@ -270,5 +302,5 @@ def run(rows: list[dict], target: Path, workers: int = 16,
             journal.save()
     if errors:
         raise errors[0]
-    print(f"  完成：{stats.report()}")
+    print(f"  完成：{stats.summary()}")
     return stats

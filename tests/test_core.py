@@ -933,6 +933,87 @@ class _FakePool:
         self.dropped += 1
 
 
+class FetchStatsTest(unittest.TestCase):
+    """进度统计的平滑速率、ETA 与平均速率。时间用 monotonic 打桩。"""
+
+    TOTAL = 640 << 20  # 640 MiB
+
+    def _stats(self) -> fetch.Stats:
+        with mock.patch.object(fetch.time, "monotonic", return_value=0.0):
+            return fetch.Stats(10, self.TOTAL)
+
+    def _sample_at(self, stats: fetch.Stats, now: float, done_bytes: int) -> None:
+        stats.done_bytes = done_bytes
+        with mock.patch.object(fetch.time, "monotonic", return_value=now):
+            stats.sample()
+
+    def _report_at(self, stats: fetch.Stats, now: float, done_bytes: int) -> str:
+        self._sample_at(stats, now, done_bytes)
+        return stats.report()
+
+    def test_report_is_read_only(self):
+        stats = self._stats()
+        first = self._report_at(stats, 40.0, 40 << 20)
+        self.assertIn("1.00 MiB/s", first)
+        # 反复读取既不推进基线也不改变速率，多个读取方可以共存
+        for _ in range(3):
+            self.assertEqual(stats.report(), first)
+
+    def test_first_sample_uses_raw_rate(self):
+        stats = self._stats()
+        self.assertIn("1.00 MiB/s", self._report_at(stats, 40.0, 40 << 20))
+
+    def test_rate_is_smoothed(self):
+        stats = self._stats()
+        self._sample_at(stats, 40.0, 40 << 20)  # 1 MiB/s
+        text = self._report_at(stats, 45.0, 90 << 20)  # 窗口内 10 MiB/s
+        # 0.3 * 10 + 0.7 * 1 = 3.7，不会直接跳到 10
+        self.assertIn("3.70 MiB/s", text)
+        self.assertNotIn("10.00 MiB/s", text)
+
+    def test_eta_follows_rate(self):
+        stats = self._stats()
+        # 40 秒完成 40 MiB -> 1 MiB/s，剩余 600 MiB -> 10 分钟
+        self.assertIn("剩余 10 分钟", self._report_at(stats, 40.0, 40 << 20))
+
+    def test_faster_rate_shortens_eta(self):
+        slow = self._report_at(self._stats(), 40.0, 40 << 20)  # 1 MiB/s
+        fast = self._report_at(self._stats(), 20.0, 40 << 20)  # 2 MiB/s
+        self.assertIn("剩余 10 分钟", slow)
+        self.assertIn("剩余 5 分钟", fast)
+
+    def test_zero_progress_does_not_divide_by_zero(self):
+        text = self._report_at(self._stats(), 5.0, 0)
+        self.assertIn("0.00 MiB/s", text)
+        self.assertIn("剩余 0 分钟", text)
+
+    def test_left_never_negative(self):
+        text = self._report_at(self._stats(), 10.0, self.TOTAL + (10 << 20))
+        self.assertIn("剩余 0 分钟", text)
+
+    def test_summary_reports_average(self):
+        stats = self._stats()
+        stats.done_bytes = 40 << 20
+        with mock.patch.object(fetch.time, "monotonic", return_value=40.0):
+            text = stats.summary()
+        self.assertIn("平均 1.00 MiB/s", text)
+        self.assertNotIn("剩余", text)
+
+    def test_summary_survives_zero_elapsed(self):
+        stats = self._stats()
+        with mock.patch.object(fetch.time, "monotonic", return_value=0.0):
+            self.assertIn("平均 0.00 MiB/s", stats.summary())
+
+    def test_uses_monotonic_not_wall_clock(self):
+        stats = self._stats()
+        stats.done_bytes = 4 << 20
+        with mock.patch.object(fetch.time, "monotonic", return_value=2.0), \
+             mock.patch.object(fetch.time, "time",
+                               side_effect=AssertionError("不该用 time.time")):
+            stats.sample()
+            self.assertIn("2.00 MiB/s", stats.report())
+
+
 class FetchDownloadTest(unittest.TestCase):
     PAYLOAD = b"0123456789abcdef"
     MD5 = hashlib.md5(PAYLOAD).hexdigest()
