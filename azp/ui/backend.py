@@ -333,6 +333,8 @@ def open_path(payload: dict) -> dict:
     target = Path(path)
     if not target.exists():
         raise ValueError(f"目录不存在：{target}")
+    if not target.is_dir():
+        raise ValueError(f"只能打开目录：{target}")
     os.startfile(str(target))  # type: ignore[attr-defined]
     return {"path": str(target)}
 
@@ -368,11 +370,12 @@ def channel_info(payload: dict) -> dict:
         raise ValueError("没有指定目录")
     root = Path(raw)
     current = channels_swap.current(root)
+    source_dir = Path(payload["out"]) / "cn_sources" if payload.get("out") else channels_swap.SOURCE_DIR
     return {
         "target": raw,
         "current": current,
         "current_label": channels_swap.LABELS.get(current or "", ""),
-        "sources": channels_swap.sources(),
+        "sources": channels_swap.sources(source_dir),
         "labels": channels_swap.LABELS,
     }
 
@@ -391,8 +394,9 @@ def journal_list(payload: dict) -> dict:
     target = Path(raw)
     if not target.exists():
         return {"target": raw, "entries": []}
+    jdir = Path(payload["out"]) / "journal" if payload.get("out") else None
     entries = []
-    for path in reversed(journal.available(target)):
+    for path in reversed(journal.available(target, journal_dir=jdir)):
         try:
             data = journal.load(path)
         except (OSError, ValueError):

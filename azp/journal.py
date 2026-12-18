@@ -87,10 +87,11 @@ def load(path: Path) -> dict:
     return json.loads(path.read_text("utf-8"))
 
 
-def available(target: Path | None = None) -> list[Path]:
-    if not JOURNAL_DIR.exists():
+def available(target: Path | None = None, journal_dir: Path | None = None) -> list[Path]:
+    root = JOURNAL_DIR if journal_dir is None else journal_dir
+    if not root.exists():
         return []
-    files = sorted(JOURNAL_DIR.glob("*.json"))
+    files = sorted(root.glob("*.json"))
     if target is None:
         return files
     keep = []

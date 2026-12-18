@@ -41,18 +41,11 @@ def scan(target: Path, manifest: dict, sample: int = 0, full: bool = False,
     else:
         check_scope = {}
 
-    # 日服的 CRC64 交给 7za 批量算，Python 逐字节跑 78 GiB 要几十分钟
-    table: dict[str, int] = {}
-    if check_scope and kind == hashes.CRC64:
-        try:
-            table = native.crc64_for(target, list(check_scope), cache)
-        except native.NativeError as exc:
-            print(f"  {exc}")
-
     missing: list[str] = []
     wrong: list[str] = []
     bad: list[str] = []
     blocked: list[str] = []
+    need_hash: list[tuple[str, dict]] = []
     for path, info in items:
         file_path = target / path
         try:
@@ -67,15 +60,40 @@ def scan(target: Path, manifest: dict, sample: int = 0, full: bool = False,
         if stat.st_size != info["size"]:
             wrong.append(path)
             continue
-        if path not in check_scope:
-            continue
-        if kind == hashes.CRC64 and table and path in table:
-            want = int(info["md5"]) if str(info["md5"]).isdigit() else -1
-            if table[path] != want:
-                bad.append(path)
-        elif hashes.digest(file_path, kind) != info["md5"]:
-            # 7za 没算到的路径也走到这里：逐个补算，不能把「没核对」当成「文件坏了」
-            bad.append(path)
+        if path in check_scope:
+            need_hash.append((path, info))
+
+    if need_hash:
+        # 日服的 CRC64 交给 7za 批量算，Python 逐字节跑 78 GiB 要几十分钟
+        table: dict[str, int] = {}
+        if kind == hashes.CRC64:
+            try:
+                table = native.crc64_for(target, [p for p, _ in need_hash], cache)
+            except native.NativeError as exc:
+                print(f"  {exc}")
+            for path, info in need_hash:
+                if table and path in table:
+                    want = int(info["md5"]) if str(info["md5"]).isdigit() else -1
+                    if table[path] != want:
+                        bad.append(path)
+                elif hashes.digest(target / path, kind) != info["md5"]:
+                    # 7za 没算到的路径也走到这里：逐个补算，不能把「没核对」当成「文件坏了」
+                    bad.append(path)
+        else:
+            def _check_one(item: tuple[str, dict]) -> str | None:
+                path, info = item
+                return None if hashes.digest(target / path, kind) == info["md5"] else path
+
+            if len(need_hash) > 1:
+                max_workers = min(8, os.cpu_count() or 4, len(need_hash))
+                with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+                    for failed_path in executor.map(_check_one, need_hash):
+                        if failed_path is not None:
+                            bad.append(failed_path)
+            else:
+                failed_path = _check_one(need_hash[0])
+                if failed_path is not None:
+                    bad.append(failed_path)
     return {"missing": missing, "wrong": wrong, "bad": bad, "blocked": blocked,
             "checked": len(check_scope)}
 
@@ -106,6 +124,86 @@ def _base_has(base: Path | None, path: str, info: dict, kind: str, map_path) -> 
         return False
 
 
+def _partition_broken(
+    broken: list[str],
+    base: Path | None,
+    files: dict,
+    kind: str,
+    map_path,
+    cache: Path | None,
+    workers: int,
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    if base is None or not broken:
+        return [], list(broken)
+    candidates: list[tuple[str, Path, str, dict]] = []
+    no_cand: set[str] = set()
+    for path in broken:
+        info = files[path]
+        file_path = _base_path(base, path, map_path)
+        if file_path is None:
+            no_cand.add(path)
+            continue
+        try:
+            if file_path.stat().st_size != info["size"]:
+                no_cand.add(path)
+                continue
+            rel = file_path.relative_to(base).as_posix()
+        except (OSError, ValueError):
+            no_cand.add(path)
+            continue
+        candidates.append((path, file_path, rel, info))
+
+    matched: dict[str, Path] = {}
+    if candidates:
+        if kind == hashes.CRC64:
+            table: dict[str, int] = {}
+            try:
+                table = native.crc64_for(base, [rel for _, _, rel, _ in candidates], cache)
+            except native.NativeError:
+                table = {}
+            for path, file_path, rel, info in candidates:
+                got = table.get(rel)
+                if got is not None:
+                    if str(got) == str(info["md5"]):
+                        matched[path] = file_path
+                else:
+                    try:
+                        if hashes.digest(file_path, kind) == str(info["md5"]):
+                            matched[path] = file_path
+                    except OSError:
+                        pass
+        else:
+            def _verify_cand(item: tuple[str, Path, str, dict]) -> tuple[str, Path] | None:
+                path, file_path, _rel, info = item
+                try:
+                    if hashes.digest(file_path, kind) == info["md5"]:
+                        return path, file_path
+                except OSError:
+                    return None
+                return None
+
+            max_workers = min(8, max(1, workers), len(candidates))
+            if max_workers > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    for hit in executor.map(_verify_cand, candidates):
+                        if hit is not None:
+                            matched[hit[0]] = hit[1]
+            else:
+                for item in candidates:
+                    hit = _verify_cand(item)
+                    if hit is not None:
+                        matched[hit[0]] = hit[1]
+
+    to_link: list[tuple[str, Path]] = []
+    to_fetch: list[str] = []
+    for path in broken:
+        if path in matched:
+            to_link.append((path, matched[path]))
+        else:
+            to_fetch.append(path)
+    return to_link, to_fetch
+
+
 def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 16,
         sample: int = 20, full: bool = False, dry: bool = False,
         cache: Path | None = None, journal: Entry | None = None) -> dict:
@@ -131,10 +229,7 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
         print("  没有需要修的")
         return {"linked": 0, "downloaded": 0, "failed": [], "bytes": 0}
 
-    to_link: list[str] = []
-    to_fetch: list[str] = []
-    for path in broken:
-        (to_link if _base_has(base, path, files[path], kind, map_path) else to_fetch).append(path)
+    to_link, to_fetch = _partition_broken(broken, base, files, kind, map_path, cache, workers)
     need = sum(files[p]["size"] for p in to_fetch)
     print(f"  可重建硬链接 {len(to_link):,} 个{'' if base else '（没给 --base，全部走下载）'}")
     print(f"  需要下载 {len(to_fetch):,} 个 / {need / 2**30:.2f} GiB")
@@ -145,48 +240,57 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
 
     linked = 0
     link_failed: list[tuple[str, str]] = []
-    for path in to_link:
-        src = _base_path(base, path, map_path)  # type: ignore[arg-type]
-        dst = target / path
-        try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if journal is not None:
-                journal.backup(dst)
-                journal.save()
-            dst.unlink(missing_ok=True)
-            os.link(src, dst)
-            linked += 1
-            if journal is not None:
-                journal.add_created(dst, files[path]["size"])
-                journal.save()
-        except OSError as exc:
-            link_failed.append((path, str(exc)))
+    link_save_every = max(100, len(to_link) // 10) if to_link else 100
+    try:
+        for idx, (path, src) in enumerate(to_link, 1):
+            dst = target / path
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if journal is not None:
+                    journal.backup(dst)
+                dst.unlink(missing_ok=True)
+                os.link(src, dst)
+                linked += 1
+                if journal is not None:
+                    journal.add_created(dst, files[path]["size"])
+                    if idx % link_save_every == 0:
+                        journal.save()
+            except OSError as exc:
+                link_failed.append((path, str(exc)))
 
-    pool = fetch.Connections()
-    done = 0
-    counter = threading.Lock()
-    failed: list[tuple[str, str]] = list(link_failed)
+        pool = fetch.Connections()
+        done = 0
+        counter = threading.Lock()
+        failed: list[tuple[str, str]] = list(link_failed)
+        fetch_save_every = max(100, len(to_fetch) // 10) if to_fetch else 100
 
-    def one(path: str) -> None:
-        nonlocal done
-        info = files[path]
-        dest = target / path
-        ok, msg = fetch.download_one(pool, _url(manifest, info), dest,
-                                     info["size"], info["md5"], kind, journal=journal)
-        if ok and msg == "ok" and journal is not None:
-            journal.add_created(dest, info["size"])
+        def one(path: str) -> None:
+            nonlocal done
+            info = files[path]
+            dest = target / path
+            ok, msg = fetch.download_one(pool, _url(manifest, info), dest,
+                                         info["size"], info["md5"], kind, journal=journal)
+            hit_save = False
+            if ok and msg == "ok" and journal is not None:
+                journal.add_created(dest, info["size"])
+            with counter:  # done += 1 不是原子操作，多线程下会丢计数
+                done += 1
+                current = done
+                if not ok:
+                    failed.append((path, msg))
+                elif journal is not None and current % fetch_save_every == 0:
+                    hit_save = True
+            if hit_save and journal is not None:
+                journal.save()
+            if ok and (current % 20 == 0 or current == len(to_fetch)):
+                print(f"  下载 {current}/{len(to_fetch)}", flush=True)
+
+        if to_fetch:
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+                list(executor.map(one, to_fetch))
+    finally:
+        if journal is not None and (journal.created or journal.backups):
             journal.save()
-        with counter:  # done += 1 不是原子操作，多线程下会丢计数
-            done += 1
-            current = done
-        if not ok:
-            failed.append((path, msg))
-        elif current % 20 == 0 or current == len(to_fetch):
-            print(f"  下载 {current}/{len(to_fetch)}", flush=True)
-
-    if to_fetch:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-            list(executor.map(one, to_fetch))
 
     fetch_set = set(to_fetch)
     downloaded = len(to_fetch) - len([f for f in failed if f[0] in fetch_set])

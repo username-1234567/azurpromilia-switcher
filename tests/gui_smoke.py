@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -10,6 +12,8 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+URL_RE = re.compile(r"https?://127\.0\.0\.1:\d+/\?token=\S+")
 
 
 def _start_url(process: subprocess.Popen, lines: queue.Queue, output: list[str]) -> str:
@@ -23,6 +27,9 @@ def _start_url(process: subprocess.Popen, lines: queue.Queue, output: list[str])
             continue
         if "界面地址：" in line:
             return line.split("界面地址：", 1)[1].strip()
+        hit = URL_RE.search(line)
+        if hit:
+            return hit.group(0)
     raise RuntimeError("GUI 未能启动：\n" + "".join(output))
 
 
@@ -30,8 +37,11 @@ def run(source: bool, exe: str) -> None:
     root = Path(__file__).resolve().parents[1]
     command = [sys.executable, "-m", "azp"] if source else [str((root / exe).resolve())]
     command += ["gui", "--no-browser", "--port", "0"]
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     process = subprocess.Popen(
-        command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
     lines: queue.Queue = queue.Queue()

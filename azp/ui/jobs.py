@@ -45,8 +45,19 @@ class Job:
         self.logs: list[str] = []
         self.error = ""
         self.result: dict = {}
-        self.cancel = False
+        self.cancel_event = threading.Event()
         self._lock = threading.Lock()
+
+    @property
+    def cancel(self) -> bool:
+        return self.cancel_event.is_set()
+
+    @cancel.setter
+    def cancel(self, value: bool) -> None:
+        if value:
+            self.cancel_event.set()
+        else:
+            self.cancel_event.clear()
 
     def log(self, text: str) -> None:
         with self._lock:
@@ -77,24 +88,27 @@ _CURRENT: str | None = None
 
 
 def _on_link(job: Job, stats: link.LinkStats) -> None:
-    job.link_done = stats.created + stats.skipped + len(stats.failed)
-    job.link_bytes = stats.bytes
-    job.done_files = job.link_done
-    job.done_bytes = job.link_bytes
-    job.message = f"链接 {stats.created:,} · 跳过 {stats.skipped:,} · 失败 {len(stats.failed):,}"
+    with job._lock:
+        job.link_done = stats.created + stats.skipped + len(stats.failed)
+        job.link_bytes = stats.bytes
+        job.done_files = job.link_done
+        job.done_bytes = job.link_bytes
+        job.message = f"链接 {stats.created:,} · 跳过 {stats.skipped:,} · 失败 {len(stats.failed):,}"
 
 
 def _on_fetch(job: Job, stats: fetch.Stats) -> None:
-    job.done_files = job.link_done + stats.done_files
-    job.done_bytes = job.link_bytes + stats.done_bytes
-    job.message = f"下载 {stats.done_files:,}/{stats.total_files:,}"
+    with job._lock:
+        job.done_files = job.link_done + stats.done_files
+        job.done_bytes = job.link_bytes + stats.current_bytes
+        job.message = f"下载 {stats.done_files:,}/{stats.total_files:,}"
 
 
 def _stop_if_cancelled(job: Job) -> bool:
     if not job.cancel:
         return False
-    job.status = "cancelled"
-    job.phase = "已取消"
+    with job._lock:
+        job.status = "cancelled"
+        job.phase = "已取消"
     job.log("已取消；已写入的文件可用 rollback 撤销")
     return True
 
@@ -138,7 +152,7 @@ def cancel(payload: dict) -> dict:
     if job is None:
         raise ValueError("任务不存在")
     job.cancel = True
-    job.log("收到取消请求，当前阶段结束后停止")
+    job.log("收到取消请求，正在中止当前操作")
     return {"id": job.id}
 
 
@@ -217,7 +231,8 @@ def _execute(job: Job, payload: dict) -> None:
 
     job.phase = "建立硬链接"
     link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=base_dir,
-             workers=8, journal=entry, on_change=lambda s: _on_link(job, s))
+             workers=8, journal=entry, on_change=lambda s: _on_link(job, s),
+             cancel_event=job.cancel_event)
     if entry.created:
         entry.save()
     if _stop_if_cancelled(job):
@@ -226,16 +241,21 @@ def _execute(job: Job, payload: dict) -> None:
     job.phase = "下载差异"
     workers = int(data["jobs"])
     result = fetch.run(rows, target_dir, workers=workers, journal=entry,
-                       on_change=lambda s: _on_fetch(job, s))
+                       on_change=lambda s: _on_fetch(job, s),
+                       cancel_event=job.cancel_event)
+    if _stop_if_cancelled(job):
+        return
     if result.failed:
         job.log(f"{len(result.failed)} 个文件失败，重试一次")
         failed = {path for path, _ in result.failed}
         result = fetch.run([r for r in rows if r["path"] in failed], target_dir,
-                           workers=workers, journal=entry)
-    if result.failed:
-        raise RuntimeError(f"仍有 {len(result.failed)} 个文件下载失败，重跑可继续")
+                           workers=workers, journal=entry,
+                           on_change=lambda s: _on_fetch(job, s),
+                           cancel_event=job.cancel_event)
     if _stop_if_cancelled(job):
         return
+    if result.failed:
+        raise RuntimeError(f"仍有 {len(result.failed)} 个文件下载失败，重跑可继续")
 
     job.phase = "写入索引"
     if data["target_key"] == "jp":
@@ -289,7 +309,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
     if action == "channel-extract":
         job.phase = "提取渠道源"
         server = str(payload.get("server") or "")
-        dest = channels_swap.extract(target, server)
+        dest = channels_swap.extract(target, server, source_dir=out / "cn_sources")
         job.result = {"channel_extract": {"server": server, "path": str(dest)}}
         job.log(f"已提取{channels_swap.LABELS.get(server, server)}渠道源：{dest}")
         code = 0
@@ -298,7 +318,11 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         from_server = str(payload.get("from") or "")
         to_server = str(payload.get("to") or "")
         entry = journal.Entry("channel", target)
-        backup = channels_swap.switch(target, from_server, to_server, journal=entry)
+        backup = channels_swap.switch(
+            target, from_server, to_server,
+            source_dir=out / "cn_sources", backup_dir=out / "backup" / "channel",
+            journal=entry,
+        )
         if entry.backups:
             entry.save()
         job.result = {"channel_switch": {
@@ -310,7 +334,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
     elif action == "channel-restore":
         job.phase = "还原渠道备份"
         backup = Path(str(payload.get("backup") or "")).resolve()
-        allowed = (Path("out") / "backup" / "channel").resolve()
+        allowed = (out / "backup" / "channel").resolve()
         if allowed != backup and allowed not in backup.parents:
             raise ValueError("备份路径不在允许目录内")
         channels_swap.restore(backup, target)

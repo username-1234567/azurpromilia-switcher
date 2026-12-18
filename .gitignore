@@ -13,6 +13,7 @@ regions.json
 !requirements.txt
 
 # IDE / agent 的本地状态与扫描产物，不属于源码
+.vs/
 .arts/
 .security/
 .codeartsdoer/

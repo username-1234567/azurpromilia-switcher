@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -104,18 +106,86 @@ class PlanStats:
 
 def _scan_extra(local_dir: Path, base_paths: set[str]) -> dict[tuple[str, int], Path]:
     index: dict[tuple[str, int], Path] = {}
-    for dirpath, _dirs, names in os.walk(local_dir):
-        for name in names:
-            full = Path(dirpath) / name
-            rel = full.relative_to(local_dir).as_posix()
-            if rel in base_paths:
-                continue
+
+    def walk(folder: Path, prefix: str) -> None:
+        try:
+            with os.scandir(folder) as entries:
+                children = list(entries)
+        except OSError:
+            return
+        for entry in children:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
             try:
-                size = full.stat().st_size
+                if entry.is_dir(follow_symlinks=False):
+                    walk(Path(entry.path), rel)
+                    continue
+                if rel in base_paths:
+                    continue
+                size = entry.stat(follow_symlinks=False).st_size
             except OSError:
                 continue
-            index.setdefault((name, size), full)
+            index.setdefault((entry.name, size), Path(entry.path))
+
+    walk(local_dir, "")
     return index
+
+
+def _md5_for(base_dir: Path, rels: list[str], cache: Path | None) -> dict[str, str]:
+    if not rels:
+        return {}
+    md5_cache = cache.with_name("md5.json") if cache is not None else None
+    stored: dict[str, list] = {}
+    if md5_cache is not None and md5_cache.exists():
+        try:
+            raw = json.loads(md5_cache.read_text("utf-8"))
+            if isinstance(raw, dict):
+                stored = raw
+        except (OSError, ValueError):
+            stored = {}
+
+    root_key = os.path.normcase(str(base_dir.resolve()))
+    result: dict[str, str] = {}
+    todo: list[tuple[str, str, int, int]] = []
+    for rel in rels:
+        key = f"{root_key}|{rel.lower()}"
+        try:
+            st = (base_dir / rel).stat()
+        except OSError:
+            continue
+        hit = stored.get(key)
+        if hit and len(hit) == 3 and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+            result[rel] = str(hit[2])
+        else:
+            todo.append((rel, key, st.st_size, st.st_mtime_ns))
+
+    if todo:
+        workers = min(8, os.cpu_count() or 4, len(todo))
+
+        def _one(item: tuple[str, str, int, int]) -> tuple[str, str, int, int, str | None]:
+            rel, key, size, mtime_ns = item
+            try:
+                return rel, key, size, mtime_ns, hashes.md5_of(base_dir / rel)
+            except OSError:
+                return rel, key, size, mtime_ns, None
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            for rel, key, size, mtime_ns, digest in pool.map(_one, todo):
+                done += 1
+                if digest is not None:
+                    result[rel] = digest
+                    stored[key] = [size, mtime_ns, digest]
+                if done % 2000 == 0:
+                    print(f"    {done:,}/{len(todo):,}")
+        if md5_cache is not None:
+            try:
+                md5_cache.parent.mkdir(parents=True, exist_ok=True)
+                tmp = md5_cache.with_suffix(".tmp")
+                tmp.write_text(json.dumps(stored, separators=(",", ":")), "utf-8")
+                os.replace(tmp, md5_cache)
+            except OSError:
+                pass
+    return result
 
 
 def build(
@@ -180,15 +250,8 @@ def build(
             # 源区是 CRC64、目标区是 MD5：只能用 MD5 算源区文件，才能和目标清单比
             print(f"  校验方式不同（{hashes.label(a_kind)} / {hashes.label(b_kind)}），"
                   f"用 MD5 核对 {len(pairs):,} 个同名同大小文件 / {pool / 2**30:.2f} GiB")
-            verified = set()
-            for n, (p, s, i) in enumerate(pairs, 1):
-                try:
-                    if hashes.md5_of(base_dir / s) == i["md5"]:
-                        verified.add(p)
-                except OSError:
-                    pass
-                if n % 2000 == 0:
-                    print(f"    {n:,}/{len(pairs):,}")
+            table = _md5_for(base_dir, [s for _p, s, _i in pairs], cache)
+            verified = {p for p, s, i in pairs if table.get(s) == i["md5"]}
             print(f"  内容一致 {len(verified):,} 个，不一致 {len(pairs) - len(verified):,} 个")
         else:
             print(f"  校验方式不同（{hashes.label(a_kind)} / {hashes.label(b_kind)}），"

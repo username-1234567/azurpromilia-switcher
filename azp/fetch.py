@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import os
 import threading
@@ -9,11 +10,11 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import hashes, native
+from . import __version__, hashes, native
 from .journal import Entry
 
 CHUNK = 1 << 20
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) azp/0.1"
+UA = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) azp/{__version__}"
 
 
 class Stats:
@@ -23,6 +24,7 @@ class Stats:
         self.total_bytes = total_bytes
         self.done_files = 0
         self.done_bytes = 0
+        self.inflight_bytes = 0
         self.failed: list[tuple[str, str]] = []
         self.started = time.monotonic()
         self._last_sample = self.started
@@ -30,6 +32,21 @@ class Stats:
         self.rate = 0.0
         self._sampled = False
         self.on_change = on_change
+
+    @property
+    def current_bytes(self) -> int:
+        return self.done_bytes + self.inflight_bytes
+
+    def add_progress(self, delta: int) -> None:
+        if not delta:
+            return
+        with self.lock:
+            self.inflight_bytes = max(0, self.inflight_bytes + delta)
+        if self.on_change is not None and delta > 0:
+            try:
+                self.on_change(self)
+            except Exception:  # noqa: BLE001
+                pass
 
     def add(self, size: int, ok: bool, path: str, msg: str = "") -> None:
         with self.lock:
@@ -53,26 +70,29 @@ class Stats:
         with self.lock:
             now = time.monotonic()
             elapsed = max(now - self._last_sample, 1e-6)
-            gained = max(self.done_bytes - self._last_sample_bytes, 0)
+            cur = self.done_bytes + self.inflight_bytes
+            gained = max(cur - self._last_sample_bytes, 0)
             instant = gained / elapsed
             self.rate = instant if not self._sampled else 0.3 * instant + 0.7 * self.rate
             self._sampled = True
             self._last_sample = now
-            self._last_sample_bytes = self.done_bytes
+            self._last_sample_bytes = cur
 
-    def _head(self) -> str:
+    def _head(self, shown_bytes: int | None = None) -> str:
+        shown = self.done_bytes if shown_bytes is None else shown_bytes
         return (
             f"{self.done_files}/{self.total_files} 个  "
-            f"{self.done_bytes / 2**30:.2f}/{self.total_bytes / 2**30:.2f} GiB  "
+            f"{shown / 2**30:.2f}/{self.total_bytes / 2**30:.2f} GiB  "
         )
 
     def report(self) -> str:
         """当前进度与平滑后的瞬时速率。只读，可反复调用。"""
         with self.lock:
-            left = max(self.total_bytes - self.done_bytes, 0)
+            cur = self.done_bytes + self.inflight_bytes
+            left = max(self.total_bytes - cur, 0)
             eta = left / self.rate / 60 if self.rate > 0 else 0
             return (
-                f"{self._head()}{self.rate / 2**20:.2f} MiB/s  "
+                f"{self._head(cur)}{self.rate / 2**20:.2f} MiB/s  "
                 f"剩余 {eta:.0f} 分钟  失败 {len(self.failed)}"
             )
 
@@ -137,7 +157,11 @@ def _backup_before_write(journal: Entry | None, dest: Path) -> None:
 
 def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str,
                  kind: str = hashes.MD5, retries: int = 4,
-                 journal: Entry | None = None) -> tuple[bool, str]:
+                 journal: Entry | None = None,
+                 cancel_event: threading.Event | None = None,
+                 on_progress=None) -> tuple[bool, str]:
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "已取消"
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         try:
@@ -168,71 +192,96 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
 
     part = dest.with_suffix(dest.suffix + ".part")
     last = ""
+    reported = 0
 
-    for attempt in range(retries):
-        offset = part.stat().st_size if part.exists() else 0
-        if offset > size:
+    try:
+        for attempt in range(retries):
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "已取消"
+            offset = part.stat().st_size if part.exists() else 0
+            if offset > size:
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                offset = 0
+            if part.exists() and offset == size:
+                if _match(part, expect, kind):
+                    _backup_before_write(journal, dest)
+                    os.replace(part, dest)
+                    return True, "ok"
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                offset = 0
+
+            headers = {"User-Agent": UA, "Accept-Encoding": "identity"}
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
             try:
-                part.unlink()
-            except OSError:
-                pass
-            offset = 0
-        if part.exists() and offset == size:
-            if _match(part, expect, kind):
+                conn, path = pool.get(url)
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                if resp.status not in (200, 206):
+                    body = resp.read(200)
+                    if resp.status == 416:
+                        part.unlink(missing_ok=True)
+                        last = "HTTP 416（分片越界，已重置）"
+                        continue
+                    raise RuntimeError(f"HTTP {resp.status} {body[:80]!r}")
+                mode = "ab" if (offset and resp.status == 206) else "wb"
+                if mode == "wb":
+                    offset = 0
+                    if on_progress is not None and reported:
+                        on_progress(-reported)
+                        reported = 0
+                hasher = hashlib.md5() if (mode == "wb" and kind == hashes.MD5) else None
+                with part.open(mode) as fh:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            pool.drop(url)
+                            return False, "已取消"
+                        block = resp.read(CHUNK)
+                        if not block:
+                            break
+                        fh.write(block)
+                        if hasher is not None:
+                            hasher.update(block)
+                        if on_progress is not None:
+                            on_progress(len(block))
+                            reported += len(block)
+                if part.stat().st_size != size:
+                    last = f"大小不符 {part.stat().st_size}/{size}"
+                    continue
+                matched = (hasher.hexdigest() == expect) if hasher is not None else _match(part, expect, kind)
+                if not matched:
+                    last = f"{hashes.label(kind)} 不符"
+                    part.unlink(missing_ok=True)
+                    pool.drop(url)
+                    continue
                 _backup_before_write(journal, dest)
                 os.replace(part, dest)
                 return True, "ok"
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            offset = 0
-
-        headers = {"User-Agent": UA, "Accept-Encoding": "identity"}
-        if offset:
-            headers["Range"] = f"bytes={offset}-"
-        try:
-            conn, path = pool.get(url)
-            conn.request("GET", path, headers=headers)
-            resp = conn.getresponse()
-            if resp.status not in (200, 206):
-                body = resp.read(200)
-                if resp.status == 416:
-                    part.unlink(missing_ok=True)
-                    last = "HTTP 416（分片越界，已重置）"
-                    continue
-                raise RuntimeError(f"HTTP {resp.status} {body[:80]!r}")
-            mode = "ab" if (offset and resp.status == 206) else "wb"
-            if mode == "wb":
-                offset = 0
-            with part.open(mode) as fh:
-                while True:
-                    block = resp.read(CHUNK)
-                    if not block:
-                        break
-                    fh.write(block)
-            if part.stat().st_size != size:
-                last = f"大小不符 {part.stat().st_size}/{size}"
-                continue
-            if not _match(part, expect, kind):
-                last = f"{hashes.label(kind)} 不符"
-                part.unlink(missing_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                last = f"{type(exc).__name__}: {exc}"
                 pool.drop(url)
-                continue
-            _backup_before_write(journal, dest)
-            os.replace(part, dest)
-            return True, "ok"
-        except Exception as exc:  # noqa: BLE001
-            last = f"{type(exc).__name__}: {exc}"
-            pool.drop(url)
-            time.sleep(1.5 * (attempt + 1))
+                delay = 1.5 * (attempt + 1)
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        return False, "已取消"
+                else:
+                    time.sleep(delay)
+    finally:
+        if on_progress is not None and reported:
+            on_progress(-reported)
 
     return False, last
 
 
 def run(rows: list[dict], target: Path, workers: int = 16,
         journal: Entry | None = None, kind: str | None = None,
-        on_change=None) -> Stats:
+        on_change=None, cancel_event: threading.Event | None = None) -> Stats:
     pending = [r for r in rows if r["action"] == "download"]
     if kind is None:
         kind = pending[0]["hash_kind"] if pending else hashes.MD5
@@ -251,17 +300,22 @@ def run(rows: list[dict], target: Path, workers: int = 16,
 
     def worker() -> None:
         try:
-            while not stop.is_set():
+            while not stop.is_set() and not (cancel_event is not None and cancel_event.is_set()):
                 with lock:
                     if not queue:
                         return
                     row = queue.pop()
                 dest = target / row["path"]
                 try:
-                    ok, msg = download_one(pool, row["src_or_url"], dest, row["size"],
-                                           row["md5"], kind, journal=journal)
+                    ok, msg = download_one(
+                        pool, row["src_or_url"], dest, row["size"],
+                        row["md5"], kind, journal=journal,
+                        cancel_event=cancel_event, on_progress=stats.add_progress,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     ok, msg = False, f"{type(exc).__name__}: {exc}"
+                if not ok and cancel_event is not None and cancel_event.is_set() and msg == "已取消":
+                    return
                 stats.add(row["size"], ok, row["path"], msg)
                 if ok and msg == "ok" and journal is not None:
                     with lock:
@@ -278,6 +332,8 @@ def run(rows: list[dict], target: Path, workers: int = 16,
 
     def ticker() -> None:
         while not stop.wait(5):
+            if cancel_event is not None and cancel_event.is_set():
+                return
             stats.sample()
             print(f"  {stats.report()}")
 

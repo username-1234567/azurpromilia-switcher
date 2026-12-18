@@ -14,11 +14,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import update
+from .. import __version__, update
 from . import backend, jobs
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN = secrets.token_urlsafe(24)
+MAX_BODY_BYTES = 1 << 20
 
 CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
@@ -48,7 +49,7 @@ ROUTES = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "azp-ui/0.1"
+    server_version = f"azp-ui/{__version__}"
 
     def log_message(self, fmt, *args) -> None:
         pass
@@ -97,12 +98,25 @@ class Handler(BaseHTTPRequestHandler):
         if handler is None:
             self._json(404, {"ok": False, "error": "not found"})
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._json(400, {"ok": False, "error": "无效的 Content-Length"})
+            return
+        if length < 0:
+            self._json(400, {"ok": False, "error": "无效的 Content-Length"})
+            return
+        if length > MAX_BODY_BYTES:
+            self._json(413, {"ok": False, "error": "请求体过大"})
+            return
         raw = self.rfile.read(length) if length else b"{}"
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("请求体必须是对象")
+            default_out = getattr(self.server, "default_out", None)
+            if default_out and not payload.get("out"):
+                payload["out"] = default_out
             result = handler(payload)
         except Exception as exc:  # noqa: BLE001
             self._json(200, {"ok": False, "error": str(exc)})
@@ -114,6 +128,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(out: str = "out", port: int = 0, open_browser: bool = True) -> int:
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd.default_out = str(Path(out))  # type: ignore[attr-defined]
     update.start_auto()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/?token={TOKEN}"
     print(f"界面地址：{url}", flush=True)
