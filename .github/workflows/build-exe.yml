@@ -75,7 +75,7 @@ jobs:
           Write-Output "$hash  azp.exe"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: azp-exe
           path: |
