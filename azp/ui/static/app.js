@@ -4,6 +4,7 @@ const state = { installs: [], base: "", target: "", defaults: {}, lastPlan: null
 const $ = (id) => document.getElementById(id);
 
 function log(text) {
+  state.lastLog = text;
   const el = $("log");
   const line = `[${new Date().toLocaleTimeString()}] ${text}`;
   el.textContent = el.textContent ? `${el.textContent}\n${line}` : line;
@@ -46,11 +47,47 @@ function renderUpdate(result) {
   }
 }
 
+const UPDATE_SKIP_KEY = "azp-skip-update";
+
+function storage() {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// 启动时自动检查发现新版本：弹窗提示，每次启动最多一次；用户跳过的版本不再提示。
+function promptUpdate(result) {
+  if (state.updatePrompted || !result.latest) return;
+  state.updatePrompted = true;
+  const store = storage();
+  if (store && store.getItem(UPDATE_SKIP_KEY) === result.latest) return;
+  const dlg = $("updateDlg");
+  if (!dlg || typeof dlg.showModal !== "function") return;
+  $("updateBody").textContent =
+    `当前版本 ${result.current || "未知"}，最新版本 ${result.latest}。\n`
+    + "下载后关闭本工具再替换，已有的清单、账本和备份不受影响。";
+  dlg.returnValue = "";
+  dlg.addEventListener("close", () => {
+    if (dlg.returnValue === "download" && result.url) {
+      window.open(result.url, "_blank", "noopener");
+    } else if (dlg.returnValue === "skip" && store) {
+      store.setItem(UPDATE_SKIP_KEY, result.latest);
+      log(`已跳过版本 ${result.latest} 的更新提示。`);
+    }
+  }, { once: true });
+  dlg.showModal();
+  $("updateDownload").focus();
+}
+
 async function refreshUpdate(attempt = 0) {
   try {
     const result = await call("/api/update-status");
     renderUpdate(result);
-    if (result.status === "checking" && attempt < 10) {
+    if (result.status === "update") {
+      promptUpdate(result);
+    } else if ((result.status === "checking" || result.status === "idle") && attempt < 10) {
       setTimeout(() => refreshUpdate(attempt + 1), 800);
     }
   } catch (err) {
@@ -68,6 +105,73 @@ async function checkUpdate() {
   } finally {
     button.disabled = false;
   }
+}
+
+// 自定义确认框；环境不支持 <dialog> 时退回浏览器原生 confirm。
+function ask(message, opts = {}) {
+  const dlg = $("confirmDlg");
+  if (!dlg || typeof dlg.showModal !== "function") {
+    return Promise.resolve(confirm(opts.title ? `${opts.title}\n\n${message}` : message));
+  }
+  $("confirmTitle").textContent = opts.title || "请确认";
+  $("confirmBody").textContent = message;
+  const ok = $("confirmOk");
+  ok.textContent = opts.okText || "继续";
+  ok.className = opts.danger ? "danger" : "primary";
+  return new Promise((resolve) => {
+    dlg.returnValue = "";
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok"), { once: true });
+    dlg.showModal();
+    (opts.danger ? $("confirmCancel") : ok).focus();
+  });
+}
+
+function toast(text, kind = "") {
+  const box = $("toasts");
+  if (!box || typeof box.appendChild !== "function") return;
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = text;
+  box.appendChild(el);
+  setTimeout(() => {
+    el.classList.add("out");
+    setTimeout(() => el.remove(), 300);
+  }, 4500);
+}
+
+function regionGroup(key) {
+  if (key === "cn" || key === "bili") return "cn";
+  if (key === "global" || key === "jp") return key;
+  return "other";
+}
+
+function renderRoute() {
+  const src = state.installs.find((x) => x.key === state.base);
+  const tgt = state.installs.find((x) => x.key === state.target);
+  const srcNode = $("routeSource");
+  const tgtNode = $("routeTarget");
+  srcNode.dataset.region = src ? regionGroup(src.key) : "";
+  srcNode.dataset.empty = src ? "" : "1";
+  $("routeSourceName").textContent = src ? src.label : "未选择";
+  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : "在下方选择一个已安装游戏的客户端";
+  tgtNode.dataset.region = tgt ? regionGroup(tgt.key) : "";
+  tgtNode.dataset.empty = tgt ? "" : "1";
+  $("routeTargetName").textContent = tgt ? tgt.label : "未选择";
+  const custom = ($("targetDir").value || "").trim();
+  const planned = state.lastPlan && state.lastPlan.target ? state.lastPlan.target.dir : "";
+  $("routeTargetPath").textContent = tgt
+    ? (custom || planned || state.defaults[tgt.key] || "源区同盘的默认目录")
+    : "选择目标区后显示目录";
+}
+
+function updateSteps() {
+  $("step1").dataset.state = state.base ? "done" : "current";
+  $("step2").dataset.state = state.lastPlan ? "done" : state.base ? "current" : "";
+  $("planPanel").dataset.state = state.lastPlan && state.planId ? "current" : "";
+}
+
+function setBusy(busy) {
+  $("route").dataset.busy = busy ? "1" : "";
 }
 
 function escapeHtml(text) {
@@ -90,7 +194,8 @@ function renderCards() {
       ? state.base === "cn" || state.base === "bili"
       : state.base === item.key;
     const card = document.createElement("article");
-    card.className = "card" + (active ? " active" : "");
+    card.className = "card" + (active ? " active" : "") + (item.root ? "" : " missing");
+    card.dataset.region = regionGroup(item.key);
     const status = item.installed ? "游戏已安装" : item.root ? "启动器已安装" : "未安装";
     const installer = !item.root && item.installer
       ? `<button class="ghost">打开启动器安装包</button>`
@@ -100,7 +205,7 @@ function renderCards() {
       : "";
     const currentChannel = state.channel ? state.channel.current : null;
     const variants = (item.variants || []).map((v) => (
-      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${v.key}" data-server="${v.server}">${v.label}</button>`
+      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}">${escapeHtml(v.label)}</button>`
     )).join("");
     let channelHint = "";
     if (item.variants && item.variants.length && state.channel) {
@@ -118,7 +223,7 @@ function renderCards() {
       <p class="path">${escapeHtml(item.game || item.root || "还没有安装启动器")}</p>
       ${channelHint}
       <div class="card-foot">
-        <button class="ghost" ${item.installed ? "" : "disabled"}>用作源区</button>
+        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${active ? "✓ 当前源区" : "用作源区"}</button>
         ${installer}${home}
       </div>`;
     card.querySelector(".card-foot button").addEventListener("click", () => {
@@ -141,6 +246,8 @@ function renderCards() {
     });
     box.appendChild(card);
   }
+  renderRoute();
+  updateSteps();
 }
 
 async function loadChannelInfo() {
@@ -178,9 +285,9 @@ async function switchChannel(to) {
     }
     return;
   }
-  const text = `切换渠道：${labels[info.current] || info.current} → ${labels[to] || to}\n\n`
-    + "会替换客户端里的渠道配置与登录组件，游戏必须已关闭。继续？";
-  if (!confirm(text)) return;
+  const text = `${labels[info.current] || info.current} → ${labels[to] || to}\n\n`
+    + "会替换客户端里的渠道配置与登录组件，游戏必须已关闭。";
+  if (!await ask(text, { title: "切换渠道" })) return;
   runMaint("channel-switch", "切换渠道", "切换前会备份当前渠道文件。",
     { from: info.current, to });
 }
@@ -218,6 +325,7 @@ function updateTargetHint() {
   const dir = state.defaults[state.target] || "";
   const item = state.installs.find((x) => x.key === state.target);
   $("targetDir").placeholder = dir || "留空则使用源区同盘的默认目录";
+  renderRoute();
   if (!item || !item.root) {
     $("targetHint").textContent = item
       ? `${item.label}未检测到启动器，请先安装或手动添加。`
@@ -234,6 +342,7 @@ function updateTargetHint() {
 async function detect() {
   $("conn").textContent = "正在检测…";
   $("conn").className = "badge";
+  $("refresh").disabled = true;
   try {
     const data = await call("/api/detect");
     state.installs = data.installs || [];
@@ -254,7 +363,10 @@ async function detect() {
   } catch (err) {
     $("conn").textContent = "检测失败";
     $("conn").className = "badge fail";
+    $("cards").innerHTML = `<p class="empty">检测失败：${escapeHtml(err.message)}。确认本工具仍在运行后点「重新检测」。</p>`;
     log(`检测失败：${err.message}`);
+  } finally {
+    $("refresh").disabled = false;
   }
 }
 
@@ -279,19 +391,38 @@ async function addLauncher() {
 }
 
 function renderStats(stats) {
+  const n = (v) => Number(v || 0);
   const items = [
-    ["硬链接", gib(stats.link_bytes), `${stats.link_files.toLocaleString()} 个文件`],
-    ["复用", gib(stats.reuse_bytes), `${stats.reuse_files.toLocaleString()} 个文件`],
-    ["已就绪", gib(stats.ready_bytes), `${stats.ready_files.toLocaleString()} 个文件`],
-    ["需下载", gib(stats.download_bytes), `${stats.download_files.toLocaleString()} 个文件`],
-    ["新增占用", gib(stats.download_bytes), `完整安装 ${gib(stats.total_bytes)}`],
+    ["硬链接", gib(stats.link_bytes), `${n(stats.link_files).toLocaleString()} 个文件`, ""],
+    ["复用", gib(stats.reuse_bytes), `${n(stats.reuse_files).toLocaleString()} 个文件`, ""],
+    ["已就绪", gib(stats.ready_bytes), `${n(stats.ready_files).toLocaleString()} 个文件`, ""],
+    ["需下载", gib(stats.download_bytes), `${n(stats.download_files).toLocaleString()} 个文件`, "key"],
+    ["新增占用", gib(stats.download_bytes), `完整安装 ${gib(stats.total_bytes)}`, ""],
   ];
-  $("stats").innerHTML = items.map(([name, value, note]) => `
-    <div class="stat">
+  const parts = [
+    ["c-link", "硬链接", n(stats.link_bytes)],
+    ["c-reuse", "复用", n(stats.reuse_bytes)],
+    ["c-ready", "已就绪", n(stats.ready_bytes)],
+    ["c-download", "需下载", n(stats.download_bytes)],
+  ];
+  const sum = parts.reduce((acc, p) => acc + p[2], 0);
+  const pct = (v) => (sum ? (v / sum) * 100 : 0);
+  const composition = sum ? `
+    <div class="composition">
+      <div class="composition-bar" role="img" aria-label="文件来源构成">
+        ${parts.filter((p) => p[2] > 0).map(([cls, name, v]) =>
+          `<span class="${cls}" style="flex:${pct(v).toFixed(3)} 1 0" title="${name} ${pct(v).toFixed(1)}%"></span>`).join("")}
+      </div>
+      <div class="composition-legend">
+        ${parts.map(([cls, name, v]) => `<span><i class="${cls}"></i>${name} ${pct(v).toFixed(1)}%</span>`).join("")}
+      </div>
+    </div>` : "";
+  $("stats").innerHTML = composition + `<div class="stat-grid">${items.map(([name, value, note, cls]) => `
+    <div class="stat ${cls}">
       <span>${name}</span>
       <strong>${value}</strong>
       <em>${note}</em>
-    </div>`).join("");
+    </div>`).join("")}</div>`;
 }
 
 function invalidatePlan() {
@@ -301,6 +432,7 @@ function invalidatePlan() {
   $("run").disabled = true;
   $("planPanel").hidden = true;
   $("envPanel").hidden = true;
+  updateSteps();
 }
 
 function resetCalc() {
@@ -342,6 +474,13 @@ function showPlan(data) {
   $("maintBadge").textContent = data.target.label;
   $("maintBadge").className = "badge ok";
   resetCalc();
+  renderRoute();
+  updateSteps();
+  if (typeof $("planPanel").scrollIntoView === "function") {
+    $("planPanel").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  toast(data.env_ok ? "计划已就绪，核对后可开始执行。" : "计划已生成，但环境检查有致命项。",
+    data.env_ok ? "ok" : "fail");
   log(`计划完成：需下载 ${gib(data.stats.download_bytes)}，新增占用 ${gib(data.need_bytes)}`);
 }
 
@@ -395,7 +534,7 @@ async function runJob() {
     `已就绪 ${p.stats.ready_files.toLocaleString()} 个`,
     `下载 ${p.stats.download_files.toLocaleString()} 个 / ${gib(p.stats.download_bytes)}`,
   ];
-  if (!confirm(`将向目标目录写入文件：\n\n${lines.join("\n")}\n\n继续？`)) return;
+  if (!await ask(lines.join("\n"), { title: "向目标目录写入文件", okText: "开始执行" })) return;
   state.jobKind = "switch";
   $("run").disabled = true;
   $("cancel").disabled = false;
@@ -419,6 +558,7 @@ async function pollJob() {
   if (!state.jobId) return;
   try {
     const s = await call("/api/job", { id: state.jobId });
+    setBusy(s.status === "running");
     const pct = s.total_files ? Math.min(100, (s.done_files / s.total_files) * 100) : 0;
     $("bar").style.width = `${pct.toFixed(1)}%`;
     $("jobMsg").textContent = `[${s.phase}] ${s.message || ""}`;
@@ -474,6 +614,7 @@ async function pollJob() {
         $("jobMsg").textContent = "完成";
         log("执行完成。");
       }
+      if (state.jobKind !== "plan") toast(state.lastLog || "任务完成。", "ok");
     } else {
       const message = s.error || s.message || s.phase;
       if (state.jobKind === "plan") {
@@ -482,10 +623,12 @@ async function pollJob() {
         $("jobMsg").textContent = message;
       }
       log(`任务失败：${message}`);
+      toast(`任务失败：${message}`, "fail");
     }
     state.jobKind = "";
     state.jobId = "";
   } catch (err) {
+    setBusy(false);
     const message = `读取任务进度失败：${err.message}`;
     if (state.jobKind === "plan") showPlanError(message);
     log(message);
@@ -655,7 +798,8 @@ async function runManifests() {
     log("先选择源区和目标区。");
     return;
   }
-  if (!confirm(`重新抓取 ${base} 与 ${target} 的清单？会重新查询版本并下载清单。`)) return;
+  if (!await ask(`重新抓取 ${base} 与 ${target} 的清单，会重新查询版本并下载清单。`,
+    { title: "重抓清单" })) return;
   state.jobKind = "maint";
   setMaintDisabled(true);
   $("progressBox").hidden = false;
@@ -672,7 +816,7 @@ async function runManifests() {
 }
 
 async function runJournalClean() {
-  if (!confirm("清理目标目录已不存在的账本？有效账本不会动。")) return;
+  if (!await ask("清理目标目录已不存在的账本，有效账本不会动。", { title: "清理失效账本" })) return;
   state.jobKind = "maint";
   setMaintDisabled(true);
   $("progressBox").hidden = false;
@@ -701,9 +845,10 @@ async function runMaint(action, title, warning, extra) {
     return;
   }
 
-  const lines = [title, "", `目录：${dir}`];
+  const lines = [`目录：${dir}`];
   if (warning) lines.push("", warning);
-  if (!confirm(`${lines.join("\n")}\n\n继续？`)) return;
+  const danger = (action === "remove" || action === "rollback") && !(extra && extra.dry);
+  if (!await ask(lines.join("\n"), { title, danger, okText: danger ? "确认执行" : "继续" })) return;
 
   state.jobKind = "maint";
   setMaintDisabled(true);
@@ -732,7 +877,7 @@ $("refresh").addEventListener("click", detect);
 $("addLauncher").addEventListener("click", addLauncher);
 $("updateCheck").addEventListener("click", checkUpdate);
 $("calc").addEventListener("click", calc);
-$("targetDir").addEventListener("input", invalidatePlan);
+$("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute(); });
 $("run").addEventListener("click", runJob);
 $("cancel").addEventListener("click", cancelJob);
 $("btnRepair").addEventListener("click", () => runMaint(

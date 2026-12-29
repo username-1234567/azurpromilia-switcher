@@ -97,6 +97,28 @@ async function main() {
   context.updateTargetHint();
   assert.strictEqual(elements.calc.disabled, true);
   assert.match(elements.targetHint.textContent, /未检测到启动器/);
+
+  const storeMap = new Map();
+  context.localStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+  let shown = 0;
+  let closeCb = null;
+  elements.updateDlg.showModal = () => { shown += 1; };
+  elements.updateDlg.addEventListener = (ev, cb) => { if (ev === "close") closeCb = cb; };
+  elements.updateDownload.focus = () => {};
+  context.promptUpdate({ status: "update", current: "1.4.0", latest: "v1.5.0", url: "https://example.com" });
+  assert.strictEqual(shown, 1);
+  assert.match(elements.updateBody.textContent, /1\.4\.0.*v1\.5\.0/);
+  context.promptUpdate({ status: "update", current: "1.4.0", latest: "v1.5.0", url: "https://example.com" });
+  assert.strictEqual(shown, 1);
+  elements.updateDlg.returnValue = "skip";
+  closeCb();
+  assert.strictEqual(storeMap.get("azp-skip-update"), "v1.5.0");
+  vm.runInContext(`state.updatePrompted = false;`, context);
+  context.promptUpdate({ status: "update", current: "1.4.0", latest: "v1.5.0", url: "https://example.com" });
+  assert.strictEqual(shown, 1);
   console.log("UI runtime OK");
 }
 
