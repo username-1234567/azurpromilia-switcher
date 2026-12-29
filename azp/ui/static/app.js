@@ -1,5 +1,22 @@
 const TOKEN = document.querySelector('meta[name="azp-token"]').content;
-const state = { installs: [], base: "", target: "", defaults: {}, lastPlan: null, planId: "", channel: null, jobId: "", jobKind: "", timer: null };
+const META_VERSION = document.querySelector('meta[name="azp-version"]');
+const INITIAL_VERSION = META_VERSION && META_VERSION.content && META_VERSION.content !== "__AZP_VERSION__"
+  ? META_VERSION.content
+  : "";
+const state = {
+  version: INITIAL_VERSION,
+  userHome: "",
+  installs: [],
+  base: "",
+  target: "",
+  defaults: {},
+  lastPlan: null,
+  planId: "",
+  channel: null,
+  jobId: "",
+  jobKind: "",
+  timer: null,
+};
 
 const $ = (id) => document.getElementById(id);
 
@@ -48,12 +65,337 @@ function renderUpdate(result) {
 }
 
 const UPDATE_SKIP_KEY = "azp-skip-update";
+const WORKERS_KEY = "azp-workers";
+const LIMIT_MBPS_KEY = "azp-limit-mbps";
 
 function storage() {
   try {
     return typeof localStorage !== "undefined" ? localStorage : null;
   } catch (err) {
     return null;
+  }
+}
+
+function loadDownloadSettings() {
+  const store = storage();
+  if (!store) return;
+  const savedWorkers = store.getItem(WORKERS_KEY);
+  const savedLimit = store.getItem(LIMIT_MBPS_KEY);
+  if (savedWorkers !== null && savedWorkers !== "" && $("workers")) {
+    $("workers").value = savedWorkers;
+  }
+  if (savedLimit !== null && savedLimit !== "" && $("limitMbps")) {
+    $("limitMbps").value = savedLimit;
+  }
+}
+
+function saveDownloadSettings() {
+  const store = storage();
+  if (!store) return;
+  const workersVal = ($("workers").value || "").trim();
+  const limitVal = ($("limitMbps").value || "").trim();
+  if (workersVal !== "") store.setItem(WORKERS_KEY, workersVal);
+  if (limitVal !== "") store.setItem(LIMIT_MBPS_KEY, limitVal);
+}
+
+function readDownloadOptions() {
+  const opts = {};
+  const workersRaw = ($("workers").value || "").trim();
+  if (workersRaw !== "") {
+    const workers = Number(workersRaw);
+    if (!Number.isInteger(workers) || workers < 1 || workers > 64) {
+      throw new Error("并发数需为 1 到 64 之间的整数");
+    }
+    opts.workers = workers;
+  }
+  const limitRaw = ($("limitMbps").value || "").trim();
+  if (limitRaw !== "") {
+    const limit = Number(limitRaw);
+    if (!Number.isFinite(limit) || limit < 0 || limit > 10000) {
+      throw new Error("下载限速需在 0 到 10000 MB/s 之间（0 表示不限速）");
+    }
+    opts.limit_mbps = limit;
+  }
+  return opts;
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function sanitizePathText(text) {
+  let out = String(text ?? "");
+  if (state.userHome) {
+    const normalized = String(state.userHome).replace(/[\\/]+$/, "");
+    const m = normalized.match(/^(.*[\\/])([^\\/]+)$/);
+    if (m) {
+      const parentWin = m[1].replace(/\//g, "\\");
+      const parentPosix = m[1].replace(/\\/g, "/");
+      const homeWin = normalized.replace(/\//g, "\\");
+      const homePosix = normalized.replace(/\\/g, "/");
+      out = out.replace(new RegExp(escapeRegExp(homeWin), "gi"), `${parentWin}<USER>`);
+      out = out.replace(new RegExp(escapeRegExp(homePosix), "gi"), `${parentPosix}<USER>`);
+    }
+  }
+  out = out.replace(
+    /([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\r\n"'`<>|，。；：、（）()[\]]+)/gi,
+    "$1<USER>",
+  );
+  out = out.replace(
+    /((?:^|[\s"'(\[=:])[\\/]+Users[\\/]+)([^\\/\r\n"'`<>|，。；：、（）()[\]]+)/gi,
+    "$1<USER>",
+  );
+  out = out.replace(/([?&]token=)[^\s&"']+/gi, "$1<REDACTED>");
+  return out;
+}
+
+function buildDiagnosticReport() {
+  const lines = [
+    "=== azurpromilia-switcher 诊断报告 ===",
+    `版本：${state.version || "未知"}`,
+    `时间：${new Date().toISOString()}`,
+    `当前路线：源区=${state.base || "未选择"} -> 目标区=${state.target || "未选择"}`,
+  ];
+  const customDir = ($("targetDir").value || "").trim();
+  if (customDir) lines.push(`目标目录输入：${customDir}`);
+  const workersVal = ($("workers").value || "").trim() || "16";
+  const limitVal = ($("limitMbps").value || "").trim() || "0";
+  lines.push(`下载设置：并发=${workersVal}，限速=${limitVal} MB/s`);
+
+  lines.push("", "[客户端摘要]");
+  if (state.installs.length) {
+    for (const item of state.installs) {
+      const status = item.installed ? "游戏已安装" : item.root ? "启动器已安装" : "未安装";
+      lines.push(
+        `- ${item.label || item.key || "未知"} (${item.key || "-"}) | ${status}`
+        + ` | root=${item.root || "无"} | game=${item.game || "无"}`,
+      );
+    }
+  } else {
+    lines.push("- 未检测到客户端");
+  }
+
+  lines.push("", "[环境检查摘要]");
+  if (state.lastPlan) {
+    const p = state.lastPlan;
+    if (p.stats) {
+      lines.push(
+        `- 计划摘要：硬链接 ${Number(p.stats.link_files || 0)}，已就绪 ${Number(p.stats.ready_files || 0)}`
+        + `，需下载 ${Number(p.stats.download_files || 0)} (${gib(p.stats.download_bytes)})`,
+      );
+    }
+    const envItems = p.env || [];
+    if (envItems.length) {
+      for (const item of envItems) {
+        lines.push(`- [${item.status}] ${item.name}: ${item.detail || item.status}`);
+      }
+    } else {
+      lines.push("- 无环境检查项");
+    }
+  } else {
+    lines.push("- 未计算计划");
+  }
+
+  const logText = ($("log").textContent || "").trim();
+  lines.push("", "[最近日志]", logText || "（无日志）");
+  return sanitizePathText(lines.join("\n"));
+}
+
+const REPO_URL = "https://github.com/username-1234567/azurpromilia-switcher";
+const MAX_FEEDBACK_URL_LEN = 5500;
+
+function regionOptionLabel(key) {
+  const map = {
+    cn: "国服官服 (cn)",
+    bili: "哔哩哔哩服 (bili)",
+    global: "台服 (global)",
+    jp: "日服 Yostar (jp)",
+  };
+  return map[key] || "其他 / 不涉及";
+}
+
+function filesystemOptionLabel() {
+  const envItems = state.lastPlan && Array.isArray(state.lastPlan.env) ? state.lastPlan.env : [];
+  const volItem = envItems.find((item) => /同卷|文件系统|硬链接/.test(String(item.name || "")));
+  if (!volItem) return "不确定";
+  if (volItem.status === "ok") return "是（同盘 NTFS / ReFS）";
+  if (volItem.status === "fail") return "否（不同分区或 exFAT / FAT32）";
+  return "不确定";
+}
+
+function buildFeedbackUrl(opts = {}) {
+  const kind = opts.kind || "bug";
+  if (kind === "discussion") {
+    return { url: `${REPO_URL}/discussions`, diagCopiedNeeded: false, fullDiag: "" };
+  }
+  const summary = sanitizePathText((opts.summary || "").trim());
+  const body = sanitizePathText((opts.body || "").trim());
+  const includeDiag = Boolean(opts.includeDiag);
+
+  if (kind === "feature") {
+    const params = new URLSearchParams();
+    params.set("template", "feature_request.yml");
+    if (summary) {
+      params.set("title", `[Feature] ${summary}`);
+      params.set("summary", summary);
+    }
+    if (body) params.set("scenario", body);
+    return {
+      url: `${REPO_URL}/issues/new?${params.toString()}`,
+      diagCopiedNeeded: false,
+      fullDiag: "",
+    };
+  }
+
+  const fullDiag = includeDiag ? buildDiagnosticReport() : "";
+  const makeUrl = (logsText) => {
+    const params = new URLSearchParams();
+    params.set("template", "bug_report.yml");
+    if (summary) params.set("title", `[Bug] ${summary}`);
+    if (state.version) params.set("version", `azp ${state.version}`);
+    params.set("source_region", regionOptionLabel(state.base));
+    params.set("target_region", regionOptionLabel(state.target));
+    params.set("filesystem", filesystemOptionLabel());
+    if (body) params.set("steps", body);
+    if (logsText) params.set("logs", logsText);
+    return `${REPO_URL}/issues/new?${params.toString()}`;
+  };
+
+  if (!includeDiag) {
+    return { url: makeUrl(""), diagCopiedNeeded: false, fullDiag: "" };
+  }
+  const direct = makeUrl(fullDiag);
+  if (direct.length <= MAX_FEEDBACK_URL_LEN) {
+    return { url: direct, diagCopiedNeeded: false, fullDiag };
+  }
+  const placeholder = "（诊断报告较长，已复制到剪贴板，请按 Ctrl+V 粘贴；如未复制，点「复制诊断信息」）";
+  return { url: makeUrl(placeholder), diagCopiedNeeded: true, fullDiag };
+}
+
+function syncFeedbackFields() {
+  const kind = $("fbKind") ? $("fbKind").value : "bug";
+  const isDiscussion = kind === "discussion";
+  const isBug = kind === "bug";
+  if ($("fbSummaryRow")) $("fbSummaryRow").hidden = isDiscussion;
+  if ($("fbBodyRow")) $("fbBodyRow").hidden = isDiscussion;
+  if ($("fbDiagRow")) $("fbDiagRow").hidden = !isBug;
+  if ($("fbSubmit")) {
+    $("fbSubmit").textContent = isDiscussion ? "打开讨论区" : "提交到 GitHub";
+  }
+}
+
+function openFeedbackDialog() {
+  const dlg = $("feedbackDlg");
+  if (!dlg || typeof dlg.showModal !== "function") {
+    const built = buildFeedbackUrl({ kind: "bug", includeDiag: true });
+    if (built.diagCopiedNeeded) copyDiagnosticReport();
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      window.open(built.url, "_blank", "noopener");
+    }
+    return;
+  }
+  syncFeedbackFields();
+  dlg.showModal();
+  if ($("fbKind")) $("fbKind").focus();
+}
+
+async function submitFeedback() {
+  const kind = $("fbKind") ? $("fbKind").value : "bug";
+  const summary = $("fbSummary") ? $("fbSummary").value : "";
+  const body = $("fbBody") ? $("fbBody").value : "";
+  const includeDiag = $("fbIncludeDiag") ? Boolean($("fbIncludeDiag").checked) : false;
+  const built = buildFeedbackUrl({ kind, summary, body, includeDiag });
+
+  if (built.diagCopiedNeeded) {
+    await copyDiagnosticReport();
+    toast("诊断信息较长，已复制到剪贴板，请在页面中粘贴", "ok");
+  }
+  if (typeof window !== "undefined" && typeof window.open === "function") {
+    window.open(built.url, "_blank", "noopener");
+  }
+  const dlg = $("feedbackDlg");
+  if (dlg && typeof dlg.close === "function") dlg.close("submitted");
+}
+
+function downloadDiagnosticFile(text) {
+  if (typeof Blob === "undefined" || typeof URL === "undefined"
+      || typeof URL.createObjectURL !== "function") {
+    return false;
+  }
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "azp-diagnostic.txt";
+  if (document.body && typeof document.body.appendChild === "function") {
+    document.body.appendChild(a);
+    if (typeof a.click === "function") a.click();
+    if (typeof a.remove === "function") a.remove();
+  }
+  setTimeout(() => {
+    if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+  }, 1000);
+  return true;
+}
+
+async function copyDiagnosticReport() {
+  const report = buildDiagnosticReport();
+  if (typeof navigator !== "undefined" && navigator.clipboard
+      && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(report);
+      toast("已复制诊断信息（已隐藏用户名）", "ok");
+      log("已复制诊断信息到剪贴板（用户名已替换为 <USER>）。");
+      return "clipboard";
+    } catch (err) {
+    }
+  }
+  try {
+    if (document.body && typeof document.body.appendChild === "function"
+        && typeof document.execCommand === "function") {
+      const ta = document.createElement("textarea");
+      ta.value = report;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const copied = document.execCommand("copy");
+      if (typeof ta.remove === "function") ta.remove();
+      if (copied) {
+        toast("已复制诊断信息（已隐藏用户名）", "ok");
+        log("已复制诊断信息到剪贴板（用户名已替换为 <USER>）。");
+        return "execCommand";
+      }
+    }
+  } catch (err) {
+  }
+  if (downloadDiagnosticFile(report)) {
+    toast("剪贴板不可用，已导出 azp-diagnostic.txt", "ok");
+    log("已导出诊断文件 azp-diagnostic.txt（用户名已替换为 <USER>）。");
+    return "download";
+  }
+  toast("复制失败，请手动复制日志", "fail");
+  log("复制诊断信息失败：当前环境不支持剪贴板或文件导出。");
+  return "failed";
+}
+
+async function pickDir(inputId, btnId, opts = {}) {
+  const input = $(inputId);
+  const btn = $(btnId);
+  const initial = (input.value || "").trim() || opts.fallbackInitial || "";
+  if (btn) btn.disabled = true;
+  try {
+    const r = await call("/api/pick-dir", { initial, title: opts.title || "选择文件夹" });
+    if (r.cancelled || !r.path) return;
+    input.value = r.path;
+    if (typeof opts.onPicked === "function") opts.onPicked(r.path);
+    log(`已选择目录：${r.path}`);
+  } catch (err) {
+    log(`选择目录失败：${err.message}`);
+    toast(`选择目录失败：${err.message}`, "fail");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -153,7 +495,7 @@ function renderRoute() {
   srcNode.dataset.region = src ? regionGroup(src.key) : "";
   srcNode.dataset.empty = src ? "" : "1";
   $("routeSourceName").textContent = src ? src.label : "未选择";
-  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : "在下方选择一个已安装游戏的客户端";
+  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : "选择已安装的客户端";
   tgtNode.dataset.region = tgt ? regionGroup(tgt.key) : "";
   tgtNode.dataset.empty = tgt ? "" : "1";
   $("routeTargetName").textContent = tgt ? tgt.label : "未选择";
@@ -184,8 +526,8 @@ function renderCards() {
   const box = $("cards");
   box.innerHTML = "";
   if (!state.installs.length) {
-    box.innerHTML = '<p class="empty">没有找到启动器。先安装任意一个区的官方启动器，装完点「重新检测」。'
-      + '装在非标准位置时，展开下方「启动器装在其他位置」手动添加。</p>';
+    box.innerHTML = '<p class="empty">没有找到启动器。先安装任意区的官方启动器，装完点「重新检测」；'
+      + '若装在其他位置，展开「启动器装在其他位置？」手动添加。</p>';
     return;
   }
   for (const item of state.installs) {
@@ -212,7 +554,7 @@ function renderCards() {
       const src = state.channel.sources || {};
       channelHint = `<p class="hint">当前：${escapeHtml(state.channel.current_label || "未知")}`
         + ` · 官服源 ${src.official ? "就绪" : "缺失"}`
-        + ` · B服源 ${src.bilibili ? "就绪" : "缺失"}</p>`;
+        + ` · B 服源 ${src.bilibili ? "就绪" : "缺失"}</p>`;
     }
     card.innerHTML = `
       <div class="card-head">
@@ -220,10 +562,10 @@ function renderCards() {
         <span class="pill ${item.installed ? "ok" : "warn"}">${status}</span>
       </div>
       ${variants ? `<div class="segmented">${variants}</div>` : ""}
-      <p class="path">${escapeHtml(item.game || item.root || "还没有安装启动器")}</p>
+      <p class="path">${escapeHtml(item.game || item.root || "未安装启动器")}</p>
       ${channelHint}
       <div class="card-foot">
-        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${active ? "✓ 当前源区" : "用作源区"}</button>
+        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${active ? "当前源区" : "用作源区"}</button>
         ${installer}${home}
       </div>`;
     card.querySelector(".card-foot button").addEventListener("click", () => {
@@ -268,7 +610,7 @@ async function loadChannelInfo() {
 async function switchChannel(to) {
   const info = state.channel;
   if (!info || !info.current) {
-    log("没有识别到当前渠道，无法切换。");
+    log("未识别到当前渠道，无法切换。");
     return;
   }
   if (info.current === to) return;
@@ -276,17 +618,17 @@ async function switchChannel(to) {
   if (!info.sources || !info.sources[to]) {
     if (to === "bilibili") {
       $("maintHint").innerHTML =
-        '还没有哔哩哔哩服的渠道源。需要先安装 B 服启动器：'
+        '缺少 B 服渠道源。请先'
         + '<a href="https://www.biligame.com/detail/?id=111392" target="_blank" rel="noopener">'
-        + '下载哔哩哔哩服启动器</a>，装好后在 B 服客户端点「提取当前渠道源」。';
-      log("缺少 B 服渠道源：先安装 B 服启动器，装好后提取一次渠道源。");
+        + '下载 B 服启动器</a>，安装后点「提取当前渠道源」。';
+      log("缺少 B 服渠道源：先安装 B 服启动器，再提取渠道源。");
     } else {
-      log(`还没有${labels[to] || to}的渠道源。先在同渠道客户端里提取一次，或把源放进 out/cn_sources。`);
+      log(`缺少${labels[to] || to}渠道源。先在同渠道客户端提取，或放到 out/cn_sources。`);
     }
     return;
   }
-  const text = `${labels[info.current] || info.current} → ${labels[to] || to}\n\n`
-    + "会替换客户端里的渠道配置与登录组件，游戏必须已关闭。";
+  const text = `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
+    + "会替换客户端里的渠道配置与登录组件，请先关闭游戏。";
   if (!await ask(text, { title: "切换渠道" })) return;
   runMaint("channel-switch", "切换渠道", "切换前会备份当前渠道文件。",
     { from: info.current, to });
@@ -324,7 +666,7 @@ function renderTargets() {
 function updateTargetHint() {
   const dir = state.defaults[state.target] || "";
   const item = state.installs.find((x) => x.key === state.target);
-  $("targetDir").placeholder = dir || "留空则使用源区同盘的默认目录";
+  $("targetDir").placeholder = dir || "留空使用默认目录";
   renderRoute();
   if (!item || !item.root) {
     $("targetHint").textContent = item
@@ -345,6 +687,8 @@ async function detect() {
   $("refresh").disabled = true;
   try {
     const data = await call("/api/detect");
+    if (data.version) state.version = data.version;
+    if (data.user_home) state.userHome = data.user_home;
     state.installs = data.installs || [];
     state.defaults = data.defaults || {};
     if (!state.base) {
@@ -479,7 +823,7 @@ function showPlan(data) {
   if (typeof $("planPanel").scrollIntoView === "function") {
     $("planPanel").scrollIntoView({ behavior: "smooth", block: "start" });
   }
-  toast(data.env_ok ? "计划已就绪，核对后可开始执行。" : "计划已生成，但环境检查有致命项。",
+  toast(data.env_ok ? "计划已就绪" : "环境检查有致命项，请先处理",
     data.env_ok ? "ok" : "fail");
   log(`计划完成：需下载 ${gib(data.stats.download_bytes)}，新增占用 ${gib(data.need_bytes)}`);
 }
@@ -488,6 +832,14 @@ async function calc() {
   const target = $("target").value;
   if (!state.base || !target) {
     log("先选择一个源区和一个目标区。");
+    return;
+  }
+  let dlOpts = {};
+  try {
+    dlOpts = readDownloadOptions();
+  } catch (err) {
+    log(`下载设置无效：${err.message}`);
+    toast(err.message, "fail");
     return;
   }
   state.lastPlan = null;
@@ -511,6 +863,7 @@ async function calc() {
       target,
       target_dir: $("targetDir").value.trim(),
       out: "out",
+      ...dlOpts,
     });
     state.jobId = r.id;
     log("已启动计划计算。日服首次核对可能需要几分钟。");
@@ -528,6 +881,14 @@ async function runJob() {
     log("计划已失效，请重新计算。");
     return;
   }
+  let dlOpts = {};
+  try {
+    dlOpts = readDownloadOptions();
+  } catch (err) {
+    log(`下载设置无效：${err.message}`);
+    toast(err.message, "fail");
+    return;
+  }
   const lines = [
     `目标目录：${p.target.dir}`,
     `硬链接 ${p.stats.link_files.toLocaleString()} 个`,
@@ -542,7 +903,7 @@ async function runJob() {
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "正在启动…";
   try {
-    const r = await call("/api/run", { plan_id: planId });
+    const r = await call("/api/run", { plan_id: planId, ...dlOpts });
     state.planId = "";
     state.jobId = r.id;
     log(`任务已启动：${r.id}`);
@@ -772,9 +1133,9 @@ async function refreshJournals() {
     if (!entries.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "这个目录没有账本";
+      opt.textContent = "暂无账本";
       select.appendChild(opt);
-      $("journalHint").textContent = "没有账本：本工具还没有向这个目录写过文件。";
+      $("journalHint").textContent = "本工具还没向这个目录写过文件。";
       return;
     }
     for (const item of entries) {
@@ -840,15 +1201,29 @@ async function runMaint(action, title, warning, extra) {
     return;
   }
   if ((action === "repair" || action === "verify") && !context.key) {
-    $("maintHint").textContent = "无法识别这个目录的区服，请重新计算计划后再维护。";
+    $("maintHint").textContent = "无法识别该目录的区服，请重新计算计划后再维护。";
     log("维护已阻止：目录与区服未绑定。");
     return;
+  }
+
+  let dlOpts = {};
+  if (action === "repair") {
+    try {
+      dlOpts = readDownloadOptions();
+    } catch (err) {
+      log(`下载设置无效：${err.message}`);
+      toast(err.message, "fail");
+      return;
+    }
   }
 
   const lines = [`目录：${dir}`];
   if (warning) lines.push("", warning);
   const danger = (action === "remove" || action === "rollback") && !(extra && extra.dry);
-  if (!await ask(lines.join("\n"), { title, danger, okText: danger ? "确认执行" : "继续" })) return;
+  const okText = danger
+    ? (action === "remove" ? "移入回收站" : "确认回滚")
+    : "继续";
+  if (!await ask(lines.join("\n"), { title, danger, okText })) return;
 
   state.jobKind = "maint";
   setMaintDisabled(true);
@@ -862,6 +1237,7 @@ async function runMaint(action, title, warning, extra) {
       out: "out",
       base: context.base,
       key: context.key,
+      ...dlOpts,
       ...(extra || {}),
     });
     state.jobId = r.id;
@@ -875,6 +1251,24 @@ async function runMaint(action, title, warning, extra) {
 
 $("refresh").addEventListener("click", detect);
 $("addLauncher").addEventListener("click", addLauncher);
+$("pickLauncher").addEventListener("click", () => pickDir(
+  "launcherPath", "pickLauncher", { title: "选择启动器安装目录" }));
+$("pickTargetDir").addEventListener("click", () => pickDir(
+  "targetDir", "pickTargetDir", {
+    title: "选择目标目录",
+    fallbackInitial: state.defaults[state.target] || "",
+    onPicked: () => { invalidatePlan(); renderRoute(); },
+  }));
+$("workers").addEventListener("change", saveDownloadSettings);
+$("limitMbps").addEventListener("change", saveDownloadSettings);
+$("copyDiag").addEventListener("click", copyDiagnosticReport);
+$("feedbackBtn").addEventListener("click", openFeedbackDialog);
+$("fbKind").addEventListener("change", syncFeedbackFields);
+$("fbSubmit").addEventListener("click", submitFeedback);
+$("fbExport").addEventListener("click", () => {
+  const ok = downloadDiagnosticFile(buildDiagnosticReport());
+  toast(ok ? "已导出脱敏诊断报告 azp-diagnostic.txt" : "当前环境不支持导出文件", ok ? "ok" : "fail");
+});
 $("updateCheck").addEventListener("click", checkUpdate);
 $("calc").addEventListener("click", calc);
 $("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute(); });
@@ -891,7 +1285,7 @@ $("btnJournalPreview").addEventListener("click", () => {
     log("没有可回滚的账本。");
     return;
   }
-  runMaint("rollback", "预览回滚（不改动文件）",
+  runMaint("rollback", "预览回滚",
     "只统计会删除与还原多少，不会改动文件。", { id, dry: true });
 });
 $("btnJournalRollback").addEventListener("click", () => {
@@ -900,7 +1294,7 @@ $("btnJournalRollback").addEventListener("click", () => {
     log("没有可回滚的账本。");
     return;
   }
-  runMaint("rollback", "回滚选中的账本",
+  runMaint("rollback", "回滚选中账本",
     "会删除本工具新建的文件，并还原被覆盖的备份。", { id });
 });
 $("btnRemove").addEventListener("click", () => runMaint(
@@ -927,6 +1321,7 @@ $("btnChannelExtract").addEventListener("click", () => {
 });
 $("clear").addEventListener("click", () => { $("log").textContent = ""; });
 
+loadDownloadSettings();
 log("界面已就绪。计算计划是只读操作；点「开始执行」才会写入目标目录。");
 detect();
 refreshUpdate();

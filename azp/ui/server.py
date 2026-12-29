@@ -34,6 +34,7 @@ ROUTES = {
     "/api/update-status": lambda payload: update.status(),
     "/api/update-check": lambda payload: update.check(manual=True),
     "/api/add-launcher": backend.add_launcher,
+    "/api/pick-dir": backend.pick_dir,
     "/api/plan": backend.plan_preview,
 
     "/api/open": backend.open_path,
@@ -77,7 +78,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b"forbidden", "text/plain; charset=utf-8")
                 return
             html = (STATIC / "index.html").read_text("utf-8")
-            self._send(200, html.replace("__AZP_TOKEN__", TOKEN).encode("utf-8"),
+            html = html.replace("__AZP_TOKEN__", TOKEN).replace("__AZP_VERSION__", __version__)
+            self._send(200, html.encode("utf-8"),
                        "text/html; charset=utf-8")
             return
         if parsed.path.startswith("/static/"):

@@ -4,12 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="azp-token" content="__AZP_TOKEN__">
+  <meta name="azp-version" content="__AZP_VERSION__">
   <meta name="color-scheme" content="dark light">
   <title>azurpromilia-switcher</title>
   <script>
     (function () {
       var saved = null;
-      try { saved = localStorage.getItem("azp-theme"); } catch (e) {}
+      try {
+        var param = new URLSearchParams(location.search).get("theme");
+        saved = (param === "light" || param === "dark") ? param : localStorage.getItem("azp-theme");
+      } catch (e) {}
       document.documentElement.dataset.theme = saved === "light" ? "light" : "dark";
       document.addEventListener("DOMContentLoaded", function () {
         var btn = document.getElementById("themeToggle");
@@ -41,6 +45,15 @@
       </div>
     </div>
     <div class="topbar-tools">
+      <a class="footer-link" href="https://github.com/username-1234567/azurpromilia-switcher"
+         target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub 主页
+      </a>
+      <button class="footer-link footer-button" id="updateCheck" type="button">检查更新</button>
+      <button class="footer-link footer-button" id="feedbackBtn" type="button">反馈问题</button>
+      <span class="update-status" id="updateStatus" aria-live="polite"></span>
+      <a class="footer-link" id="updateLink" target="_blank" rel="noopener" hidden>下载新版</a>
       <span class="badge" id="conn">正在检测…</span>
       <button class="ghost icon small theme-toggle" id="themeToggle" type="button" title="切换到浅色" aria-label="切换到浅色">
         <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
@@ -53,7 +66,7 @@
     <div class="route-node" id="routeSource">
       <span class="route-role">源区（只读）</span>
       <strong class="route-name" id="routeSourceName">未选择</strong>
-      <span class="route-path" id="routeSourcePath">在下方选择一个已安装游戏的客户端</span>
+      <span class="route-path" id="routeSourcePath">选择已安装的客户端</span>
     </div>
     <div class="route-line" aria-hidden="true">
       <span class="route-track"></span>
@@ -73,7 +86,7 @@
           <span class="step-num" aria-hidden="true">1</span>
           <div class="step-title">
             <h2>选择源区</h2>
-            <p>已安装的客户端作为文件来源，全程只读取。</p>
+            <p>作为文件来源，全程只读。</p>
           </div>
           <button class="ghost small" id="refresh">重新检测</button>
         </div>
@@ -86,9 +99,12 @@
           <div class="launcher-form">
             <label class="field">
               <span>启动器路径</span>
-              <input id="launcherPath" placeholder="启动器 exe 或安装目录" spellcheck="false">
+              <div class="input-row">
+                <input id="launcherPath" placeholder="启动器 exe 或安装目录" spellcheck="false">
+                <button class="ghost" id="pickLauncher" type="button">浏览…</button>
+              </div>
             </label>
-            <button class="ghost" id="addLauncher">添加</button>
+            <button class="ghost" id="addLauncher" type="button">添加启动器</button>
           </div>
         </details>
       </section>
@@ -98,7 +114,7 @@
           <span class="step-num" aria-hidden="true">2</span>
           <div class="step-title">
             <h2>选择目标区与目录</h2>
-            <p>计算计划只读取清单和本地文件，不会写入任何客户端。</p>
+            <p>计算计划只读，不会写入任何客户端。</p>
           </div>
         </div>
         <div class="target-form">
@@ -108,11 +124,28 @@
           </label>
           <label class="field">
             <span>目标目录</span>
-            <input id="targetDir" placeholder="留空使用默认目录" spellcheck="false">
+            <div class="input-row">
+              <input id="targetDir" placeholder="留空使用默认目录" spellcheck="false">
+              <button class="ghost" id="pickTargetDir" type="button">浏览…</button>
+            </div>
           </label>
           <button class="primary" id="calc">计算计划</button>
         </div>
         <p class="hint" id="targetHint"></p>
+        <details class="fold download-settings" id="downloadSettings">
+          <summary>下载设置</summary>
+          <div class="download-form">
+            <label class="field">
+              <span>并发数（1–64）</span>
+              <input id="workers" type="number" min="1" max="64" step="1" value="16" inputmode="numeric">
+            </label>
+            <label class="field">
+              <span>限速（MB/s，0 不限速）</span>
+              <input id="limitMbps" type="number" min="0" max="10000" step="0.5" value="0" inputmode="decimal">
+            </label>
+          </div>
+          <p class="hint">修改后自动保存在本机，用于下载差异和按清单修复。</p>
+        </details>
       </section>
 
       <section class="panel step" id="planPanel" hidden>
@@ -120,7 +153,7 @@
           <span class="step-num" aria-hidden="true">3</span>
           <div class="step-title">
             <h2>核对计划并执行</h2>
-            <p>确认数量与占用后再开始；写入会记入账本，可回滚。</p>
+            <p>确认后开始；写入会记入账本，可回滚。</p>
           </div>
           <span class="badge" id="planBadge"></span>
         </div>
@@ -140,9 +173,8 @@
         <div class="panel-head">
           <div class="step-title">
             <h2>维护</h2>
-            <p>校验、修复、回滚或删除已有客户端目录。</p>
           </div>
-          <span class="badge" id="maintBadge">先计算计划</span>
+          <span class="badge" id="maintBadge">未选择目录</span>
         </div>
 
         <label class="field">
@@ -157,8 +189,8 @@
             <div class="tool-row">
               <button class="ghost" id="btnVerify" title="按清单抽样核对 20 个文件">抽检</button>
               <button class="ghost" id="btnVerifyFull" title="逐个核对清单内所有文件">全量校验</button>
-              <button class="ghost" id="btnRepair" title="重新下载校验不符的文件">按清单修复</button>
-              <button class="ghost" id="btnRepairFull" title="重新下载所有与清单不符的文件">全量修复</button>
+              <button class="ghost" id="btnRepair" title="仅重新下载校验不符的文件">按清单修复</button>
+              <button class="ghost" id="btnRepairFull" title="重新下载全部与清单不符的文件">全量修复</button>
             </div>
           </div>
 
@@ -207,7 +239,10 @@
       <section class="panel activity">
         <div class="panel-head">
           <h2>任务与日志</h2>
-          <button class="ghost small" id="clear">清空日志</button>
+          <div class="panel-actions">
+            <button class="ghost small" id="copyDiag" type="button">复制诊断信息</button>
+            <button class="ghost small" id="clear" type="button">清空日志</button>
+          </div>
         </div>
         <div class="progress" id="progressBox" hidden>
           <div class="bar"><span id="bar"></span></div>
@@ -216,23 +251,11 @@
             <button class="ghost small" id="cancel" disabled>取消</button>
           </div>
         </div>
-        <p class="job-idle">当前没有运行中的任务。</p>
+        <p class="job-idle">当前没有运行中的任务</p>
         <pre class="log" id="log" aria-live="polite"></pre>
       </section>
     </aside>
   </div>
-
-  <footer class="footer">
-    <a class="footer-link" href="https://github.com/username-1234567/azurpromilia-switcher"
-       target="_blank" rel="noopener">
-      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-      GitHub 主页
-    </a>
-    <span>MIT License</span>
-    <button class="footer-link footer-button" id="updateCheck" type="button">检查更新</button>
-    <span class="update-status" id="updateStatus" aria-live="polite"></span>
-    <a class="footer-link" id="updateLink" target="_blank" rel="noopener" hidden>下载新版</a>
-  </footer>
 
   <dialog class="dialog" id="confirmDlg" aria-labelledby="confirmTitle">
     <form method="dialog">
@@ -253,6 +276,40 @@
         <button class="ghost" value="skip" id="updateSkip">跳过此版本</button>
         <button class="ghost" value="later">稍后</button>
         <button class="primary" value="download" id="updateDownload">下载新版</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="feedbackDlg" aria-labelledby="feedbackTitle">
+    <form method="dialog" id="feedbackForm">
+      <h3 id="feedbackTitle">反馈与建议</h3>
+      <p class="dialog-body">提交时会在浏览器打开 GitHub。诊断信息会自动将 Windows 用户名替换为 &lt;USER&gt; 并遮蔽 token。</p>
+      <div class="feedback-form">
+        <label class="field">
+          <span>类型</span>
+          <select id="fbKind">
+            <option value="bug">报告 Bug</option>
+            <option value="feature">功能建议</option>
+            <option value="discussion">讨论区交流</option>
+          </select>
+        </label>
+        <label class="field" id="fbSummaryRow">
+          <span>标题</span>
+          <input id="fbSummary" maxlength="100" placeholder="一句话描述问题或建议">
+        </label>
+        <label class="field" id="fbBodyRow">
+          <span>补充说明（可选）</span>
+          <textarea id="fbBody" rows="3" maxlength="2000" placeholder="复现步骤、使用场景或期望效果"></textarea>
+        </label>
+        <label class="feedback-check" id="fbDiagRow">
+          <input type="checkbox" id="fbIncludeDiag" checked>
+          <span>附带脱敏诊断信息（过长时复制到剪贴板）</span>
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button class="ghost" type="button" id="fbExport">导出诊断文件</button>
+        <button class="ghost" value="cancel">关闭</button>
+        <button class="primary" type="button" id="fbSubmit">提交到 GitHub</button>
       </div>
     </form>
   </dialog>

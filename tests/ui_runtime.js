@@ -22,14 +22,20 @@ const document = {
   createElement: () => makeElement(),
 };
 const requests = [];
+let pickDirResponse = { ok: true, cancelled: false, path: "D:/Picked/AzurPromilia_TC_game" };
+const pickDirRequests = [];
 const fetch = (path, options) => {
   if (path === "/api/run") {
     requests.push(JSON.parse(options.body));
     return Promise.resolve({ json: async () => ({ ok: true, id: `job${requests.length}` }) });
   }
+  if (path === "/api/pick-dir") {
+    pickDirRequests.push(JSON.parse(options.body));
+    return Promise.resolve({ json: async () => pickDirResponse });
+  }
   return new Promise(() => {});
 };
-const context = { document, console, fetch, confirm: () => true, setTimeout: () => {} };
+const context = { document, console, fetch, URLSearchParams, confirm: () => true, setTimeout: () => {} };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync("azp/ui/static/app.js", "utf8"), context);
 
@@ -119,6 +125,136 @@ async function main() {
   vm.runInContext(`state.updatePrompted = false;`, context);
   context.promptUpdate({ status: "update", current: "1.4.0", latest: "v1.5.0", url: "https://example.com" });
   assert.strictEqual(shown, 1);
+
+  // 下载设置：持久化、校验与透传
+  elements.workers.value = "8";
+  elements.limitMbps.value = "5.5";
+  context.saveDownloadSettings();
+  assert.strictEqual(storeMap.get("azp-workers"), "8");
+  assert.strictEqual(storeMap.get("azp-limit-mbps"), "5.5");
+  elements.workers.value = "";
+  elements.limitMbps.value = "";
+  context.loadDownloadSettings();
+  assert.strictEqual(elements.workers.value, "8");
+  assert.strictEqual(elements.limitMbps.value, "5.5");
+  assert.deepStrictEqual({ ...context.readDownloadOptions() }, { workers: 8, limit_mbps: 5.5 });
+
+  elements.workers.value = "99";
+  assert.throws(() => context.readDownloadOptions(), /并发数/);
+  elements.workers.value = "8";
+  elements.limitMbps.value = "-1";
+  assert.throws(() => context.readDownloadOptions(), /限速/);
+  elements.limitMbps.value = "5.5";
+
+  vm.runInContext(`
+    state.base = "cn";
+    state.target = "global";
+    state.planId = "dl-plan";
+    state.lastPlan = {
+      target: { key: "global", dir: "D:/confirmed" },
+      base: { game: "D:/src" },
+      stats: { link_files: 1, ready_files: 0, download_files: 2, download_bytes: 1024 },
+      env_ok: true,
+    };
+  `, context);
+  await context.runJob();
+  assert.deepStrictEqual(requests[requests.length - 1], {
+    plan_id: "dl-plan",
+    workers: 8,
+    limit_mbps: 5.5,
+  });
+
+  // 目录选择弹窗回填并失效计划
+  vm.runInContext(`state.planId = "before-pick"; state.lastPlan = { target: { dir: "D:/old" } };`, context);
+  elements.targetDir.value = "D:/old";
+  pickDirResponse = { ok: true, cancelled: false, path: "D:/Picked/AzurPromilia_TC_game" };
+  await context.pickDir("targetDir", "pickTargetDir", {
+    title: "选择目标目录",
+    onPicked: () => { context.invalidatePlan(); context.renderRoute(); },
+  });
+  assert.strictEqual(elements.targetDir.value, "D:/Picked/AzurPromilia_TC_game");
+  assert.strictEqual(elements.run.disabled, true);
+  assert.strictEqual(pickDirRequests[0].initial, "D:/old");
+
+  pickDirResponse = { ok: true, cancelled: true, path: "" };
+  await context.pickDir("targetDir", "pickTargetDir", {});
+  assert.strictEqual(elements.targetDir.value, "D:/Picked/AzurPromilia_TC_game");
+
+  // 路径脱敏与诊断报告生成
+  vm.runInContext(`
+    state.version = "0.3.2";
+    state.userHome = "D:\\\\CustomProfiles\\\\SecretName";
+    state.installs = [
+      { key: "cn", label: "国服", root: "C:\\\\Users\\\\Alice\\\\Games\\\\CN", game: "C:\\\\Users\\\\Alice\\\\Games\\\\CN\\\\AzurPromilia_Game", installed: true },
+    ];
+    state.lastPlan = {
+      stats: { link_files: 10, ready_files: 2, download_files: 3, download_bytes: 1048576 },
+      env: [{ name: "同卷检查", status: "ok", detail: "c:/users/Bob_01/Games 位于 NTFS" }],
+    };
+  `, context);
+  elements.log.textContent =
+    "[12:00:00] 启动器：C:\\Users\\John Doe\\Desktop\\launcher.exe\n"
+    + "[12:00:01] 家目录：D:\\CustomProfiles\\SecretName\\out\n"
+    + "[12:00:02] http://127.0.0.1:8000/?token=topsecret123";
+  const report = context.buildDiagnosticReport();
+  assert.match(report, /版本：0\.3\.2/);
+  assert.match(report, /C:\\Users\\<USER>\\Games\\CN/);
+  assert.match(report, /c:\/users\/<USER>\/Games/);
+  assert.match(report, /C:\\Users\\<USER>\\Desktop\\launcher\.exe/);
+  assert.match(report, /D:\\CustomProfiles\\<USER>\\out/);
+  assert.match(report, /\?token=<REDACTED>/);
+  assert.ok(!report.includes("Alice"));
+  assert.ok(!report.includes("Bob_01"));
+  assert.ok(!report.includes("John Doe"));
+  assert.ok(!report.includes("SecretName"));
+  assert.ok(!report.includes("topsecret123"));
+
+  let copiedText = "";
+  context.navigator = {
+    clipboard: {
+      writeText: async (text) => { copiedText = text; },
+    },
+  };
+  const copyMode = await context.copyDiagnosticReport();
+  assert.strictEqual(copyMode, "clipboard");
+  assert.strictEqual(
+    copiedText.replace(/^时间：.*$/m, "时间：<TS>"),
+    report.replace(/^时间：.*$/m, "时间：<TS>"),
+  );
+
+  // 反馈 URL 预填与超长降级
+  const bugBuilt = context.buildFeedbackUrl({
+    kind: "bug",
+    summary: "计算计划卡住",
+    body: "路径 C:\\Users\\Alice\\test",
+    includeDiag: true,
+  });
+  const bugUrl = new URL(bugBuilt.url);
+  assert.strictEqual(bugUrl.searchParams.get("template"), "bug_report.yml");
+  assert.strictEqual(bugUrl.searchParams.get("title"), "[Bug] 计算计划卡住");
+  assert.strictEqual(bugUrl.searchParams.get("version"), "azp 0.3.2");
+  assert.strictEqual(bugUrl.searchParams.get("source_region"), "国服官服 (cn)");
+  assert.strictEqual(bugUrl.searchParams.get("target_region"), "台服 (global)");
+  assert.strictEqual(bugUrl.searchParams.get("filesystem"), "是（同盘 NTFS / ReFS）");
+  assert.strictEqual(bugUrl.searchParams.get("steps"), "路径 C:\\Users\\<USER>\\test");
+  assert.ok(!bugUrl.searchParams.get("logs").includes("Alice"));
+  assert.strictEqual(bugBuilt.diagCopiedNeeded, false);
+
+  elements.log.textContent = "x".repeat(8000);
+  const longBuilt = context.buildFeedbackUrl({ kind: "bug", summary: "超长日志", includeDiag: true });
+  assert.strictEqual(longBuilt.diagCopiedNeeded, true);
+  assert.ok(longBuilt.url.length <= 5500);
+  assert.match(new URL(longBuilt.url).searchParams.get("logs"), /剪贴板/);
+
+  const featBuilt = context.buildFeedbackUrl({ kind: "feature", summary: "支持限速", body: "晚间看视频" });
+  const featUrl = new URL(featBuilt.url);
+  assert.strictEqual(featUrl.searchParams.get("template"), "feature_request.yml");
+  assert.strictEqual(featUrl.searchParams.get("title"), "[Feature] 支持限速");
+  assert.strictEqual(featUrl.searchParams.get("scenario"), "晚间看视频");
+
+  const discBuilt = context.buildFeedbackUrl({ kind: "discussion" });
+  assert.strictEqual(discBuilt.url, "https://github.com/username-1234567/azurpromilia-switcher/discussions");
+
   console.log("UI runtime OK");
 }
 

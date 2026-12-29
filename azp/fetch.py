@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import math
 import os
 import threading
 import time
@@ -14,7 +15,103 @@ from . import __version__, hashes, native
 from .journal import Entry
 
 CHUNK = 1 << 20
+DEFAULT_WORKERS = 16
+MIN_WORKERS = 1
+MAX_WORKERS = 64
+MAX_LIMIT_MBPS = 10000
 UA = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) azp/{__version__}"
+
+
+def parse_workers(value, default: int = DEFAULT_WORKERS) -> int:
+    """校验并发下载数，返回 [MIN_WORKERS, MAX_WORKERS] 内的整数。"""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"并发数需为 {MIN_WORKERS} 到 {MAX_WORKERS} 之间的整数")
+    try:
+        if isinstance(value, int):
+            n = value
+        elif isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise ValueError
+            n = int(value)
+        else:
+            text = str(value).strip()
+            if not text:
+                return default
+            n = int(text)
+    except (TypeError, ValueError):
+        raise ValueError(f"并发数需为 {MIN_WORKERS} 到 {MAX_WORKERS} 之间的整数") from None
+    if n < MIN_WORKERS or n > MAX_WORKERS:
+        raise ValueError(f"并发数需在 {MIN_WORKERS} 到 {MAX_WORKERS} 之间")
+    return n
+
+
+def parse_max_bps(limit_mbps=None, max_bps=None) -> int:
+    """把限速配置解析为字节/秒；0 表示不限速。
+
+    limit_mbps 按 1 MB/s = 1024 * 1024 B/s（与进度显示的 MiB/s 口径一致）换算。
+    """
+    if max_bps is not None and max_bps != "":
+        if isinstance(max_bps, bool):
+            raise ValueError("下载限速必须为非负数字（0 表示不限速）")
+        try:
+            raw = float(max_bps)
+        except (TypeError, ValueError):
+            raise ValueError("下载限速必须为非负数字（0 表示不限速）") from None
+        if not math.isfinite(raw) or raw < 0 or raw > MAX_LIMIT_MBPS * (1 << 20):
+            raise ValueError(f"下载限速需在 0 到 {MAX_LIMIT_MBPS} MB/s 之间")
+        return int(round(raw))
+
+    if limit_mbps is None or limit_mbps == "":
+        return 0
+    if isinstance(limit_mbps, bool):
+        raise ValueError("下载限速必须为非负数字（0 表示不限速）")
+    try:
+        text = str(limit_mbps).strip() if isinstance(limit_mbps, str) else limit_mbps
+        if text == "":
+            return 0
+        mbps = float(text)
+    except (TypeError, ValueError):
+        raise ValueError("下载限速必须为非负数字（0 表示不限速）") from None
+    if not math.isfinite(mbps) or mbps < 0 or mbps > MAX_LIMIT_MBPS:
+        raise ValueError(f"下载限速需在 0 到 {MAX_LIMIT_MBPS} MB/s 之间")
+    if mbps == 0:
+        return 0
+    return max(1, int(round(mbps * (1 << 20))))
+
+
+class RateLimiter:
+    """多线程共享的下载限速器：按字节预留时间槽，支持即时取消。"""
+
+    def __init__(self, max_bps: int | float):
+        self.max_bps = float(max_bps)
+        self._lock = threading.Lock()
+        self._next_time = time.monotonic()
+
+    def acquire(self, nbytes: int, cancel_event: threading.Event | None = None) -> bool:
+        if self.max_bps <= 0 or nbytes <= 0:
+            return not (cancel_event is not None and cancel_event.is_set())
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        cost = nbytes / self.max_bps
+        with self._lock:
+            now = time.monotonic()
+            base = max(self._next_time, now)
+            target = base + cost
+            self._next_time = target
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            remain = target - time.monotonic()
+            if remain <= 0:
+                return True
+            step = min(remain, 0.1)
+            if cancel_event is not None:
+                if cancel_event.wait(step):
+                    return False
+            else:
+                time.sleep(step)
 
 
 class Stats:
@@ -159,7 +256,8 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                  kind: str = hashes.MD5, retries: int = 4,
                  journal: Entry | None = None,
                  cancel_event: threading.Event | None = None,
-                 on_progress=None) -> tuple[bool, str]:
+                 on_progress=None,
+                 limiter: RateLimiter | None = None) -> tuple[bool, str]:
     if cancel_event is not None and cancel_event.is_set():
         return False, "已取消"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -237,12 +335,15 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                         on_progress(-reported)
                         reported = 0
                 hasher = hashlib.md5() if (mode == "wb" and kind == hashes.MD5) else None
+                read_size = CHUNK
+                if limiter is not None and limiter.max_bps > 0:
+                    read_size = min(CHUNK, max(4096, int(limiter.max_bps / 4)))
                 with part.open(mode) as fh:
                     while True:
                         if cancel_event is not None and cancel_event.is_set():
                             pool.drop(url)
                             return False, "已取消"
-                        block = resp.read(CHUNK)
+                        block = resp.read(read_size)
                         if not block:
                             break
                         fh.write(block)
@@ -251,6 +352,9 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                         if on_progress is not None:
                             on_progress(len(block))
                             reported += len(block)
+                        if limiter is not None and not limiter.acquire(len(block), cancel_event):
+                            pool.drop(url)
+                            return False, "已取消"
                 if part.stat().st_size != size:
                     last = f"大小不符 {part.stat().st_size}/{size}"
                     continue
@@ -279,9 +383,10 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
     return False, last
 
 
-def run(rows: list[dict], target: Path, workers: int = 16,
+def run(rows: list[dict], target: Path, workers: int = DEFAULT_WORKERS,
         journal: Entry | None = None, kind: str | None = None,
-        on_change=None, cancel_event: threading.Event | None = None) -> Stats:
+        on_change=None, cancel_event: threading.Event | None = None,
+        max_bps: int = 0) -> Stats:
     pending = [r for r in rows if r["action"] == "download"]
     if kind is None:
         kind = pending[0]["hash_kind"] if pending else hashes.MD5
@@ -295,6 +400,7 @@ def run(rows: list[dict], target: Path, workers: int = 16,
     lock = threading.Lock()
     queue = list(pending)
     pool = Connections()
+    limiter = RateLimiter(max_bps) if max_bps and max_bps > 0 else None
     stop = threading.Event()
     errors: list[BaseException] = []
 
@@ -311,6 +417,7 @@ def run(rows: list[dict], target: Path, workers: int = 16,
                         pool, row["src_or_url"], dest, row["size"],
                         row["md5"], kind, journal=journal,
                         cancel_event=cancel_event, on_progress=stats.add_progress,
+                        limiter=limiter,
                     )
                 except Exception as exc:  # noqa: BLE001
                     ok, msg = False, f"{type(exc).__name__}: {exc}"

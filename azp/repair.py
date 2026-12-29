@@ -206,7 +206,8 @@ def _partition_broken(
 
 def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 16,
         sample: int = 20, full: bool = False, dry: bool = False,
-        cache: Path | None = None, journal: Entry | None = None) -> dict:
+        cache: Path | None = None, journal: Entry | None = None,
+        max_bps: int = 0, cancel_event: threading.Event | None = None) -> dict:
     files = manifest.get("files") or {}
     kind = hashes.kind_of(manifest)
     map_path, _prefixes = plan.path_mapper(manifest)
@@ -243,6 +244,8 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
     link_save_every = max(100, len(to_link) // 10) if to_link else 100
     try:
         for idx, (path, src) in enumerate(to_link, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             dst = target / path
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -259,6 +262,7 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                 link_failed.append((path, str(exc)))
 
         pool = fetch.Connections()
+        limiter = fetch.RateLimiter(max_bps) if max_bps and max_bps > 0 else None
         done = 0
         counter = threading.Lock()
         failed: list[tuple[str, str]] = list(link_failed)
@@ -266,10 +270,15 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
 
         def one(path: str) -> None:
             nonlocal done
+            if cancel_event is not None and cancel_event.is_set():
+                return
             info = files[path]
             dest = target / path
-            ok, msg = fetch.download_one(pool, _url(manifest, info), dest,
-                                         info["size"], info["md5"], kind, journal=journal)
+            ok, msg = fetch.download_one(
+                pool, _url(manifest, info), dest,
+                info["size"], info["md5"], kind, journal=journal,
+                cancel_event=cancel_event, limiter=limiter,
+            )
             hit_save = False
             if ok and msg == "ok" and journal is not None:
                 journal.add_created(dest, info["size"])

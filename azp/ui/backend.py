@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .. import channels, detect, journal, manifest, plan, preflight, regions, yostar
+from .. import __version__, channels, detect, fetch, journal, manifest, plan, preflight, regions, yostar
 from ..api import Api
 from . import channels_swap, plans
 
@@ -208,7 +209,13 @@ def detect_all(payload: dict | None = None) -> dict:
                 "game": "", "installed": False, "kind": region.kind,
                 "homepage": region.homepage,
             }))
-    return {"installs": rows, "defaults": defaults, "installers": installers}
+    return {
+        "version": __version__,
+        "user_home": str(Path.home()),
+        "installs": rows,
+        "defaults": defaults,
+        "installers": installers,
+    }
 
 
 def prepare(payload: dict) -> dict:
@@ -259,6 +266,12 @@ def prepare(payload: dict) -> dict:
     if target_region.kind == "yostar":
         notes.append("日服需要本机装过日服启动器（读取签名盐），CRC64 校验需要 7-Zip")
 
+    workers = fetch.parse_workers(
+        payload.get("workers") if payload.get("workers") not in (None, "") else payload.get("jobs"),
+        default=fetch.DEFAULT_WORKERS,
+    )
+    max_bps = fetch.parse_max_bps(payload.get("limit_mbps"), payload.get("max_bps"))
+
     reinstall = bool(payload.get("reinstall"))
     rows, stats = plan.build(
         base_man, target_man, base_dir, base_dir,
@@ -279,7 +292,9 @@ def prepare(payload: dict) -> dict:
         "notes": notes,
         "reinstall": reinstall,
         "out": out,
-        "jobs": int(payload.get("jobs") or 16),
+        "jobs": workers,
+        "workers": workers,
+        "max_bps": max_bps,
         "sample": int(payload.get("sample") or 20),
     }
 
@@ -324,6 +339,81 @@ def plan_preview(payload: dict) -> dict:
         "notes": notes,
     }
 
+
+
+_PICK_DIR_SCRIPT = (
+    "Add-Type -AssemblyName System.Windows.Forms;"
+    "[System.Windows.Forms.Application]::EnableVisualStyles();"
+    "$owner = New-Object System.Windows.Forms.Form;"
+    "$owner.TopMost = $true;"
+    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;"
+    "$dlg.ShowNewFolderButton = $true;"
+    "if ($env:AZP_PICK_TITLE) { $dlg.Description = $env:AZP_PICK_TITLE };"
+    "if ($env:AZP_PICK_INITIAL -and (Test-Path -LiteralPath $env:AZP_PICK_INITIAL -PathType Container)) {"
+    "  $dlg.SelectedPath = $env:AZP_PICK_INITIAL"
+    "};"
+    "$res = $dlg.ShowDialog($owner);"
+    "$owner.Dispose();"
+    "if ($res -eq [System.Windows.Forms.DialogResult]::OK) {"
+    "  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);"
+    "  [Console]::Out.Write($dlg.SelectedPath)"
+    "}"
+)
+
+
+def _resolve_initial_dir(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        current = Path(text)
+        if current.is_file():
+            current = current.parent
+        while not current.is_dir():
+            parent = current.parent
+            if parent == current:
+                return ""
+            current = parent
+        return str(current)
+    except OSError:
+        return ""
+
+
+def _run_pick_dir_dialog(initial: str, title: str, timeout: float = 180.0) -> tuple[bool, str]:
+    if os.name != "nt":
+        raise RuntimeError("当前系统不支持原生目录选择弹窗")
+    env = dict(os.environ)
+    env["AZP_PICK_INITIAL"] = initial
+    env["AZP_PICK_TITLE"] = title
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", _PICK_DIR_SCRIPT],
+            env=env,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        return True, ""
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到 PowerShell，无法打开原生目录选择窗口") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"打开目录选择窗口失败：{err or proc.returncode}")
+    picked = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not picked:
+        return True, ""
+    return False, picked
+
+
+def pick_dir(payload: dict | None = None) -> dict:
+    """弹出系统原生文件夹选择框；用户取消时返回 cancelled=True。"""
+    data = payload or {}
+    initial = _resolve_initial_dir(str(data.get("initial") or ""))
+    title = str(data.get("title") or "选择文件夹").strip()[:120] or "选择文件夹"
+    cancelled, picked = _run_pick_dir_dialog(initial, title)
+    return {"cancelled": cancelled, "path": "" if cancelled else picked}
 
 
 def open_path(payload: dict) -> dict:

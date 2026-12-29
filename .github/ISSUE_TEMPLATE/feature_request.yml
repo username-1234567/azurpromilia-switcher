@@ -1,0 +1,41 @@
+name: 功能建议（Feature Request）
+description: 提出新功能、交互改进或使用体验优化建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！如果是开放式想法或使用咨询，也欢迎先到 [讨论区](https://github.com/username-1234567/azurpromilia-switcher/discussions) 交流。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 功能建议概述
+      description: 用一两句话概括希望增加或改进的功能。
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与痛点
+      description: 在什么场景下会用到这个功能？目前的操作有哪些不便？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案或交互方式（可选）
+      description: 如果有具体的界面布局、命令行参数或行为设想，欢迎补充。
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他补充说明（可选）
+      description: 截图、参考资料或兼容性说明。
+    validations:
+      required: false

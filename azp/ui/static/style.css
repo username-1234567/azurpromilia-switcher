@@ -162,7 +162,13 @@ h1 {
 
 .sub { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
 
-.topbar-tools { display: flex; align-items: center; gap: 10px; flex: none; }
+.topbar-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 
 .theme-toggle .icon-sun { display: none; }
 :root[data-theme="light"] .theme-toggle .icon-sun { display: block; }
@@ -526,7 +532,7 @@ button.danger-ghost:hover:not(:disabled) { background: color-mix(in srgb, var(--
 /* ───────── 表单 ───────── */
 .field { display: grid; gap: 7px; min-width: 0; font-size: 12px; color: var(--muted); }
 
-select, input {
+select, input:not([type="checkbox"]):not([type="radio"]) {
   font: inherit;
   width: 100%;
   min-width: 0;
@@ -551,7 +557,7 @@ select {
 select option { background: var(--bg); color: var(--text); }
 input::placeholder { color: var(--muted); opacity: 0.7; }
 
-select:focus, input:focus {
+select:focus, input:not([type="checkbox"]):not([type="radio"]):focus {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 65%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
@@ -568,6 +574,30 @@ select:focus, input:focus {
 }
 
 .target-form .primary { min-width: 120px; padding-inline: 22px; }
+
+.input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.input-row input { flex: 1; min-width: 0; }
+.input-row button { flex: none; min-height: 0; padding: 8px 12px; font-size: 13px; }
+
+.download-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 
 /* ───────── 折叠区 ───────── */
 details.fold {
@@ -780,31 +810,20 @@ details.fold[open] > summary::before { content: "▾ "; }
   box-shadow: var(--inset);
 }
 
-/* ───────── 页脚 ───────── */
-.footer {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  max-width: 1320px;
-  margin: 0 auto;
-  padding: 30px 40px 44px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
+/* ───────── 顶栏快捷操作 ───────── */
 .footer-link {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-height: 0;
-  padding: 7px 14px;
+  padding: 5px 11px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--soft);
   color: var(--text);
   font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
   text-decoration: none;
   transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
@@ -817,10 +836,10 @@ details.fold[open] > summary::before { content: "▾ "; }
 }
 
 .footer-link[hidden] { display: none; }
-.footer-button { font: inherit; font-size: 12px; cursor: pointer; }
+.footer-button { font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer; }
 .footer-button:disabled { cursor: wait; opacity: 0.55; transform: none; }
 
-.update-status { color: var(--muted); }
+.update-status { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .update-status:empty { display: none; }
 .update-status.available { color: var(--accent); font-weight: 600; }
 
@@ -855,7 +874,42 @@ details.fold[open] > summary::before { content: "▾ "; }
 
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 .dialog-actions button { min-width: 88px; }
-#updateSkip { margin-right: auto; min-width: 0; color: var(--muted); }
+#updateSkip, #fbExport { margin-right: auto; min-width: 0; color: var(--muted); }
+
+.feedback-form { display: grid; gap: 12px; margin-top: 14px; }
+.feedback-form textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 9px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  line-height: 1.5;
+}
+.feedback-form textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.feedback-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.feedback-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 
 /* ───────── 提示气泡 ───────── */
 .toasts {
@@ -915,8 +969,8 @@ details.fold[open] > summary::before { content: "▾ "; }
   .route-line { width: 40px; height: 30px; transform: rotate(90deg); margin-left: 12px; }
   .route-track { left: 0; right: 0; }
   .panel { padding: 18px; }
-  .target-form, .launcher-form { grid-template-columns: 1fr; }
-  .target-form .primary, .launcher-form .ghost { width: 100%; }
+  .target-form, .launcher-form, .download-form { grid-template-columns: 1fr; }
+  .target-form .primary, .launcher-form > .ghost { width: 100%; }
   .tool-groups { grid-template-columns: 1fr; }
   .step-head { flex-wrap: wrap; }
 }

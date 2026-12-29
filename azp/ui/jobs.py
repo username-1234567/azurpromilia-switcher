@@ -113,9 +113,32 @@ def _stop_if_cancelled(job: Job) -> bool:
     return True
 
 
+def _resolve_download_options(payload: dict, fallback: dict | None = None) -> tuple[int, int]:
+    base = fallback or {}
+    if payload.get("workers") not in (None, ""):
+        raw_workers = payload.get("workers")
+    elif payload.get("jobs") not in (None, ""):
+        raw_workers = payload.get("jobs")
+    else:
+        raw_workers = base.get("workers", base.get("jobs", fetch.DEFAULT_WORKERS))
+    workers = fetch.parse_workers(raw_workers, default=fetch.DEFAULT_WORKERS)
+
+    if payload.get("max_bps") not in (None, "") or payload.get("limit_mbps") not in (None, ""):
+        max_bps = fetch.parse_max_bps(payload.get("limit_mbps"), payload.get("max_bps"))
+    else:
+        max_bps = fetch.parse_max_bps(base.get("limit_mbps"), base.get("max_bps"))
+    return workers, max_bps
+
+
 def start(payload: dict) -> dict:
     global _CURRENT
     action = str(payload.get("action") or "switch")
+    if payload.get("workers") not in (None, "") or payload.get("jobs") not in (None, ""):
+        fetch.parse_workers(
+            payload.get("workers") if payload.get("workers") not in (None, "") else payload.get("jobs")
+        )
+    if payload.get("limit_mbps") not in (None, "") or payload.get("max_bps") not in (None, ""):
+        fetch.parse_max_bps(payload.get("limit_mbps"), payload.get("max_bps"))
     if action == "plan":
         base = str(payload.get("base") or "")
         target = str(payload.get("target") or "")
@@ -239,10 +262,13 @@ def _execute(job: Job, payload: dict) -> None:
         return
 
     job.phase = "下载差异"
-    workers = int(data["jobs"])
+    workers, max_bps = _resolve_download_options(payload, data)
+    limit_text = f"限速 {max_bps / 2**20:.2f} MB/s" if max_bps > 0 else "不限速"
+    job.log(f"下载设置：并发 {workers}，{limit_text}")
     result = fetch.run(rows, target_dir, workers=workers, journal=entry,
                        on_change=lambda s: _on_fetch(job, s),
-                       cancel_event=job.cancel_event)
+                       cancel_event=job.cancel_event,
+                       max_bps=max_bps)
     if _stop_if_cancelled(job):
         return
     if result.failed:
@@ -251,7 +277,8 @@ def _execute(job: Job, payload: dict) -> None:
         result = fetch.run([r for r in rows if r["path"] in failed], target_dir,
                            workers=workers, journal=entry,
                            on_change=lambda s: _on_fetch(job, s),
-                           cancel_event=job.cancel_event)
+                           cancel_event=job.cancel_event,
+                           max_bps=max_bps)
     if _stop_if_cancelled(job):
         return
     if result.failed:
@@ -283,7 +310,8 @@ def _execute(job: Job, payload: dict) -> None:
     if not _verify_dir(target_man, target_dir, sample, cache):
         job.log("校验不一致，按清单修复")
         fixed = repair.run(target_dir, target_man, base=base_dir, workers=workers,
-                           sample=sample, cache=cache, journal=entry)
+                           sample=sample, cache=cache, journal=entry,
+                           max_bps=max_bps, cancel_event=job.cancel_event)
         if fixed["failed"]:
             raise RuntimeError(f"{len(fixed['failed'])} 个文件修复失败，可运行 repair --full")
         if not _verify_dir(target_man, target_dir, sample, cache):
@@ -348,14 +376,17 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             raise ValueError("缺少区服代号")
         backend.validate_maintenance_key(target, key)
         manifest_data, _ = backend._manifest_for(key, out, bool(payload.get("force")))
+        workers, max_bps = _resolve_download_options(payload)
         entry = journal.Entry("repair", target)
         fixed = repair.run(
             target, manifest_data, base=base,
-            workers=int(payload.get("jobs") or 16),
+            workers=workers,
             sample=int(payload.get("sample") or 20),
             full=bool(payload.get("full")),
             cache=out / "cache" / "crc64.json",
             journal=entry,
+            max_bps=max_bps,
+            cancel_event=job.cancel_event,
         )
         if fixed["failed"]:
             raise RuntimeError(f"{len(fixed['failed'])} 个文件修复失败，可运行 repair --full")

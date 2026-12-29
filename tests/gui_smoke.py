@@ -61,12 +61,17 @@ def run(source: bool, exe: str) -> None:
         base = f"{parsed.scheme}://{parsed.netloc}"
         with urllib.request.urlopen(url, timeout=10) as response:
             html = response.read().decode("utf-8")
-        if response.status != 200 or 'id="updateCheck"' not in html:
-            raise AssertionError("主页或更新按钮缺失")
+        if response.status != 200 or 'id="updateCheck"' not in html \
+                or 'id="pickTargetDir"' not in html or 'id="pickLauncher"' not in html \
+                or 'id="workers"' not in html or 'id="limitMbps"' not in html \
+                or 'id="copyDiag"' not in html:
+            raise AssertionError("主页或关键控件缺失")
         with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
             script = response.read().decode("utf-8")
         if response.status != 200 or "function showPlanError" not in script \
-                or "function maintContext" not in script:
+                or "function maintContext" not in script \
+                or "function buildDiagnosticReport" not in script \
+                or "function pickDir" not in script:
             raise AssertionError("前端脚本缺少关键功能")
         with urllib.request.urlopen(base + "/static/style.css", timeout=10) as response:
             if response.status != 200 or not response.read():
@@ -79,6 +84,16 @@ def run(source: bool, exe: str) -> None:
             data = json.loads(response.read().decode("utf-8"))
         if not data.get("ok") or "status" not in data:
             raise AssertionError("更新状态接口不可用")
+        unauth_req = urllib.request.Request(
+            base + "/api/pick-dir", data=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(unauth_req, timeout=10)
+            raise AssertionError("/api/pick-dir 缺少令牌鉴权")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 403:
+                raise AssertionError(f"/api/pick-dir 鉴权状态码异常：{exc.code}") from exc
         print("GUI smoke OK")
     finally:
         process.terminate()

@@ -1,5 +1,11 @@
 # azurpromilia-switcher
 
+[![Release](https://img.shields.io/github/v/release/username-1234567/azurpromilia-switcher)](https://github.com/username-1234567/azurpromilia-switcher/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/username-1234567/azurpromilia-switcher/total)](https://github.com/username-1234567/azurpromilia-switcher/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/username-1234567/azurpromilia-switcher/build-exe.yml?branch=main)](https://github.com/username-1234567/azurpromilia-switcher/actions/workflows/build-exe.yml)
+[![License](https://img.shields.io/github/license/username-1234567/azurpromilia-switcher)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
+
 面向 Windows 的《蓝色星原：旅谣》多区客户端共存工具。各区保留独立客户端目录，相同内容通过硬链接复用，只下载目标区缺少或不同的文件。
 
 支持国服官服、哔哩哔哩服、台服和日服，提供本地图形界面与命令行两种使用方式。
@@ -55,17 +61,25 @@ python -m azp gui
 
 国服官服与哔哩哔哩服共用目录名，但不能把同一个已安装目录同时当作两个独立目标区。两者的渠道切换需要先在相应客户端中提取渠道源。
 
+## 界面预览
+
+支持深色 / 浅色双主题切换，顶部实时展示「源区 → 目标区」路线，内置原生文件夹选择、下载并发/限速配置与脱敏诊断报告一键复制。
+
+| 深色主题 | 浅色主题 |
+| :---: | :---: |
+| ![深色主题界面](docs/images/ui-dark.png) | ![浅色主题界面](docs/images/ui-light.png) |
+
 ## 图形界面功能
 
-| 分类    | 功能                          |
-| ----- | --------------------------- |
-| 客户端   | 自动检测、手动添加启动器、打开安装包或官方下载页    |
-| 计划    | 选择源区与目标区、预览文件数量与空间需求、检查运行环境 |
-| 执行    | 建立硬链接、并发下载、写入索引、抽检并按需修复     |
-| 维护    | 抽检、全量校验、按清单修复、重抓清单          |
-| 回滚与删除 | 预览或执行账本回滚、删除预览、移入回收站、清理失效账本 |
-| 国服渠道  | 提取官服/B 服渠道源、切换渠道、还原渠道备份     |
-| 更新    | 自动或手动检查新版本                  |
+| 分类    | 功能                                  |
+| ----- | ----------------------------------- |
+| 客户端   | 自动检测、手动添加启动器、原生目录选择、打开安装包或官方下载页     |
+| 计划    | 选择源区与目标区、可视化构成条与空间需求预览、检查运行环境       |
+| 执行    | 建立硬链接、可配置并发与限速下载、写入索引、抽检并按需修复       |
+| 维护    | 抽检、全量校验、按清单修复、重抓清单                  |
+| 回滚与删除 | 预览或执行账本回滚、删除预览、移入回收站、清理失效账本         |
+| 国服渠道  | 提取官服/B 服渠道源、切换渠道、还原渠道备份             |
+| 诊断与更新 | 一键复制脱敏诊断报告、深浅主题切换、自动或手动检查新版本与更新弹窗提醒 |
 
 关闭浏览器不会停止本地服务；需要停止时，在启动窗口按 `Ctrl+C`。
 
