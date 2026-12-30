@@ -724,10 +724,11 @@ def cmd_quickstart(args) -> int:
     print(f"  计划表 {csv_path}")
 
     print("\n环境检查")
+    need_bytes = stats.download_bytes if reinstall else preflight.pending_bytes(rows, target_dir)
     ok, items = preflight.run(
         base_dir,
         target_dir,
-        need_bytes=preflight.pending_bytes(rows, target_dir),
+        need_bytes=need_bytes,
         manifest=target_man,
         probe_links=not args.dry_run,
     )

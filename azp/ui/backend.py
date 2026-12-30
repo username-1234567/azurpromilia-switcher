@@ -311,7 +311,7 @@ def plan_preview(payload: dict) -> dict:
     stats = p["stats"]
     notes = list(p["notes"])
 
-    need = preflight.pending_bytes(rows, target_dir)
+    need = stats.download_bytes if p["reinstall"] else preflight.pending_bytes(rows, target_dir)
     env_ok, items = preflight.run(
         base=base_dir, target=target_dir, need_bytes=need,
         manifest=target_man, probe_links=False,

@@ -240,6 +240,111 @@ class GuiSafetyTest(unittest.TestCase):
             self.assertEqual(by_path["BundleFiles/patch.bin"], "download")
             self.assertEqual(prepared["stats"].reuse_files, 0)
 
+    def test_reinstall_space_check_counts_all_download_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "cn" / "AzurPromilia_Game"
+            target = root / "global" / "AzurPromilia_TC_game"
+            (base / "HotUpdate").mkdir(parents=True)
+            (target / "BundleFiles").mkdir(parents=True)
+            (base / "HotUpdate" / "patch.bin").write_bytes(b"xyz")
+            (target / "BundleFiles" / "patch.bin").write_bytes(b"xyz")
+            md5_p = hashlib.md5(b"xyz").hexdigest()
+            base_man = {"label": "国服", "version_code": "100", "version_name": "1.0.0",
+                        "game_folder_name": "AzurPromilia_Game", "total_size": 0,
+                        "cdn_host": "https://x", "files": {}}
+            target_man = {"label": "台服", "version_code": "100", "version_name": "1.0.0",
+                          "game_folder_name": "AzurPromilia_TC_game", "total_size": 3,
+                          "cdn_host": "https://x",
+                          "files": {"BundleFiles/patch.bin": {"size": 3, "md5": md5_p, "url": "p"}}}
+
+            def fake_manifest(key, _out, _force):
+                return (base_man if key == "cn" else target_man), []
+
+            # 1) GUI plan_preview：reinstall=True 必须按 download_bytes 算，不能扣除现有目标文件
+            seen_needs: list[int] = []
+
+            def spy_preflight(*args, **kwargs):
+                seen_needs.append(kwargs.get("need_bytes", 0))
+                return True, []
+
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for", side_effect=fake_manifest), \
+                 mock.patch.object(preflight, "run", side_effect=spy_preflight):
+                prev_reinstall = backend.plan_preview({
+                    "base": "cn", "target": "global", "target_dir": str(target),
+                    "out": str(root / "out"), "reinstall": True,
+                })
+                prev_keep = backend.plan_preview({
+                    "base": "cn", "target": "global", "target_dir": str(target),
+                    "out": str(root / "out"), "reinstall": False,
+                })
+            self.assertEqual(prev_reinstall["need_bytes"], 3)
+            self.assertEqual(prev_keep["need_bytes"], 0)
+            self.assertEqual(seen_needs, [3, 0])
+
+            # 2) GUI jobs._execute：reinstall=True 空间不足时在移入回收站前失败
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for", side_effect=fake_manifest), \
+                 mock.patch.object(preflight, "run", return_value=(True, [])):
+                reinstall_prev = backend.plan_preview({
+                    "base": "cn", "target": "global", "target_dir": str(target),
+                    "out": str(root / "out"), "reinstall": True,
+                })
+            job_needs: list[int] = []
+
+            def reject_space(*args, **kwargs):
+                job_needs.append(kwargs.get("need_bytes", 0))
+                return False, [preflight.Item("可用空间", preflight.FAIL, "不足")]
+
+            job = jobs.Job()
+            with mock.patch.object(jobs.preflight, "run", side_effect=reject_space), \
+                 mock.patch.object(jobs.remove, "run") as mock_remove:
+                with self.assertRaisesRegex(RuntimeError, "环境检查"):
+                    jobs._execute(job, {"plan_id": reinstall_prev["plan_id"]})
+            self.assertEqual(job_needs, [3])
+            mock_remove.assert_not_called()
+
+            # 3) CLI quickstart --reinstall：空间不足时同样在 remove 前拒绝
+            cn_exe = root / "cn" / "launcher.exe"
+            gl_exe = root / "global" / "launcher.exe"
+            cn_exe.write_bytes(b"")
+            gl_exe.write_bytes(b"")
+            installs = [
+                detect.Install(root / "cn", cn_exe, [base]),
+                detect.Install(root / "global", gl_exe, [target]),
+            ]
+
+            def fake_load(exe):
+                if exe == cn_exe:
+                    return channels.Channel("354", "C000", "l1", "g1", secret="s", label="国服")
+                return channels.Channel("434", "C500", "l2", "g2", secret="s", label="台服")
+
+            def fake_cli_fetch(api, out_dir, force=False):
+                return base_man if api.ch.app_id == "354" else target_man
+
+            cli_needs: list[int] = []
+
+            def reject_cli_space(*args, **kwargs):
+                cli_needs.append(kwargs.get("need_bytes", 0))
+                return False, [preflight.Item("可用空间", preflight.FAIL, "不足")]
+
+            out = io.StringIO()
+            with mock.patch.object(cli.detect, "find_installs", return_value=installs), \
+                 mock.patch.object(cli.channels, "load", side_effect=fake_load), \
+                 mock.patch.object(cli.manifest, "fetch", side_effect=fake_cli_fetch), \
+                 mock.patch.object(cli.preflight, "run", side_effect=reject_cli_space), \
+                 mock.patch.object(cli.remove, "run") as mock_cli_remove, \
+                 contextlib.redirect_stdout(out):
+                code = cli.main([
+                    "quickstart", "--base", "cn", "--target", "global",
+                    "--target-dir", str(target), "--out", str(root / "out"),
+                    "--reinstall", "--yes",
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(cli_needs, [3])
+            mock_cli_remove.assert_not_called()
+
     def test_channel_variants_keep_region_and_server_keys(self):
         variants = backend._variants_for("cn")
         self.assertEqual([item["key"] for item in variants], ["cn", "bili"])

@@ -231,9 +231,10 @@ def _execute(job: Job, payload: dict) -> None:
             f"下载 {stats.download_files:,}，新增占用 {stats.download_bytes / 2**30:.2f} GiB")
 
     job.phase = "环境检查"
+    need_bytes = stats.download_bytes if data["reinstall"] else preflight.pending_bytes(rows, target_dir)
     ok, items = preflight.run(
         base=base_dir, target=target_dir,
-        need_bytes=preflight.pending_bytes(rows, target_dir),
+        need_bytes=need_bytes,
         manifest=target_man, probe_links=True,
     )
     if not ok:
