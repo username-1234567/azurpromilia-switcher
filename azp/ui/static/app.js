@@ -932,7 +932,7 @@ async function pollJob() {
     }
     $("run").disabled = !state.planId;
     $("cancel").disabled = true;
-    ["btnVerify", "btnVerifyFull",
+    ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
      "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
      "btnJournalClean", "btnManifests", "btnChannelExtract"]
       .forEach((id) => { $(id).disabled = false; });
@@ -955,6 +955,22 @@ async function pollJob() {
         $("maintHint").textContent =
           `${tag}：缺失 ${v.missing}，大小不符 ${v.wrong}，校验不符 ${v.bad}，已核对 ${v.checked}`;
         log(`${tag}完成：缺失 ${v.missing}，大小不符 ${v.wrong}，校验不符 ${v.bad}`);
+      } else if (state.jobKind === "maint" && s.result && s.result.game_update) {
+        const u = s.result.game_update;
+        const ver = u.old_version && u.new_version && u.old_version !== u.new_version
+          ? `（${u.old_version} → ${u.new_version}）`
+          : (u.new_version ? `（${u.new_version}）` : "");
+        const tag = u.dry ? "更新预览" : "游戏更新完成";
+        const parts = [
+          `硬链接更新 ${u.linked_update}`,
+          `硬链接去重 ${u.linked_dedup}${u.dedup_freed_bytes ? `（释放 ${gib(u.dedup_freed_bytes)}）` : ""}`,
+          `下载 ${u.downloaded}${u.download_bytes ? `（${gib(u.download_bytes)}）` : ""}`,
+        ];
+        if (u.obsolete_count) parts.push(`废弃包 ${u.obsolete_count}`);
+        const summary = `${tag}${ver}：${parts.join("，")}`;
+        $("maintHint").textContent = summary;
+        log(summary);
+        if (!u.dry) refreshJournals();
       } else if (state.jobKind === "maint" && s.result && s.result.repair) {
         const r = s.result.repair;
         $("maintHint").textContent =
@@ -1093,7 +1109,7 @@ function maintContext() {
 
 
 function setMaintDisabled(disabled) {
-  ["btnVerify", "btnVerifyFull",
+  ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
    "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
    "btnJournalClean", "btnManifests"]
     .forEach((id) => { $(id).disabled = disabled; });
@@ -1164,6 +1180,7 @@ async function runManifests() {
     { title: "重抓清单" })) return;
   state.jobKind = "maint";
   setMaintDisabled(true);
+  $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "[重抓清单] 正在启动…";
@@ -1181,6 +1198,7 @@ async function runJournalClean() {
   if (!await ask("清理目标目录已不存在的账本，有效账本不会动。", { title: "清理失效账本" })) return;
   state.jobKind = "maint";
   setMaintDisabled(true);
+  $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "[清理账本] 正在启动…";
@@ -1201,14 +1219,14 @@ async function runMaint(action, title, warning, extra) {
     log("先指定维护目录。");
     return;
   }
-  if ((action === "repair" || action === "verify") && !context.key) {
+  if ((action === "repair" || action === "verify" || action === "game-update") && !context.key) {
     $("maintHint").textContent = "无法识别该目录的区服，请重新计算计划后再维护。";
     log("维护已阻止：目录与区服未绑定。");
     return;
   }
 
   let dlOpts = {};
-  if (action === "repair") {
+  if (action === "repair" || action === "game-update") {
     try {
       dlOpts = readDownloadOptions();
     } catch (err) {
@@ -1228,6 +1246,7 @@ async function runMaint(action, title, warning, extra) {
 
   state.jobKind = "maint";
   setMaintDisabled(true);
+  $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "正在启动…";
@@ -1275,6 +1294,14 @@ $("calc").addEventListener("click", calc);
 $("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute(); });
 $("run").addEventListener("click", runJob);
 $("cancel").addEventListener("click", cancelJob);
+$("btnGameUpdatePreview").addEventListener("click", () => runMaint(
+  "game-update", "预览游戏更新",
+  "强制拉取最新官方启动器清单，统计需更新、可硬链接共享与旧版废弃文件，不会改动磁盘。",
+  { dry: true }));
+$("btnGameUpdate").addEventListener("click", () => runMaint(
+  "game-update", "游戏更新到最新版",
+  "按最新官方启动器清单原地更新旧文件，与同盘其他已装区共享硬链接并更新启动器索引；不触碰热更新文件。请先退出游戏和启动器。",
+  { dry: false }));
 $("btnRepair").addEventListener("click", () => runMaint(
   "repair", "按清单修复", "会重新下载并覆盖校验不符的文件。"));
 $("btnRollback").addEventListener("click", () => runMaint(

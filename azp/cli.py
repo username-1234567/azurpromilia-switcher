@@ -15,6 +15,7 @@ from . import (
     detect,
     export,
     fetch,
+    game_update,
     hashes,
     indexfile,
     journal,
@@ -409,6 +410,99 @@ def cmd_remove(args) -> int:
         force=args.force,
         trash=args.trash,
     )
+
+
+def cmd_update_game(args) -> int:
+    out = Path(args.out)
+    target = Path(args.target) if args.target else None
+    key = (args.region or "").strip().lower()
+    installs = detect.find_installs()
+
+    detected_games: list[tuple[str, Path]] = []
+    for inst in installs:
+        if not inst.game_dirs:
+            continue
+        if inst.kind == "yostar":
+            detected_games.append(("jp", inst.game_dirs[0]))
+            continue
+        try:
+            ch = channels.load(inst.launcher_exe)
+            detected_games.append((region_key(ch), inst.game_dirs[0]))
+        except Exception:  # noqa: BLE001
+            continue
+
+    if target is None and key:
+        for dkey, dpath in detected_games:
+            if dkey == key:
+                target = dpath
+                break
+    if target is None:
+        print("请用 --target 指定客户端目录，或用 --region 指定已检测到的区服")
+        return 1
+    if not key and not args.manifest:
+        target_res = target.resolve()
+        for dkey, dpath in detected_games:
+            try:
+                if dpath.resolve() == target_res:
+                    key = dkey
+                    break
+            except OSError:
+                continue
+        if not key:
+            print("无法自动识别区服，请用 --region 指定（如 cn / bili / global / jp）")
+            return 1
+
+    if not args.dry_run:
+        running = preflight.running_games()
+        if running:
+            print(f"检测到游戏或启动器正在运行（{', '.join(running)}），请先完全退出后再更新")
+            return 1
+
+    previous_manifest: dict | None = None
+    index_csv: Path | None = Path(args.index_csv) if args.index_csv else None
+    if args.manifest:
+        data = json.loads(Path(args.manifest).read_text("utf-8"))
+        if index_csv is None and hashes.kind_of(data) != hashes.CRC64:
+            cand_csv = Path(args.manifest).with_name("index.csv")
+            if cand_csv.is_file():
+                index_csv = cand_csv
+    else:
+        prev_path = out / key / "manifest.json"
+        previous_manifest = manifest.read_cache(prev_path)
+        if key == "jp":
+            data = yostar.fetch(out / key, force=True)
+        else:
+            inst = _install_by_region(key)
+            if inst is None:
+                print(f"没有找到 {key} 的启动器，无法拉取最新清单")
+                return 1
+            api = Api(channels.load(inst.launcher_exe))
+            data = manifest.fetch(api, out / key, force=True)
+            if index_csv is None:
+                index_csv = out / key / "index.csv"
+
+    share_dirs: list[Path] = []
+    if not args.no_share:
+        for raw in args.share or []:
+            share_dirs.append(Path(raw))
+        for _dkey, dpath in detected_games:
+            share_dirs.append(dpath)
+
+    workers = fetch.parse_workers(args.workers, default=fetch.DEFAULT_WORKERS)
+    entry = None if args.dry_run else journal.Entry("update-game", target)
+    stats = game_update.run(
+        target,
+        data,
+        index_csv=index_csv,
+        share_dirs=share_dirs,
+        previous_manifest=previous_manifest,
+        workers=workers,
+        dry=args.dry_run,
+        clean_obsolete=not args.no_clean,
+        cache=out / "cache" / "crc64.json",
+        journal=entry,
+    )
+    return 0 if not stats["failed"] and not stats["blocked"] else 2
 
 
 def cmd_repair(args) -> int:
@@ -1003,6 +1097,19 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--dir", required=True)
     v.add_argument("--sample", type=int, default=20, help="抽样做 MD5 的文件数，0 表示跳过")
     v.set_defaults(func=cmd_verify)
+
+    ug = sub.add_parser("update-game", help="原地更新客户端到最新启动器版本，并与同卷其他区共享硬链接")
+    ug.add_argument("--region", "-r", help="区服代号（cn/bili/global/jp）；可按目标目录自动识别")
+    ug.add_argument("--target", help="要更新的客户端目录；可按 --region 自动识别")
+    ug.add_argument("--manifest", help="使用本地清单文件（默认强制从官方启动器接口拉取最新版）")
+    ug.add_argument("--index-csv", help="本地 index.csv 路径（Manjuu/Jimi 系写入索引时使用）")
+    ug.add_argument("--share", action="append", help="额外指定同卷可共享硬链接的其他区目录，可重复")
+    ug.add_argument("--no-share", action="store_true", help="不与其他已装区共享硬链接")
+    ug.add_argument("--no-clean", action="store_true", help="保留旧版本启动器清单里的废弃文件")
+    ug.add_argument("--workers", type=int, default=16, help="下载并发数")
+    ug.add_argument("--out", default=str(DEFAULT_OUT))
+    ug.add_argument("--dry-run", action="store_true", help="仅预览更新与硬链接去重计划，不改动文件")
+    ug.set_defaults(func=cmd_update_game)
 
     rp = sub.add_parser("repair", help="按清单检查并修好坏掉的文件")
     rp.add_argument("--target", required=True)

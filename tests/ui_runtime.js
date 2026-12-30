@@ -71,6 +71,18 @@ async function main() {
   await context.runMaint("repair", "修复", "", {});
   assert.strictEqual(requests.length, 2);
 
+  await context.runMaint("game-update", "游戏更新到最新版", "", { dry: false });
+  assert.strictEqual(requests.length, 2);
+
+  elements.maintDir.value = "D:/current-cn";
+  elements.maintDir.selectedOptions = [{ dataset: { key: "cn", base: "D:/current-source" } }];
+  await context.runMaint("game-update", "游戏更新到最新版", "", { dry: true });
+  assert.strictEqual(requests.length, 3);
+  assert.strictEqual(requests[2].action, "game-update");
+  assert.strictEqual(requests[2].target, "D:/current-cn");
+  assert.strictEqual(requests[2].key, "cn");
+  assert.strictEqual(requests[2].dry, true);
+
   vm.runInContext(`state.planId = "stale"; state.lastPlan = {};`, context);
   context.invalidatePlan();
   assert.strictEqual(elements.run.disabled, true);
