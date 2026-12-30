@@ -709,8 +709,11 @@ def cmd_quickstart(args) -> int:
                 reinstall = True
 
     print("\n[2/5] 计算增量")
+    # 只按双方启动器清单比对，不传 local_dir，避免扫描或硬链接源区里的热更新/清单外文件
     rows, stats = plan.build(
-        base_man, target_man, base_dir, base_dir,
+        base_man, target_man,
+        local_dir=None,
+        base_dir=base_dir,
         cache=out / "cache" / "crc64.json",
         existing=None if reinstall else target_dir,
     )
@@ -742,7 +745,7 @@ def cmd_quickstart(args) -> int:
         return 0
     if not args.yes and not _ask_yes("\n开始建硬链接并下载", default=False):
         print("停在计划阶段。之后手动执行：")
-        print(f"  python -m azp link  --plan {csv_path} --base \"{base_dir}\" --local \"{base_dir}\" --target \"{target_dir}\"")
+        print(f"  python -m azp link  --plan {csv_path} --base \"{base_dir}\" --target \"{target_dir}\"")
         print(f"  python -m azp fetch --plan {csv_path} --target \"{target_dir}\" --workers {args.jobs}")
         return 0
 
@@ -758,7 +761,7 @@ def cmd_quickstart(args) -> int:
     entry = journal.Entry("quickstart", target_dir)
     try:
         print("\n[3/5] 建立硬链接")
-        link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=base_dir,
+        link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=None,
                  workers=8, journal=entry)
         _save_journal(entry)
 
@@ -943,7 +946,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--base", required=True)
     pl.add_argument("--target", required=True)
     pl.add_argument("--out", default=str(DEFAULT_OUT))
-    pl.add_argument("--local", help="额外扫描的本地目录（如已装客户端的 BundleFiles）")
+    pl.add_argument("--local", help="额外扫描的本地离线目录（可选；默认不扫描源区清单外及热更新文件）")
     pl.add_argument("--base-dir", help="基区客户端目录；两区校验方式不同时用它逐个核对内容")
     pl.add_argument("--trust-names", action="store_true",
                     help="两区校验方式不同时，跳过内容核对，直接按同名同大小建链接")

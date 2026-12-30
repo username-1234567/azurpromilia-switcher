@@ -70,8 +70,8 @@
 |---|---|---|
 | 1 | `python -m azp check --base "%BASE%" --target "%TGT%"` | 无致命检查项 |
 | 2 | `python -m azp manifests --region cn --region global --force` | 两区清单均成功生成 |
-| 3 | `python -m azp plan --base cn --target global --local "%BASE%"` | 链接、复用、下载和新增占用合理 |
-| 4 | `python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --local "%BASE%" --target "%TGT%"` | 失败数为 0 |
+| 3 | `python -m azp plan --base cn --target global` | 链接、下载和新增占用合理 |
+| 4 | `python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --target "%TGT%"` | 失败数为 0 |
 | 5 | `python -m azp fetch --plan out/plan_cn_to_global.csv --target "%TGT%" --workers 16` | 失败数为 0 |
 | 6 | `python -m azp finalize --target "%TGT%" --manifest out/global/manifest.json --index-csv out/global/index.csv --paths-from "%BASE%"` | 索引写入成功 |
 | 7 | `python -m azp verify --manifest out/global/manifest.json --dir "%TGT%" --sample 20` | 缺失、大小不符和抽检失败均为 0 |

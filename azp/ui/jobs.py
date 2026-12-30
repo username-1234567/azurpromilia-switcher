@@ -253,7 +253,7 @@ def _execute(job: Job, payload: dict) -> None:
     entry = journal.Entry("gui", target_dir)
 
     job.phase = "建立硬链接"
-    link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=base_dir,
+    link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=None,
              workers=8, journal=entry, on_change=lambda s: _on_link(job, s),
              cancel_event=job.cancel_event)
     if entry.created:

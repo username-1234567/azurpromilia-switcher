@@ -736,16 +736,17 @@ async function addLauncher() {
 
 function renderStats(stats) {
   const n = (v) => Number(v || 0);
+  const hasReuse = n(stats.reuse_files) > 0 || n(stats.reuse_bytes) > 0;
   const items = [
     ["硬链接", gib(stats.link_bytes), `${n(stats.link_files).toLocaleString()} 个文件`, ""],
-    ["复用", gib(stats.reuse_bytes), `${n(stats.reuse_files).toLocaleString()} 个文件`, ""],
+    ...(hasReuse ? [["复用", gib(stats.reuse_bytes), `${n(stats.reuse_files).toLocaleString()} 个文件`, ""]] : []),
     ["已就绪", gib(stats.ready_bytes), `${n(stats.ready_files).toLocaleString()} 个文件`, ""],
     ["需下载", gib(stats.download_bytes), `${n(stats.download_files).toLocaleString()} 个文件`, "key"],
     ["新增占用", gib(stats.download_bytes), `完整安装 ${gib(stats.total_bytes)}`, ""],
   ];
   const parts = [
     ["c-link", "硬链接", n(stats.link_bytes)],
-    ["c-reuse", "复用", n(stats.reuse_bytes)],
+    ...(hasReuse ? [["c-reuse", "复用", n(stats.reuse_bytes)]] : []),
     ["c-ready", "已就绪", n(stats.ready_bytes)],
     ["c-download", "需下载", n(stats.download_bytes)],
   ];

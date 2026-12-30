@@ -18,6 +18,7 @@
 安全边界：
 
 - 源区只读，所有正常写入都指向目标区。
+- 工具只按官方启动器清单比对与校验，默认不扫描或硬链接游戏内热更新等清单外文件。
 - 源区与目标区不能相同，也不能互相包含。
 - 硬链接要求源和目标位于同一个支持硬链接的 NTFS/ReFS 卷。
 - 硬链接共享同一份数据块，不提供冗余；共享内容损坏会影响所有引用它的区。
@@ -157,13 +158,13 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 ### 6.3 生成计划
 
-    python -m azp plan --base cn --target global --local "%BASE%"
+    python -m azp plan --base cn --target global
 
 默认生成 `out/plan_cn_to_global.csv`。可通过 `--csv` 指定其他计划文件。独立 `plan` 的 `--dry-run` 不会改变其只写计划、不写客户端目录的行为。
 
 ### 6.4 建立硬链接
 
-    python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --local "%BASE%" --target "%TGT%"
+    python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --target "%TGT%"
 
 可先加 `--dry-run` 查看计划执行情况。正式执行会写入目标区并生成账本。
 
@@ -197,7 +198,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
     set "JP=C:/AZUPRO_JP"
 
     python -m azp manifests --region jp
-    python -m azp plan --base cn --target jp --base-dir "%BASE%" --local "%BASE%"
+    python -m azp plan --base cn --target jp --base-dir "%BASE%"
     python -m azp link --plan out/plan_cn_to_jp.csv --base "%BASE%" --target "%JP%"
     python -m azp fetch --plan out/plan_cn_to_jp.csv --target "%JP%"
     python -m azp finalize --target "%JP%" --manifest out/jp/manifest.json

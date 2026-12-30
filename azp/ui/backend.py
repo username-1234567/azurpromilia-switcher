@@ -273,8 +273,11 @@ def prepare(payload: dict) -> dict:
     max_bps = fetch.parse_max_bps(payload.get("limit_mbps"), payload.get("max_bps"))
 
     reinstall = bool(payload.get("reinstall"))
+    # 只按双方启动器清单比对，不传 local_dir，避免扫描或硬链接源区里的热更新/清单外文件
     rows, stats = plan.build(
-        base_man, target_man, base_dir, base_dir,
+        base_man, target_man,
+        local_dir=None,
+        base_dir=base_dir,
         cache=out / "cache" / "crc64.json",
         existing=None if reinstall else (target_dir if target_dir.exists() else None),
     )
