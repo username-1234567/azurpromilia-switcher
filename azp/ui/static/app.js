@@ -514,6 +514,7 @@ function updateSteps() {
 
 function setBusy(busy) {
   $("route").dataset.busy = busy ? "1" : "";
+  syncLaunchState();
 }
 
 function escapeHtml(text) {
@@ -628,10 +629,8 @@ async function switchChannel(to) {
     return;
   }
   const text = `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
-    + "会替换客户端里的渠道配置与登录组件，请先关闭游戏。";
-  if (!await ask(text, { title: "切换渠道" })) return;
-  runMaint("channel-switch", "切换渠道", "切换前会备份当前渠道文件。",
-    { from: info.current, to });
+    + "会替换客户端里的渠道配置与登录组件，切换前会自动备份当前渠道文件，请先关闭游戏。";
+  runMaint("channel-switch", "切换渠道", text, { from: info.current, to });
 }
 
 function renderTargets() {
@@ -699,6 +698,8 @@ async function detect() {
     renderCards();
     renderTargets();
     renderMaintDirs();
+    renderLaunchOptions();
+    refreshLaunchStatus();
     refreshRegions();
     const launchers = state.installs.filter((x) => x.root);
     $("conn").textContent = `已找到 ${launchers.length} 个启动器`;
@@ -937,7 +938,7 @@ async function pollJob() {
      "btnJournalClean", "btnManifests", "btnChannelExtract"]
       .forEach((id) => { $(id).disabled = false; });
     if (state.jobKind === "maint") {
-      loadChannelInfo().then(renderCards);
+      loadChannelInfo().then(() => { renderCards(); renderLaunchOptions(); });
     }
     if (s.status === "done") {
       if (state.jobKind === "plan" && s.result && s.result.plan) {
@@ -1042,6 +1043,108 @@ async function openInstaller(path) {
     log("已启动安装包，装完点「重新检测」。");
   } catch (err) {
     log(`打开安装包失败：${err.message}`);
+  }
+}
+
+function syncLaunchState() {
+  const select = $("launchDir");
+  const btn = $("btnLaunchGame");
+  const busy = Boolean($("route").dataset.busy);
+  const hasDir = Boolean(select.value);
+  const locked = Boolean(state.gameRunning || state.launching);
+  select.disabled = locked || busy || !hasDir;
+  btn.disabled = locked || busy || !hasDir;
+  if (state.launching) {
+    btn.textContent = "启动中…";
+  } else if (state.gameRunning) {
+    btn.textContent = "运行中";
+  } else {
+    btn.textContent = "启动";
+  }
+}
+
+function scheduleLaunchPoll() {
+  if (state.launchTimer) {
+    clearTimeout(state.launchTimer);
+    state.launchTimer = null;
+  }
+  if (!state.gameRunning) return;
+  state.launchTimer = setTimeout(() => {
+    state.launchTimer = null;
+    refreshLaunchStatus();
+  }, 3000);
+}
+
+async function refreshLaunchStatus() {
+  try {
+    const r = await call("/api/launch-status");
+    state.gameRunning = Boolean(r && r.running);
+  } catch (err) {
+    return;
+  }
+  syncLaunchState();
+  scheduleLaunchPoll();
+}
+
+function renderLaunchOptions() {
+  const select = $("launchDir");
+  const installed = state.installs.filter((x) => x.installed && x.game);
+  let saved = "";
+  try { saved = localStorage.getItem("azp-launch-dir") || ""; } catch (e) {}
+  const prev = select.value || saved;
+  select.innerHTML = "";
+  if (!installed.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "未检测到已安装客户端";
+    select.appendChild(opt);
+    syncLaunchState();
+    return;
+  }
+  for (const item of installed) {
+    const opt = document.createElement("option");
+    opt.value = item.game;
+    const chTag = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current_label
+      ? ` · ${state.channel.current_label}` : "";
+    opt.textContent = `${item.label}${chTag}`;
+    opt.dataset.key = item.key || "";
+    opt.dataset.label = `${item.label}${chTag}`;
+    select.appendChild(opt);
+  }
+  if (installed.some((x) => x.game === prev)) {
+    select.value = prev;
+  } else {
+    select.value = installed[0].game;
+  }
+  syncLaunchState();
+}
+
+async function launchGame() {
+  if (state.launching || state.gameRunning) return;
+  const select = $("launchDir");
+  const dir = select.value;
+  if (!dir) {
+    log("没有可启动的已安装客户端。");
+    return;
+  }
+  const opt = select.selectedOptions[0];
+  const label = (opt && opt.dataset.label) || "游戏";
+  state.launching = true;
+  syncLaunchState();
+  try {
+    const r = await call("/api/launch-game", { target: dir, out: "out" });
+    const argsText = (r.args || []).length ? ` ${(r.args || []).join(" ")}` : "";
+    state.gameRunning = true;
+    log(`已启动 ${label}：${r.exe}${argsText}`);
+    toast(`已启动 ${label}`, "ok");
+    scheduleLaunchPoll();
+  } catch (err) {
+    log(`启动失败：${err.message}`);
+    toast(`启动失败：${err.message}`, "fail");
+    refreshLaunchStatus();
+  } finally {
+    state.launching = false;
+    syncLaunchState();
   }
 }
 
@@ -1152,7 +1255,7 @@ async function refreshJournals() {
       opt.value = "";
       opt.textContent = "暂无账本";
       select.appendChild(opt);
-      $("journalHint").textContent = "本工具还没向这个目录写过文件。";
+      $("journalHint").textContent = "";
       return;
     }
     for (const item of entries) {
@@ -1195,7 +1298,8 @@ async function runManifests() {
 }
 
 async function runJournalClean() {
-  if (!await ask("清理目标目录已不存在的账本，有效账本不会动。", { title: "清理失效账本" })) return;
+  if (!await ask("清理目标目录已不存在的账本，有效账本不会动。",
+    { title: "清理失效账本", danger: true, okText: "确认清理" })) return;
   state.jobKind = "maint";
   setMaintDisabled(true);
   $("cancel").disabled = false;
@@ -1241,7 +1345,7 @@ async function runMaint(action, title, warning, extra) {
   const danger = (action === "remove" || action === "rollback") && !(extra && extra.dry);
   const okText = danger
     ? (action === "remove" ? "移入回收站" : "确认回滚")
-    : "继续";
+    : (action === "game-update" && !(extra && extra.dry) ? "开始更新" : "继续");
   if (!await ask(lines.join("\n"), { title, danger, okText })) return;
 
   state.jobKind = "maint";
@@ -1348,8 +1452,15 @@ $("btnChannelExtract").addEventListener("click", () => {
     { server: info.current });
 });
 $("clear").addEventListener("click", () => { $("log").textContent = ""; });
+$("btnLaunchGame").addEventListener("click", launchGame);
+$("launchDir").addEventListener("change", () => {
+  try { localStorage.setItem("azp-launch-dir", $("launchDir").value || ""); } catch (e) {}
+  syncLaunchState();
+});
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("focus", () => { refreshLaunchStatus(); });
+}
 
 loadDownloadSettings();
-log("界面已就绪。计算计划是只读操作；点「开始执行」才会写入目标目录。");
 detect();
 refreshUpdate();

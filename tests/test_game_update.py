@@ -326,3 +326,87 @@ class GameUpdateCliAndGuiTest(unittest.TestCase):
             self.assertEqual(gu["downloaded"], 0)
             self.assertEqual((target / "a.bin").read_bytes(), payload)
             self.assertEqual((peer / "a.bin").stat().st_ino, (target / "a.bin").stat().st_ino)
+
+
+class LaunchGameTest(unittest.TestCase):
+    def setUp(self):
+        backend._LAUNCHED_PROC = None
+        backend._LAUNCHED_NAME = ""
+        backend._LAUNCH_COOLDOWN_UNTIL = 0.0
+
+    def tearDown(self):
+        backend._LAUNCHED_PROC = None
+        backend._LAUNCHED_NAME = ""
+        backend._LAUNCH_COOLDOWN_UNTIL = 0.0
+
+    def test_launch_game_cn_passes_launcher_arg_and_blocks_simultaneous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game_dir = root / "AzurPromilia_Game"
+            game_dir.mkdir()
+            exe = game_dir / "AzurPromilia.exe"
+            exe.write_bytes(b"")
+            rows = [{"key": "cn", "label": "国服", "game": str(game_dir),
+                     "installed": True, "kind": "manjuu"}]
+
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None  # 进程仍在运行
+
+            with mock.patch.object(backend, "_install_rows", return_value=rows), \
+                 mock.patch.object(jobs, "is_running", return_value=False), \
+                 mock.patch.object(backend.preflight, "running_games", return_value=[]), \
+                 mock.patch.object(backend, "_spawn_detached", return_value=(4321, fake_proc)) as spawn:
+                res = backend.launch_game({"target": str(game_dir), "out": str(root / "out")})
+                self.assertEqual(res["pid"], 4321)
+                self.assertEqual(res["args"], ["-start=azurpromilia_launcher"])
+                self.assertTrue(res["running"])
+                spawn.assert_called_once_with(exe.resolve(), ["-start=azurpromilia_launcher"], game_dir.resolve())
+
+                # 进程尚未退出时，status 为 running 且再次启动必须被逻辑拒绝
+                self.assertTrue(backend.launch_status()["running"])
+                with self.assertRaisesRegex(ValueError, "正在运行"):
+                    backend.launch_game({"target": str(game_dir), "out": str(root / "out")})
+
+                # 进程退出且冷却过后恢复可启动
+                fake_proc.poll.return_value = 0
+                backend._LAUNCH_COOLDOWN_UNTIL = 0.0
+                self.assertFalse(backend.launch_status()["running"])
+
+                # 未检测到的目录必须拒绝
+                with self.assertRaisesRegex(ValueError, "已安装客户端"):
+                    backend.launch_game({"target": str(root / "evil"), "out": str(root / "out")})
+
+            # 外部已有游戏在运行时拒绝启动
+            with mock.patch.object(backend, "_install_rows", return_value=rows), \
+                 mock.patch.object(jobs, "is_running", return_value=False), \
+                 mock.patch.object(backend.preflight, "running_games", return_value=["AzurPromilia.exe"]):
+                self.assertTrue(backend.launch_status()["running"])
+                with self.assertRaisesRegex(ValueError, "正在运行"):
+                    backend.launch_game({"target": str(game_dir), "out": str(root / "out")})
+
+            # 有后台任务运行时拒绝启动
+            with mock.patch.object(jobs, "is_running", return_value=True):
+                with self.assertRaisesRegex(ValueError, "任务正在运行"):
+                    backend.launch_game({"target": str(game_dir), "out": str(root / "out")})
+
+    def test_launch_game_jp_reads_yostar_config_params(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jp_dir = root / "AZUPRO_JP"
+            jp_dir.mkdir()
+            exe = jp_dir / "AzurPromiliaJP.exe"
+            exe.write_bytes(b"")
+            (jp_dir / "game-launcher-config.json").write_text(
+                json.dumps({"name": "AzurPromiliaJP", "params": ["-from", "yostar"]}),
+                "utf-8",
+            )
+            rows = [{"key": "jp", "label": "日服", "game": str(jp_dir),
+                     "installed": True, "kind": "yostar"}]
+
+            with mock.patch.object(backend, "_install_rows", return_value=rows), \
+                 mock.patch.object(jobs, "is_running", return_value=False), \
+                 mock.patch.object(backend.preflight, "running_games", return_value=[]), \
+                 mock.patch.object(backend, "_spawn_detached", return_value=(999, None)) as spawn:
+                res = backend.launch_game({"target": str(jp_dir), "out": str(root / "out")})
+            self.assertEqual(res["args"], ["-from", "yostar"])
+            spawn.assert_called_once_with(exe.resolve(), ["-from", "yostar"], jp_dir.resolve())

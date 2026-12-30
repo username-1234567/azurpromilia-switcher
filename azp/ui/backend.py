@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
@@ -454,6 +456,161 @@ def open_installer(payload: dict) -> dict:
         raise ValueError("只允许打开检测到的启动器安装包")
     os.startfile(raw)  # type: ignore[attr-defined]
     return {"path": raw}
+
+
+MANJUU_LAUNCH_ARGS = ("-start=azurpromilia_launcher",)
+_LAUNCH_LOCK = threading.Lock()
+_LAUNCHED_PROC: subprocess.Popen | None = None
+_LAUNCHED_NAME = ""
+_LAUNCH_COOLDOWN_UNTIL = 0.0
+
+
+def _active_game_names() -> list[str]:
+    global _LAUNCHED_PROC, _LAUNCHED_NAME
+    names: list[str] = []
+    if _LAUNCHED_PROC is not None:
+        if _LAUNCHED_PROC.poll() is None:
+            names.append(_LAUNCHED_NAME or "game.exe")
+        else:
+            _LAUNCHED_PROC = None
+            _LAUNCHED_NAME = ""
+    for proc_name in preflight.running_games():
+        if proc_name not in names:
+            names.append(proc_name)
+    if not names and time.monotonic() < _LAUNCH_COOLDOWN_UNTIL:
+        names.append(_LAUNCHED_NAME or "game.exe")
+    return names
+
+
+def launch_status(payload: dict | None = None) -> dict:
+    """查询当前是否已有游戏进程在运行，用于前端逻辑禁用重复/多区启动。"""
+    names = _active_game_names()
+    return {"running": bool(names), "games": names}
+
+
+def _safe_exe_in(game_dir: Path, name: str) -> Path | None:
+    text = str(name or "").strip().replace("\\", "/")
+    if not text or "/" in text or text in (".", ".."):
+        return None
+    if not text.lower().endswith(".exe"):
+        text += ".exe"
+    root = game_dir.resolve()
+    cand = (root / text).resolve()
+    if cand.parent != root or not cand.is_file():
+        return None
+    return cand
+
+
+def _resolve_launch_command(row: dict, game_dir: Path, out: Path) -> tuple[Path, list[str]]:
+    key = str(row.get("key") or "")
+    kind = str(row.get("kind") or "")
+    cached_man = manifest.read_cache(out / key / "manifest.json") if key else None
+
+    if kind == "yostar" or key == "jp":
+        exe: Path | None = None
+        args: list[str] = []
+        cfg_path = game_dir / "game-launcher-config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text("utf-8"))
+                exe = _safe_exe_in(game_dir, str(cfg.get("name") or ""))
+                raw_params = cfg.get("params")
+                if isinstance(raw_params, list):
+                    args = [str(x) for x in raw_params if str(x).strip()]
+            except (OSError, ValueError):
+                pass
+        if exe is None and cached_man:
+            exe = _safe_exe_in(game_dir, str(cached_man.get("launch_entry") or ""))
+        if not args and cached_man and isinstance(cached_man.get("launch_params"), list):
+            args = [str(x) for x in cached_man["launch_params"] if str(x).strip()]
+        if exe is None:
+            exe = _safe_exe_in(game_dir, "AzurPromiliaJP.exe")
+        if exe is None:
+            raise ValueError(f"在 {game_dir} 下找不到日服游戏可执行文件")
+        return exe, args
+
+    exe = None
+    if cached_man:
+        exe = _safe_exe_in(game_dir, str(cached_man.get("launch_entry") or ""))
+    if exe is None:
+        exe = _safe_exe_in(game_dir, "AzurPromilia.exe")
+    if exe is None:
+        raise ValueError(f"在 {game_dir} 下找不到游戏可执行文件 AzurPromilia.exe")
+    return exe, list(MANJUU_LAUNCH_ARGS)
+
+
+def _spawn_detached(exe: Path, args: list[str], cwd: Path) -> tuple[int, subprocess.Popen | None]:
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        proc = subprocess.Popen(
+            [str(exe), *args],
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        return int(proc.pid), proc
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 740:
+            import ctypes
+
+            params = subprocess.list2cmdline(args) if args else None
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", str(exe), params, str(cwd), 1
+            )
+            if rc <= 32:
+                raise RuntimeError("已取消启动或管理员权限不足") from None
+            return 0, None
+        raise
+
+
+def launch_game(payload: dict) -> dict:
+    """免启动器直接启动已安装的游戏客户端（仅拉起官方 exe 与参数，不注入进程）。"""
+    global _LAUNCHED_PROC, _LAUNCHED_NAME, _LAUNCH_COOLDOWN_UNTIL
+    from . import jobs
+
+    if not _LAUNCH_LOCK.acquire(blocking=False):
+        raise ValueError("正在启动游戏，请勿重复点击")
+    try:
+        if jobs.is_running():
+            raise ValueError("当前有任务正在运行，请等待完成后再启动游戏")
+        raw = str(payload.get("target") or "").strip()
+        if not raw:
+            raise ValueError("请先选择要启动的游戏目录")
+        target = Path(raw).resolve()
+        matched = None
+        for row in _install_rows():
+            if row.get("installed") and row.get("game"):
+                try:
+                    if Path(row["game"]).resolve() == target:
+                        matched = row
+                        break
+                except OSError:
+                    continue
+        if matched is None:
+            raise ValueError("只允许启动检测到的已安装客户端目录")
+
+        running = _active_game_names()
+        if running:
+            raise ValueError(f"检测到游戏正在运行（{', '.join(running)}），不能同时启动多个区")
+
+        out = Path(payload.get("out") or "out")
+        exe, args = _resolve_launch_command(matched, target, out)
+        pid, proc = _spawn_detached(exe, args, target)
+        _LAUNCHED_PROC = proc
+        _LAUNCHED_NAME = exe.name
+        _LAUNCH_COOLDOWN_UNTIL = time.monotonic() + (5.0 if proc is None else 2.0)
+        return {
+            "key": matched.get("key") or "",
+            "label": matched.get("label") or "",
+            "exe": str(exe),
+            "args": args,
+            "pid": pid,
+            "running": True,
+        }
+    finally:
+        _LAUNCH_LOCK.release()
 
 
 def channel_info(payload: dict) -> dict:

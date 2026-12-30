@@ -282,7 +282,15 @@ h1 {
 }
 
 .flow { display: grid; gap: 18px; min-width: 0; }
-.side { position: sticky; top: 92px; min-width: 0; }
+.side {
+  position: sticky;
+  top: 92px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: calc(100vh - 116px);
+}
 
 .panel {
   position: relative;
@@ -739,7 +747,7 @@ details.fold[open] > summary::before { content: "▾ "; }
 .tool-groups {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
+  align-items: stretch;
   gap: 12px;
   margin-top: 16px;
 }
@@ -752,6 +760,22 @@ details.fold[open] > summary::before { content: "▾ "; }
   background: linear-gradient(160deg, var(--card-top), var(--card-bot));
 }
 
+.tool-group-wide { grid-column: 1 / -1; }
+
+.tool-group-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+}
+.tool-group-head { min-width: 0; flex: 1 1 140px; }
+.tool-group-head h3 { margin: 0; }
+.tool-group-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.tool-group-inline .tool-row { flex: 0 1 auto; }
+.tool-group-inline .tool-row button { flex: 0 0 auto; min-width: 96px; }
+.hint:empty { display: none; }
+
 .tool-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .tool-row button { flex: 1 1 auto; min-height: 36px; padding: 6px 12px; font-size: 13px; }
 
@@ -763,8 +787,14 @@ details.fold[open] > summary::before { content: "▾ "; }
 
 .region-details .env { margin-top: 10px; }
 
-/* ───────── 任务与日志 ───────── */
-.activity { display: flex; flex-direction: column; max-height: calc(100vh - 116px); }
+/* ───────── 启动游戏与任务日志 ───────── */
+.launch-panel { flex: none; padding: 18px 20px; }
+.launch-panel .panel-head { margin-bottom: 12px; }
+.launch-row { display: flex; gap: 8px; align-items: stretch; }
+.launch-row select { flex: 1; min-width: 0; }
+.launch-row button { flex: none; min-width: 76px; }
+
+.activity { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; overflow: hidden; }
 .activity .panel-head { margin-bottom: 12px; }
 
 .progress { margin-bottom: 12px; }
@@ -956,8 +986,8 @@ details.fold[open] > summary::before { content: "▾ "; }
 /* ───────── 响应式 ───────── */
 @media (max-width: 1080px) {
   .layout { grid-template-columns: 1fr; }
-  .side { position: static; }
-  .activity { max-height: none; }
+  .side { position: static; max-height: none; }
+  .activity { max-height: none; overflow: visible; }
   .log { max-height: 320px; }
 }
 
@@ -972,6 +1002,8 @@ details.fold[open] > summary::before { content: "▾ "; }
   .target-form, .launcher-form, .download-form { grid-template-columns: 1fr; }
   .target-form .primary, .launcher-form > .ghost { width: 100%; }
   .tool-groups { grid-template-columns: 1fr; }
+  .tool-group-inline .tool-row { width: 100%; }
+  .tool-group-inline .tool-row button { flex: 1 1 auto; }
   .step-head { flex-wrap: wrap; }
 }
 

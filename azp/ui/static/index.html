@@ -86,7 +86,6 @@
           <span class="step-num" aria-hidden="true">1</span>
           <div class="step-title">
             <h2>选择源区</h2>
-            <p>作为文件来源，全程只读。</p>
           </div>
           <button class="ghost small" id="refresh">重新检测</button>
         </div>
@@ -114,7 +113,6 @@
           <span class="step-num" aria-hidden="true">2</span>
           <div class="step-title">
             <h2>选择目标区与目录</h2>
-            <p>计算计划只读，不会写入任何客户端。</p>
           </div>
         </div>
         <div class="target-form">
@@ -144,7 +142,6 @@
               <input id="limitMbps" type="number" min="0" max="10000" step="0.5" value="0" inputmode="decimal">
             </label>
           </div>
-          <p class="hint">修改后自动保存在本机，用于下载差异和按清单修复。</p>
         </details>
       </section>
 
@@ -184,8 +181,10 @@
         <p class="hint" id="maintHint"></p>
 
         <div class="tool-groups">
-          <div class="tool-group">
-            <h3>游戏更新</h3>
+          <div class="tool-group tool-group-wide tool-group-inline">
+            <div class="tool-group-head">
+              <h3>游戏更新</h3>
+            </div>
             <div class="tool-row">
               <button class="ghost" id="btnGameUpdatePreview" title="拉取最新官方启动器清单，预览需要更新和可硬链接去重的文件，不改动磁盘">预览更新</button>
               <button class="primary" id="btnGameUpdate" title="按最新官方启动器清单原地更新旧文件，并与同盘其他已装区共享硬链接（不触碰热更新）">游戏更新到最新版</button>
@@ -203,6 +202,14 @@
           </div>
 
           <div class="tool-group">
+            <h3>清单与渠道</h3>
+            <div class="tool-row">
+              <button class="ghost" id="btnManifests" title="重新查询版本并下载源区与目标区清单">重抓清单</button>
+              <button class="ghost" id="btnChannelExtract" title="缓存当前国服渠道配置，供之后切换">提取当前渠道源</button>
+            </div>
+          </div>
+
+          <div class="tool-group tool-group-wide">
             <h3>写入账本</h3>
             <div class="journal-row">
               <select id="journalList" aria-label="写入账本"></select>
@@ -216,19 +223,13 @@
               <button class="ghost" id="btnRollback">回滚最近一次</button>
               <button class="ghost" id="btnJournalClean">清理失效账本</button>
             </div>
-            <p class="hint" id="journalHint">仅回滚本工具的写入；外部改动请用「按清单修复」。</p>
+            <p class="hint" id="journalHint"></p>
           </div>
 
-          <div class="tool-group">
-            <h3>清单与渠道</h3>
-            <div class="tool-row">
-              <button class="ghost" id="btnManifests" title="重新查询版本并下载源区与目标区清单">重抓清单</button>
-              <button class="ghost" id="btnChannelExtract" title="缓存当前国服渠道配置，供之后切换">提取当前渠道源</button>
+          <div class="tool-group tool-group-wide tool-group-inline danger-zone">
+            <div class="tool-group-head">
+              <h3>删除客户端</h3>
             </div>
-          </div>
-
-          <div class="tool-group danger-zone">
-            <h3>删除客户端</h3>
             <div class="tool-row">
               <button class="ghost" id="btnRemovePreview">预览删除</button>
               <button class="danger-ghost" id="btnRemove">删除到回收站</button>
@@ -244,6 +245,16 @@
     </main>
 
     <aside class="side">
+      <section class="panel launch-panel" id="launchPanel">
+        <div class="panel-head">
+          <h2>启动游戏</h2>
+        </div>
+        <div class="launch-row">
+          <select id="launchDir" aria-label="选择要启动的客户端"></select>
+          <button class="primary" id="btnLaunchGame" type="button" disabled>启动</button>
+        </div>
+      </section>
+
       <section class="panel activity">
         <div class="panel-head">
           <h2>任务与日志</h2>

@@ -161,6 +161,11 @@ def start(payload: dict) -> dict:
     return {"id": job.id}
 
 
+def is_running() -> bool:
+    with _LOCK:
+        return bool(_CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running")
+
+
 def get(payload: dict) -> dict:
     job_id = str(payload.get("id") or "")
     job = _JOBS.get(job_id)
