@@ -13,7 +13,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from .. import fetch, indexfile, journal, link, preflight, remove, repair, yostar
+from .. import fetch, game_update, indexfile, journal, link, manifest as manifest_mod, preflight, remove, repair, yostar
 from . import backend, channels_swap, plans
 
 
@@ -161,6 +161,11 @@ def start(payload: dict) -> dict:
     return {"id": job.id}
 
 
+def is_running() -> bool:
+    with _LOCK:
+        return bool(_CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running")
+
+
 def get(payload: dict) -> dict:
     job_id = str(payload.get("id") or "")
     job = _JOBS.get(job_id)
@@ -231,9 +236,10 @@ def _execute(job: Job, payload: dict) -> None:
             f"下载 {stats.download_files:,}，新增占用 {stats.download_bytes / 2**30:.2f} GiB")
 
     job.phase = "环境检查"
+    need_bytes = stats.download_bytes if data["reinstall"] else preflight.pending_bytes(rows, target_dir)
     ok, items = preflight.run(
         base=base_dir, target=target_dir,
-        need_bytes=preflight.pending_bytes(rows, target_dir),
+        need_bytes=need_bytes,
         manifest=target_man, probe_links=True,
     )
     if not ok:
@@ -253,7 +259,7 @@ def _execute(job: Job, payload: dict) -> None:
     entry = journal.Entry("gui", target_dir)
 
     job.phase = "建立硬链接"
-    link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=base_dir,
+    link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=None,
              workers=8, journal=entry, on_change=lambda s: _on_link(job, s),
              cancel_event=job.cancel_event)
     if entry.created:
@@ -368,6 +374,66 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         channels_swap.restore(backup, target)
         job.result = {"channel_restore": {"backup": str(backup)}}
         job.log("已还原渠道备份")
+        code = 0
+    elif action == "game-update":
+        dry = bool(payload.get("dry"))
+        job.phase = "获取最新清单"
+        key = str(payload.get("key") or "")
+        if not key:
+            raise ValueError("缺少区服代号")
+        backend.validate_maintenance_key(target, key)
+        if not dry:
+            running = preflight.running_games()
+            if running:
+                raise RuntimeError(
+                    f"检测到游戏或启动器正在运行（{', '.join(running)}），请先完全退出后再更新"
+                )
+        prev_manifest = manifest_mod.read_cache(out / key / "manifest.json")
+        manifest_data, _ = backend._manifest_for(key, out, True)
+        workers, max_bps = _resolve_download_options(payload)
+        share_dirs: list[Path] = []
+        if not payload.get("no_share"):
+            if base is not None:
+                share_dirs.append(base)
+            for row in backend._install_rows():
+                if row.get("installed") and row.get("game"):
+                    share_dirs.append(Path(row["game"]))
+        entry = None if dry else journal.Entry("update-game", target)
+
+        def _on_update_progress(phase: str, done_f: int, total_f: int,
+                                done_b: int, total_b: int, msg: str) -> None:
+            with job._lock:
+                job.phase = phase
+                job.done_files = done_f
+                job.total_files = total_f
+                job.done_bytes = done_b
+                job.total_bytes = total_b
+                job.message = msg
+
+        res = game_update.run(
+            target,
+            manifest_data,
+            index_csv=(out / key / "index.csv") if key != "jp" else None,
+            share_dirs=share_dirs,
+            previous_manifest=prev_manifest,
+            workers=workers,
+            max_bps=max_bps,
+            dry=dry,
+            clean_obsolete=not bool(payload.get("no_clean")),
+            cache=out / "cache" / "crc64.json",
+            journal=entry,
+            cancel_event=job.cancel_event,
+            on_progress=_on_update_progress,
+        )
+        if _stop_if_cancelled(job):
+            return
+        if not dry and res["failed"]:
+            raise RuntimeError(f"{res['failed']} 个文件更新失败，请重试或运行全量修复")
+        if not dry and res["blocked"]:
+            raise RuntimeError(
+                f"{res['blocked']} 个文件被占用无法读取，请完全退出游戏和启动器后重试"
+            )
+        job.result = {"game_update": res}
         code = 0
     elif action == "repair":
         job.phase = "按清单修复"

@@ -18,6 +18,7 @@
 安全边界：
 
 - 源区只读，所有正常写入都指向目标区。
+- 工具只按官方启动器清单比对与校验，默认不扫描或硬链接游戏内热更新等清单外文件。
 - 源区与目标区不能相同，也不能互相包含。
 - 硬链接要求源和目标位于同一个支持硬链接的 NTFS/ReFS 卷。
 - 硬链接共享同一份数据块，不提供冗余；共享内容损坏会影响所有引用它的区。
@@ -94,6 +95,7 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 ### 4.3 维护功能
 
+- 预览更新或「游戏更新到最新版」（原地更新旧文件、与同盘其他已装区共享/去重硬链接、清理旧版启动器废弃包、写入新版索引，不碰热更新）。
 - 抽检或全量校验目录。
 - 按清单修复，必要时执行全量修复。
 - 重抓清单。
@@ -157,13 +159,13 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 ### 6.3 生成计划
 
-    python -m azp plan --base cn --target global --local "%BASE%"
+    python -m azp plan --base cn --target global
 
 默认生成 `out/plan_cn_to_global.csv`。可通过 `--csv` 指定其他计划文件。独立 `plan` 的 `--dry-run` 不会改变其只写计划、不写客户端目录的行为。
 
 ### 6.4 建立硬链接
 
-    python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --local "%BASE%" --target "%TGT%"
+    python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --target "%TGT%"
 
 可先加 `--dry-run` 查看计划执行情况。正式执行会写入目标区并生成账本。
 
@@ -197,7 +199,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
     set "JP=C:/AZUPRO_JP"
 
     python -m azp manifests --region jp
-    python -m azp plan --base cn --target jp --base-dir "%BASE%" --local "%BASE%"
+    python -m azp plan --base cn --target jp --base-dir "%BASE%"
     python -m azp link --plan out/plan_cn_to_jp.csv --base "%BASE%" --target "%JP%"
     python -m azp fetch --plan out/plan_cn_to_jp.csv --target "%JP%"
     python -m azp finalize --target "%JP%" --manifest out/jp/manifest.json
@@ -244,6 +246,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 | `fetch` | 并发下载并校验缺失文件 | `--plan`、`--target`、`--workers` |
 | `finalize` | 写启动器识别的索引文件 | `--target`、`--manifest`、`--index-csv`、`--paths-from` |
 | `verify` | 检查缺失、大小和内容校验 | `--manifest`、`--dir`、`--sample` |
+| `update-game` | 原地更新到最新启动器版本并与同卷其他区共享硬链接 | `--region`、`--target`、`--share`、`--no-share`、`--no-clean`、`--dry-run` |
 | `repair` | 只修复损坏或缺失文件 | `--target`、`--manifest`、`--base`、`--full`、`--dry-run` |
 | `rollback` | 按账本撤销写入 | `--target`、`--id`、`--dry-run`、`--yes` |
 | `remove` | 删除或移入回收站 | `--target`、`--base`、`--dry-run`、`--trash`、`--yes` |

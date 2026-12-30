@@ -24,6 +24,8 @@ const document = {
 const requests = [];
 let pickDirResponse = { ok: true, cancelled: false, path: "D:/Picked/AzurPromilia_TC_game" };
 const pickDirRequests = [];
+const launchRequests = [];
+let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
   if (path === "/api/run") {
     requests.push(JSON.parse(options.body));
@@ -33,9 +35,25 @@ const fetch = (path, options) => {
     pickDirRequests.push(JSON.parse(options.body));
     return Promise.resolve({ json: async () => pickDirResponse });
   }
+  if (path === "/api/launch-status") {
+    return Promise.resolve({ json: async () => launchStatusResp });
+  }
+  if (path === "/api/launch-game") {
+    const body = JSON.parse(options.body);
+    launchRequests.push(body);
+    return Promise.resolve({
+      json: async () => ({
+        ok: true,
+        exe: `${body.target}/AzurPromilia.exe`,
+        args: ["-start=azurpromilia_launcher"],
+        pid: 1234,
+        running: true,
+      }),
+    });
+  }
   return new Promise(() => {});
 };
-const context = { document, console, fetch, URLSearchParams, confirm: () => true, setTimeout: () => {} };
+const context = { document, console, fetch, URLSearchParams, confirm: () => true, setTimeout: () => {}, clearTimeout: () => {} };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync("azp/ui/static/app.js", "utf8"), context);
 
@@ -70,6 +88,18 @@ async function main() {
   elements.maintDir.selectedOptions = [{ dataset: { key: "", base: "" } }];
   await context.runMaint("repair", "修复", "", {});
   assert.strictEqual(requests.length, 2);
+
+  await context.runMaint("game-update", "游戏更新到最新版", "", { dry: false });
+  assert.strictEqual(requests.length, 2);
+
+  elements.maintDir.value = "D:/current-cn";
+  elements.maintDir.selectedOptions = [{ dataset: { key: "cn", base: "D:/current-source" } }];
+  await context.runMaint("game-update", "游戏更新到最新版", "", { dry: true });
+  assert.strictEqual(requests.length, 3);
+  assert.strictEqual(requests[2].action, "game-update");
+  assert.strictEqual(requests[2].target, "D:/current-cn");
+  assert.strictEqual(requests[2].key, "cn");
+  assert.strictEqual(requests[2].dry, true);
 
   vm.runInContext(`state.planId = "stale"; state.lastPlan = {};`, context);
   context.invalidatePlan();
@@ -254,6 +284,41 @@ async function main() {
 
   const discBuilt = context.buildFeedbackUrl({ kind: "discussion" });
   assert.strictEqual(discBuilt.url, "https://github.com/username-1234567/azurpromilia-switcher/discussions");
+
+  // 启动游戏面板：填充已安装区、启动后锁定防多开、游戏退出后恢复
+  vm.runInContext(`
+    state.channel = { current_label: "官服" };
+    state.gameRunning = false;
+    state.launching = false;
+    state.installs = [
+      { key: "cn", label: "国服", game: "D:/CN/AzurPromilia_Game", installed: true },
+      { key: "jp", label: "日服", game: "", installed: false },
+    ];
+  `, context);
+  elements.launchDir.options = [];
+  elements.launchDir.value = "";
+  elements.route.dataset.busy = "";
+  context.renderLaunchOptions();
+  assert.strictEqual(elements.launchDir.value, "D:/CN/AzurPromilia_Game");
+  assert.strictEqual(elements.btnLaunchGame.disabled, false);
+  assert.strictEqual(elements.launchDir.disabled, false);
+  elements.launchDir.selectedOptions = [{ dataset: { label: "国服 · 官服" } }];
+  await context.launchGame();
+  assert.strictEqual(launchRequests.length, 1);
+  assert.strictEqual(launchRequests[0].target, "D:/CN/AzurPromilia_Game");
+  // 启动后自动锁定按钮与下拉框，再次调用不会重复发请求
+  assert.strictEqual(elements.btnLaunchGame.disabled, true);
+  assert.strictEqual(elements.launchDir.disabled, true);
+  assert.strictEqual(elements.btnLaunchGame.textContent, "运行中");
+  await context.launchGame();
+  assert.strictEqual(launchRequests.length, 1);
+
+  // 游戏退出后状态轮询解锁
+  launchStatusResp = { ok: true, running: false, games: [] };
+  await context.refreshLaunchStatus();
+  assert.strictEqual(elements.btnLaunchGame.disabled, false);
+  assert.strictEqual(elements.launchDir.disabled, false);
+  assert.strictEqual(elements.btnLaunchGame.textContent, "启动");
 
   console.log("UI runtime OK");
 }

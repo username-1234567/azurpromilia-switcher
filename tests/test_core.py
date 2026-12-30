@@ -204,6 +204,147 @@ class GuiSafetyTest(unittest.TestCase):
                                      "target_dir": str(base / "child")})
             fetch_manifest.assert_not_called()
 
+    def test_prepare_ignores_extra_hotupdate_files_in_base_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "cn" / "AzurPromilia_Game"
+            (base / "HotUpdate").mkdir(parents=True)
+            (base / "a.bin").write_bytes(b"abc")
+            # 源区目录里有不在源区启动器清单内的热更新文件，且与目标区清单文件同名同内容
+            (base / "HotUpdate" / "patch.bin").write_bytes(b"xyz")
+            md5_a = hashlib.md5(b"abc").hexdigest()
+            md5_p = hashlib.md5(b"xyz").hexdigest()
+            base_man = {"label": "国服", "total_size": 3, "cdn_host": "https://x",
+                        "files": {"a.bin": {"size": 3, "md5": md5_a, "url": "a"}}}
+            target_man = {"label": "台服", "total_size": 6, "cdn_host": "https://x",
+                          "files": {
+                              "a.bin": {"size": 3, "md5": md5_a, "url": "a"},
+                              "BundleFiles/patch.bin": {"size": 3, "md5": md5_p, "url": "p"},
+                          }}
+
+            def fake_manifest(key, _out, _force):
+                return (base_man if key == "cn" else target_man), []
+
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for", side_effect=fake_manifest), \
+                 mock.patch.object(plan, "_scan_extra", side_effect=AssertionError("不应扫描清单外文件")):
+                prepared = backend.prepare({
+                    "base": "cn",
+                    "target": "global",
+                    "target_dir": str(root / "global" / "AzurPromilia_TC_game"),
+                    "out": str(root / "out"),
+                })
+
+            by_path = {r["path"]: r["action"] for r in prepared["rows"]}
+            self.assertEqual(by_path["a.bin"], "link")
+            self.assertEqual(by_path["BundleFiles/patch.bin"], "download")
+            self.assertEqual(prepared["stats"].reuse_files, 0)
+
+    def test_reinstall_space_check_counts_all_download_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "cn" / "AzurPromilia_Game"
+            target = root / "global" / "AzurPromilia_TC_game"
+            (base / "HotUpdate").mkdir(parents=True)
+            (target / "BundleFiles").mkdir(parents=True)
+            (base / "HotUpdate" / "patch.bin").write_bytes(b"xyz")
+            (target / "BundleFiles" / "patch.bin").write_bytes(b"xyz")
+            md5_p = hashlib.md5(b"xyz").hexdigest()
+            base_man = {"label": "国服", "version_code": "100", "version_name": "1.0.0",
+                        "game_folder_name": "AzurPromilia_Game", "total_size": 0,
+                        "cdn_host": "https://x", "files": {}}
+            target_man = {"label": "台服", "version_code": "100", "version_name": "1.0.0",
+                          "game_folder_name": "AzurPromilia_TC_game", "total_size": 3,
+                          "cdn_host": "https://x",
+                          "files": {"BundleFiles/patch.bin": {"size": 3, "md5": md5_p, "url": "p"}}}
+
+            def fake_manifest(key, _out, _force):
+                return (base_man if key == "cn" else target_man), []
+
+            # 1) GUI plan_preview：reinstall=True 必须按 download_bytes 算，不能扣除现有目标文件
+            seen_needs: list[int] = []
+
+            def spy_preflight(*args, **kwargs):
+                seen_needs.append(kwargs.get("need_bytes", 0))
+                return True, []
+
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for", side_effect=fake_manifest), \
+                 mock.patch.object(preflight, "run", side_effect=spy_preflight):
+                prev_reinstall = backend.plan_preview({
+                    "base": "cn", "target": "global", "target_dir": str(target),
+                    "out": str(root / "out"), "reinstall": True,
+                })
+                prev_keep = backend.plan_preview({
+                    "base": "cn", "target": "global", "target_dir": str(target),
+                    "out": str(root / "out"), "reinstall": False,
+                })
+            self.assertEqual(prev_reinstall["need_bytes"], 3)
+            self.assertEqual(prev_keep["need_bytes"], 0)
+            self.assertEqual(seen_needs, [3, 0])
+
+            # 2) GUI jobs._execute：reinstall=True 空间不足时在移入回收站前失败
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for", side_effect=fake_manifest), \
+                 mock.patch.object(preflight, "run", return_value=(True, [])):
+                reinstall_prev = backend.plan_preview({
+                    "base": "cn", "target": "global", "target_dir": str(target),
+                    "out": str(root / "out"), "reinstall": True,
+                })
+            job_needs: list[int] = []
+
+            def reject_space(*args, **kwargs):
+                job_needs.append(kwargs.get("need_bytes", 0))
+                return False, [preflight.Item("可用空间", preflight.FAIL, "不足")]
+
+            job = jobs.Job()
+            with mock.patch.object(jobs.preflight, "run", side_effect=reject_space), \
+                 mock.patch.object(jobs.remove, "run") as mock_remove:
+                with self.assertRaisesRegex(RuntimeError, "环境检查"):
+                    jobs._execute(job, {"plan_id": reinstall_prev["plan_id"]})
+            self.assertEqual(job_needs, [3])
+            mock_remove.assert_not_called()
+
+            # 3) CLI quickstart --reinstall：空间不足时同样在 remove 前拒绝
+            cn_exe = root / "cn" / "launcher.exe"
+            gl_exe = root / "global" / "launcher.exe"
+            cn_exe.write_bytes(b"")
+            gl_exe.write_bytes(b"")
+            installs = [
+                detect.Install(root / "cn", cn_exe, [base]),
+                detect.Install(root / "global", gl_exe, [target]),
+            ]
+
+            def fake_load(exe):
+                if exe == cn_exe:
+                    return channels.Channel("354", "C000", "l1", "g1", secret="s", label="国服")
+                return channels.Channel("434", "C500", "l2", "g2", secret="s", label="台服")
+
+            def fake_cli_fetch(api, out_dir, force=False):
+                return base_man if api.ch.app_id == "354" else target_man
+
+            cli_needs: list[int] = []
+
+            def reject_cli_space(*args, **kwargs):
+                cli_needs.append(kwargs.get("need_bytes", 0))
+                return False, [preflight.Item("可用空间", preflight.FAIL, "不足")]
+
+            out = io.StringIO()
+            with mock.patch.object(cli.detect, "find_installs", return_value=installs), \
+                 mock.patch.object(cli.channels, "load", side_effect=fake_load), \
+                 mock.patch.object(cli.manifest, "fetch", side_effect=fake_cli_fetch), \
+                 mock.patch.object(cli.preflight, "run", side_effect=reject_cli_space), \
+                 mock.patch.object(cli.remove, "run") as mock_cli_remove, \
+                 contextlib.redirect_stdout(out):
+                code = cli.main([
+                    "quickstart", "--base", "cn", "--target", "global",
+                    "--target-dir", str(target), "--out", str(root / "out"),
+                    "--reinstall", "--yes",
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(cli_needs, [3])
+            mock_cli_remove.assert_not_called()
+
     def test_channel_variants_keep_region_and_server_keys(self):
         variants = backend._variants_for("cn")
         self.assertEqual([item["key"] for item in variants], ["cn", "bili"])
@@ -1707,6 +1848,62 @@ class QuickstartTest(unittest.TestCase):
             self.assertEqual(code, 0, log)
             self.assertFalse(target_dir.exists())  # dry-run 不能建目标目录
             self.assertIn("--dry-run", log)
+
+    def test_quickstart_ignores_extra_hotupdate_files_in_base_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "cn" / "AzurPromilia_Game"
+            (base_dir / "HotUpdate").mkdir(parents=True)
+            (base_dir / "a.bin").write_bytes(b"abc")
+            (base_dir / "HotUpdate" / "patch.bin").write_bytes(b"xyz")
+            target_dir = root / "global" / "AzurPromilia_TC_game"
+            cn_exe = root / "cn" / "launcher.exe"
+            gl_exe = root / "global" / "launcher.exe"
+            gl_exe.parent.mkdir(parents=True)
+            cn_exe.write_bytes(b"")
+            gl_exe.write_bytes(b"")
+            installs = [
+                detect.Install(root / "cn", cn_exe, [base_dir]),
+                detect.Install(root / "global", gl_exe, []),
+            ]
+            md5_a = hashlib.md5(b"abc").hexdigest()
+            md5_p = hashlib.md5(b"xyz").hexdigest()
+
+            def fake_load(exe):
+                if exe == cn_exe:
+                    return channels.Channel("354", "C000", "l1", "g1", secret="s", label="国服")
+                return channels.Channel("434", "C500", "l2", "g2", secret="s", label="台服")
+
+            def fake_fetch(api, out_dir, force=False):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if api.ch.app_id == "354":
+                    return {"label": "cn", "version_code": "100", "version_name": "1.0.0",
+                            "game_folder_name": "AzurPromilia_Game", "total_size": 3,
+                            "cdn_host": "https://x",
+                            "files": {"a.bin": {"size": 3, "md5": md5_a, "url": "a"}}}
+                return {"label": "global", "version_code": "100", "version_name": "1.0.0",
+                        "game_folder_name": "AzurPromilia_TC_game", "total_size": 6,
+                        "cdn_host": "https://x",
+                        "files": {
+                            "a.bin": {"size": 3, "md5": md5_a, "url": "a"},
+                            "BundleFiles/patch.bin": {"size": 3, "md5": md5_p, "url": "p"},
+                        }}
+
+            out = io.StringIO()
+            with mock.patch.object(cli.detect, "find_installs", return_value=installs), \
+                 mock.patch.object(cli.channels, "load", side_effect=fake_load), \
+                 mock.patch.object(cli.manifest, "fetch", side_effect=fake_fetch), \
+                 mock.patch.object(plan, "_scan_extra", side_effect=AssertionError("不应扫描清单外文件")), \
+                 contextlib.redirect_stdout(out):
+                code = cli.main([
+                    "quickstart", "--base", "cn", "--target", "global",
+                    "--target-dir", str(target_dir), "--out", str(root / "out"), "--dry-run",
+                ])
+            self.assertEqual(code, 0, out.getvalue())
+            rows = plan.read_csv(root / "out" / "plan_cn_to_global.csv")
+            by_path = {r["path"]: r["action"] for r in rows}
+            self.assertEqual(by_path["a.bin"], "link")
+            self.assertEqual(by_path["BundleFiles/patch.bin"], "download")
 
     def test_quickstart_rejects_same_region(self):
         with tempfile.TemporaryDirectory() as tmp:
