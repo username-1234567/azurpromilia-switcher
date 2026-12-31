@@ -351,6 +351,7 @@ def switch(game_root: Path, from_server: str, to_server: str,
     backup.mkdir(parents=True, exist_ok=True)
     shutil.copy2(cfg, backup / "app_config.dat")
     shutil.copytree(sdk, backup / "Plugins_mj_sdk", dirs_exist_ok=True)
+    backup_had_marker = (backup / "Plugins_mj_sdk" / _SWITCH_MARKER).exists()
     if journal is not None:
         journal.backup(cfg)
 
@@ -363,11 +364,12 @@ def switch(game_root: Path, from_server: str, to_server: str,
         incremental = _sync_sdk(src / "Plugins_mj_sdk", sdk, keep_names={_SWITCH_MARKER})
         marker.unlink(missing_ok=True)
     except Exception:
-        # 切换失败时尽力从本次备份恢复原状；恢复成功才移除中断标记
+        # 切换失败时尽力从本次备份恢复原状；仅当备份本身未带中断标记且恢复完整时才移除标记
         try:
             shutil.copy2(backup / "app_config.dat", cfg)
             _sync_sdk(backup / "Plugins_mj_sdk", sdk, keep_names={_SWITCH_MARKER})
-            marker.unlink(missing_ok=True)
+            if not backup_had_marker:
+                marker.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
             pass
         raise
@@ -385,9 +387,15 @@ def restore(backup: Path, game_root: Path) -> None:
         raise ChannelError(f"备份不完整：{backup}")
     sdk = sdk_dir(game_root)
     cfg = config_path(game_root)
+    saved_sdk = backup / "Plugins_mj_sdk"
+    backup_had_marker = (saved_sdk / _SWITCH_MARKER).exists()
+    marker = sdk / _SWITCH_MARKER
+    if saved_sdk.is_dir():
+        sdk.mkdir(parents=True, exist_ok=True)
+        marker.write_text("restore", encoding="utf-8")
     cfg.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(backup / "app_config.dat", cfg)
-    saved_sdk = backup / "Plugins_mj_sdk"
     if saved_sdk.is_dir():
-        _sync_sdk(saved_sdk, sdk)
-        (sdk / _SWITCH_MARKER).unlink(missing_ok=True)
+        _sync_sdk(saved_sdk, sdk, keep_names={_SWITCH_MARKER})
+        if not backup_had_marker:
+            marker.unlink(missing_ok=True)

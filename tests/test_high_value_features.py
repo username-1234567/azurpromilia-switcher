@@ -11,13 +11,15 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from azp import cli, detect, hardlinks, paths, profiles
+from azp import cli, detect, hardlinks, journal, paths, profiles
 from azp.ui import backend, channels_swap, jobs, server
 
 
@@ -199,6 +201,77 @@ class ChannelSwapEnhancedTest(unittest.TestCase):
             self.assertFalse(details["refreshed_source"])
             self.assertTrue((src_dir / "bilibili" / "Plugins_mj_sdk" / "union_pcsdk.dll").is_file())
 
+    def test_interrupted_backup_rollback_and_restore_preserve_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "cn_sources"
+            bak_dir = base / "backup"
+            off_client = base / "off"
+            bili_client = base / "bili"
+            _make_cn_client(off_client, cfg=b"OFF", has_bl=False, sdk_tag=b"OFF-DLL")
+            _make_cn_client(bili_client, cfg=b"BILI", has_bl=True, sdk_tag=b"BILI-DLL")
+            (off_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "helper.dll").write_bytes(b"OFF-HELPER")
+            (bili_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "helper.dll").write_bytes(b"BILI-HELPER")
+            channels_swap.extract(off_client, "official", source_dir=src_dir)
+            channels_swap.extract(bili_client, "bilibili", source_dir=src_dir)
+
+            # 1) 构造中断后的残缺 B 服客户端（带中断标记、缺 helper.dll），同渠道修复拷贝 helper.dll 失败
+            bili_sdk = bili_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk"
+            (bili_sdk / "helper.dll").unlink()
+            (bili_sdk / channels_swap._SWITCH_MARKER).write_text("interrupted", encoding="utf-8")
+
+            real_copy2 = shutil.copy2
+
+            def fail_helper_copy(src, dst, *args, **kwargs):
+                if Path(src).name == "helper.dll" and str(bili_client) in str(dst):
+                    raise OSError("copy failed")
+                return real_copy2(src, dst, *args, **kwargs)
+
+            with mock.patch("azp.preflight.running_games", return_value=[]), \
+                 mock.patch("shutil.copy2", side_effect=fail_helper_copy):
+                with self.assertRaises(OSError):
+                    channels_swap.switch(
+                        bili_client, "bilibili", "bilibili",
+                        source_dir=src_dir, backup_dir=bak_dir,
+                    )
+
+            # 回滚残缺备份后必须保留中断标记，确保后续切官服不会把残缺 B 服刷进完好缓存源
+            self.assertFalse(channels_swap.inspect(bili_client, source_dir=src_dir)["consistent"])
+            details: dict = {}
+            with mock.patch("azp.preflight.running_games", return_value=[]):
+                channels_swap.switch(
+                    bili_client, "bilibili", "official",
+                    source_dir=src_dir, backup_dir=bak_dir, details=details,
+                )
+            self.assertFalse(details["refreshed_source"])
+            self.assertTrue((src_dir / "bilibili" / "Plugins_mj_sdk" / "helper.dll").is_file())
+
+            # 2) restore 恢复带中断标记的备份时，完成后仍须保留中断标记
+            marked_bak = base / "marked_backup"
+            (marked_bak / "Plugins_mj_sdk").mkdir(parents=True)
+            (marked_bak / "app_config.dat").write_bytes(b"BILI")
+            (marked_bak / "Plugins_mj_sdk" / "union_pcsdk.dll").write_bytes(b"BILI-DLL")
+            (marked_bak / "Plugins_mj_sdk" / "BLPlatform64").mkdir()
+            (marked_bak / "Plugins_mj_sdk" / channels_swap._SWITCH_MARKER).write_text("interrupted", encoding="utf-8")
+            channels_swap.restore(marked_bak, bili_client)
+            self.assertFalse(channels_swap.inspect(bili_client, source_dir=src_dir)["consistent"])
+
+            # 3) restore 恢复完好无标记备份时若中途拷贝失败，必须留下中断标记
+            good_bak = base / "good_backup"
+            shutil.copytree(src_dir / "official" / "Plugins_mj_sdk", good_bak / "Plugins_mj_sdk")
+            shutil.copy2(src_dir / "official" / "app_config.dat", good_bak / "app_config.dat")
+
+            with mock.patch("shutil.copy2", side_effect=fail_helper_copy):
+                with self.assertRaises(OSError):
+                    channels_swap.restore(good_bak, bili_client)
+            self.assertTrue((bili_sdk / channels_swap._SWITCH_MARKER).is_file())
+            self.assertFalse(channels_swap.inspect(bili_client, source_dir=src_dir)["consistent"])
+
+            # 4) 完整 restore 无标记备份后应清除中断标记
+            channels_swap.restore(good_bak, bili_client)
+            self.assertFalse((bili_sdk / channels_swap._SWITCH_MARKER).exists())
+            self.assertTrue(channels_swap.inspect(bili_client, source_dir=src_dir)["consistent"])
+
 
 class HardlinksAuditAndDetachTest(unittest.TestCase):
     def test_audit_and_detach_preserve_source_and_check_space(self):
@@ -355,6 +428,73 @@ class HardlinksAuditAndDetachTest(unittest.TestCase):
             self.assertEqual(len(bad_preview.failed), 1)
             self.assertEqual(bad_preview.failed[0][0], "a.bin")
 
+    def test_cli_detach_handles_runtime_refusals_and_readonly_restore_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "A"
+            b = root / "B"
+            a.mkdir()
+            b.mkdir()
+            sa = a / "ro.bin"
+            sb = b / "ro.bin"
+            sa.write_bytes(b"DATA" * 128)
+            os.link(sa, sb)
+
+            # 游戏运行时 cli detach 不应抛出未捕获异常，应返回非零退出码
+            with mock.patch("azp.preflight.running_games", return_value=["AzurPromilia.exe"]):
+                self.assertNotEqual(cli.main(["detach", "--target", str(b), "--yes"]), 0)
+            self.assertEqual(sb.stat().st_nlink, 2)
+
+            # 预览后磁盘可用空间骤降时，同样返回非零退出码
+            usage_seq = [
+                shutil._ntuple_diskusage(10_000, 1_000, 9_000),
+                shutil._ntuple_diskusage(10_000, 9_990, 10),
+            ]
+            with mock.patch("shutil.disk_usage", side_effect=usage_seq), \
+                 mock.patch("azp.preflight.running_games", return_value=[]):
+                self.assertNotEqual(cli.main(["detach", "--target", str(b), "--yes"]), 0)
+            self.assertEqual(sb.stat().st_nlink, 2)
+
+            # 只读替换失败时，目标路径必须保持存在且原只读属性恢复
+            sa.chmod(0o444)
+            try:
+                real_replace = os.replace
+
+                def fail_replace(src_p, dst_p):
+                    raise PermissionError("replace denied")
+
+                with mock.patch("os.replace", side_effect=fail_replace), \
+                     mock.patch("azp.preflight.running_games", return_value=[]):
+                    res_fail = hardlinks.detach(b, dry=False)
+                self.assertEqual(res_fail.detached_files, 0)
+                self.assertEqual(len(res_fail.failed), 1)
+                self.assertTrue(sb.is_file())
+                self.assertEqual(sb.read_bytes(), b"DATA" * 128)
+                self.assertFalse(bool(sa.stat().st_mode & stat.S_IWUSR))
+                self.assertEqual(list(b.glob("*.azporig.*")), [])
+
+                # 若恢复只读属性的系统调用返回失败，必须上报到 failed 而非当作成功
+                if os.name == "nt":
+                    import ctypes
+                    real_set = ctypes.windll.kernel32.SetFileInformationByHandle
+                    call_count = {"n": 0}
+
+                    def fail_restore_set(*args, **kwargs):
+                        call_count["n"] += 1
+                        if call_count["n"] >= 2:
+                            return 0
+                        return real_set(*args, **kwargs)
+
+                    with mock.patch.object(ctypes.windll.kernel32, "SetFileInformationByHandle", side_effect=fail_restore_set), \
+                         mock.patch("azp.preflight.running_games", return_value=[]):
+                        res_attr = hardlinks.detach(b, dry=False)
+                    self.assertEqual(res_attr.detached_files, 0)
+                    self.assertEqual(len(res_attr.failed), 1)
+            finally:
+                for p in (sa, sb):
+                    if p.exists():
+                        p.chmod(0o666)
+
 
 class MigrationAndBackendSafetyTest(unittest.TestCase):
     def test_migration_preserves_unmoved_backup_ref_and_reports_rewrite_error(self):
@@ -405,6 +545,100 @@ class MigrationAndBackendSafetyTest(unittest.TestCase):
             self.assertFalse(res2["removed_source"])
             self.assertTrue(j2.is_file())
             self.assertTrue(b2.is_file())
+
+    def test_migration_retry_and_journal_collision_preserve_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 场景 1：首次迁移时账本被锁定失败，解除锁定后重试，迁移后账本仍可正常回滚备份
+            legacy = root / "legacy_retry"
+            dest = root / "dest_retry"
+            game = root / "game1"
+            game.mkdir()
+            target_file = game / "idx"
+            target_file.write_bytes(b"new_content")
+
+            (legacy / "journal").mkdir(parents=True)
+            (legacy / "backup" / "2026").mkdir(parents=True)
+            old_bak = legacy / "backup" / "2026" / "idx"
+            old_bak.write_bytes(b"old_content")
+            jfile = legacy / "journal" / "j_retry.json"
+            jfile.write_text(json.dumps({
+                "cmd": "gui",
+                "time": time.time(),
+                "target": str(game),
+                "created": [],
+                "backups": [{"orig": str(target_file), "saved": str(old_bak)}],
+            }), encoding="utf-8")
+
+            real_move = shutil.move
+
+            def fail_journal_move(src_p, dst_p, *args, **kwargs):
+                if Path(src_p).name == "j_retry.json":
+                    raise PermissionError("journal locked")
+                return real_move(src_p, dst_p, *args, **kwargs)
+
+            with mock.patch("shutil.move", side_effect=fail_journal_move):
+                res1 = paths.migrate_legacy_out(legacy, dest)
+            self.assertTrue(res1["errors"])
+            self.assertTrue(jfile.is_file())
+            self.assertTrue(old_bak.is_file())
+
+            res2 = paths.migrate_legacy_out(legacy, dest)
+            self.assertEqual(res2["errors"], [])
+            self.assertTrue(res2["removed_source"])
+            removed, restored, skipped, _ = journal.rollback(dest / "journal" / "j_retry.json", dry=False)
+            self.assertEqual((removed, restored, skipped), (0, 1, 0))
+            self.assertEqual(target_file.read_bytes(), b"old_content")
+
+            # 场景 2：目标已存在同名账本时，旧账本与其关联备份一起保留在旧目录，回滚仍可用
+            legacy_c = root / "legacy_col"
+            dest_c = root / "dest_col"
+            game2 = root / "game2"
+            game2.mkdir()
+            target_file2 = game2 / "idx2"
+            target_file2.write_bytes(b"new2")
+
+            (legacy_c / "journal").mkdir(parents=True)
+            (dest_c / "journal").mkdir(parents=True)
+            (legacy_c / "backup" / "2026").mkdir(parents=True)
+            old_bak2 = legacy_c / "backup" / "2026" / "idx2"
+            old_bak2.write_bytes(b"old2")
+            j_legacy = legacy_c / "journal" / "same.json"
+            j_legacy.write_text(json.dumps({
+                "cmd": "gui",
+                "time": time.time(),
+                "target": str(game2),
+                "created": [],
+                "backups": [{"orig": str(target_file2), "saved": str(old_bak2)}],
+            }), encoding="utf-8")
+            (dest_c / "journal" / "same.json").write_text('{"cmd":"gui","target":"x","created":[],"backups":[]}', encoding="utf-8")
+
+            res_c = paths.migrate_legacy_out(legacy_c, dest_c)
+            self.assertEqual(res_c["errors"], [])
+            self.assertTrue(j_legacy.is_file())
+            self.assertTrue(old_bak2.is_file())
+            removed2, restored2, skipped2, _ = journal.rollback(j_legacy, dry=False)
+            self.assertEqual((removed2, restored2, skipped2), (0, 1, 0))
+            self.assertEqual(target_file2.read_bytes(), b"old2")
+
+    def test_profile_apply_acquires_launch_lock(self):
+        self.assertTrue(backend._LAUNCH_LOCK.acquire(blocking=False))
+        try:
+            with mock.patch.object(profiles, "apply_profile") as apply_mock:
+                with self.assertRaisesRegex(ValueError, "正在启动游戏"):
+                    backend.profile_apply({"region": "cn", "name": "a"})
+                apply_mock.assert_not_called()
+        finally:
+            backend._LAUNCH_LOCK.release()
+
+        # 异常退出时也必须释放锁
+        with mock.patch.object(jobs, "is_running", return_value=False), \
+             mock.patch.object(backend, "_active_game_names", return_value=[]), \
+             mock.patch.object(profiles, "apply_profile", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                backend.profile_apply({"region": "cn", "name": "a"})
+        self.assertTrue(backend._LAUNCH_LOCK.acquire(blocking=False))
+        backend._LAUNCH_LOCK.release()
 
     def test_running_game_exes_ignores_installers_and_migration_blocks_jobs(self):
         with mock.patch.object(backend, "_install_rows", return_value=[]), \
@@ -554,6 +788,47 @@ class ProfilesTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "已自动还原"):
                         profiles.apply_profile("cn", "account_1", pdir)
                 self.assertTrue(any(op == "import" and arg.endswith("_before_apply.reg") for op, arg in called_ops))
+
+                # 初始 delete 超时也必须进入自动还原流程
+                del_calls = {"n": 0}
+                rec_ops: list[tuple[str, str]] = []
+
+                def timeout_initial_delete(cmd, **kwargs):
+                    rec_ops.append((cmd[1], cmd[2] if len(cmd) > 2 else ""))
+                    if cmd[1] == "export":
+                        Path(cmd[3]).write_text("Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                    if cmd[1] == "delete":
+                        del_calls["n"] += 1
+                        if del_calls["n"] == 1:
+                            raise subprocess.TimeoutExpired(cmd, 15)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with mock.patch("subprocess.run", side_effect=timeout_initial_delete):
+                    with self.assertRaisesRegex(RuntimeError, "已自动还原"):
+                        profiles.apply_profile("cn", "account_1", pdir)
+                self.assertTrue(any(op == "import" and arg.endswith("_before_apply.reg") for op, arg in rec_ops))
+
+                # 回滚清理 delete 失败时，不得声称已自动还原，且应保留独立备份路径
+                del_calls2 = {"n": 0}
+
+                def fail_rollback_delete(cmd, **kwargs):
+                    if cmd[1] == "export":
+                        Path(cmd[3]).write_text("Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                    if cmd[1] == "delete":
+                        del_calls2["n"] += 1
+                        if del_calls2["n"] == 2:
+                            return mock.Mock(returncode=1, stdout="", stderr="access denied")
+                    if cmd[1] == "import" and cmd[2].endswith("account_1.reg"):
+                        return mock.Mock(returncode=1, stdout="", stderr="bad reg")
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with mock.patch("subprocess.run", side_effect=fail_rollback_delete):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        profiles.apply_profile("cn", "account_1", pdir)
+                msg = str(ctx.exception)
+                self.assertIn("未能完整自动还原", msg)
+                self.assertNotIn("已自动还原", msg)
+                self.assertTrue(list((pdir / "cn").glob("_before_apply_failed_*.reg")))
 
                 profiles.delete_profile("cn", "account_1", pdir)
                 self.assertEqual(profiles.list_profiles("cn", pdir), [])

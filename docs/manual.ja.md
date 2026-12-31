@@ -209,7 +209,7 @@ Manjuu 系クライアントでは `--index-csv` を指定し、`_index/version`
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "JP=C:/AZUPRO_JP"
 
-    python -m azp manifests --out "%OUT%" --region jp
+    python -m azp manifests --out "%OUT%" --region cn --region jp
     python -m azp plan --out "%OUT%" --base cn --target jp --base-dir "%BASE%"
     python -m azp link --plan "%OUT%/plan_cn_to_jp.csv" --base "%BASE%" --target "%JP%"
     python -m azp fetch --plan "%OUT%/plan_cn_to_jp.csv" --target "%JP%"
@@ -236,6 +236,7 @@ Manjuu 系クライアントでは `--index-csv` を指定し、`_index/version`
     set "GL=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
     set "JP=C:/AZUPRO_JP"
 
+    python -m azp manifests --out "%OUT%" --region global --region jp
     python -m azp plan --out "%OUT%" --base global --target jp --base-dir "%GL%"
     python -m azp link --plan "%OUT%/plan_global_to_jp.csv" --base "%GL%" --target "%JP%"
     python -m azp fetch --plan "%OUT%/plan_global_to_jp.csv" --target "%JP%"
@@ -294,10 +295,10 @@ Manjuu 系クライアントでは `--index-csv` を指定し、`_index/version`
 
 ### 11.1 差分エクスポート
 
-送信側 PC でデータディレクトリ変数 `OUT` を初期化してから実行します：
+送信側 PC でデータディレクトリ変数 `OUT` を初期化してから実行します（`--source` にはインストール済みのターゲット側クライアントを指定します。中国大陸版→中国台湾版の計画では中国台湾版クライアントを指定）：
 
     if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
-    python -m azp export --plan "%OUT%/plan_cn_to_global.csv" --source "C:/AzurPromilia/AzurPromilia_Game" --dest "D:/handoff"
+    python -m azp export --plan "%OUT%/plan_cn_to_global.csv" --source "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dest "D:/handoff"
 
 同一パーティション内の一時出力では `--hardlink` により追加容量を抑えられます。出力先には受け渡し用の `_handoff.csv` が生成されます。
 
@@ -309,7 +310,7 @@ Manjuu 系クライアントでは `--index-csv` を指定し、`_index/version`
 
 ### 11.3 インポート
 
-受信側 PC でも `OUT` を初期化（または実際の計画 CSV パスを指定）してから実行します：
+`export` は差分ファイルと `_handoff.csv` のみを書き出し、計画 CSV 自体は自動コピーしません。送信側 PC で作成した元の `plan_cn_to_global.csv` も受信側 PC へ転送し（例：受信側の `%OUT%` フォルダや共有ディレクトリ内へ配置）、`--plan` にそのパスを指定してください（受信側で `OUT` を初期化するだけでは計画 CSV は生成されません）：
 
     if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     python -m azp import --plan "%OUT%/plan_cn_to_global.csv" --source "//HOST/share/handoff" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run

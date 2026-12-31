@@ -1020,7 +1020,11 @@ def cmd_detach(args) -> int:
     if not args.yes and not hardlinks.confirm_detach(target):
         print("已取消。")
         return 1
-    res = hardlinks.detach(target, dry=False)
+    try:
+        res = hardlinks.detach(target, dry=False)
+    except RuntimeError as exc:
+        print(f"{exc}")
+        return 1
     return 2 if res.failed else 0
 
 

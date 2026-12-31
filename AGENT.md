@@ -127,9 +127,10 @@
 
 `rollback`：
 
+    set "AZP_DATA_DIR=<本次操作使用的数据目录>"
     azp.exe rollback --target "%TGT%" --dry-run
 
-报告将删除、还原和保留的数量。用户明确同意后才能加 `--yes` 正式执行。部分文件无法处理时保留账本，不要强行删除。
+若此前通过 GUI、`quickstart` 或其他命令传入了自定义 `--out` 而未设置 `AZP_DATA_DIR`，账本会写入该 `--out` 目录，而 `rollback` 只会读取 `AZP_DATA_DIR`（未设置时为默认数据目录）。预览与执行 `rollback` 前必须先把 `AZP_DATA_DIR` 设为当次操作的数据目录，确保命中同一份账本。报告将删除、还原和保留的数量，用户明确同意后才能加 `--yes` 正式执行。部分文件无法处理时保留账本，不要强行删除。
 
 `remove`：
 

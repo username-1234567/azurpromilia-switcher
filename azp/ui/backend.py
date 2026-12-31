@@ -1012,19 +1012,24 @@ def profile_save(payload: dict) -> dict:
 def profile_apply(payload: dict) -> dict:
     from . import jobs
 
-    if jobs.is_running():
-        raise ValueError("当前有任务正在运行，请等待完成后再切换配置快照")
-    running = _active_game_names()
-    if running:
-        raise ValueError(f"检测到游戏正在运行（{', '.join(running)}），请先停止游戏后再切换配置快照")
-    region = profiles.normalize_region(str(payload.get("region") or "cn"))
-    name = str(payload.get("name") or "").strip()
-    pdir = _profiles_dir(payload)
-    applied = profiles.apply_profile(region, name, pdir)
-    return {
-        "region": region,
-        "name": applied.stem,
-    }
+    if not _LAUNCH_LOCK.acquire(blocking=False):
+        raise ValueError("正在启动游戏，请勿重复点击")
+    try:
+        if jobs.is_running():
+            raise ValueError("当前有任务正在运行，请等待完成后再切换配置快照")
+        running = _active_game_names()
+        if running:
+            raise ValueError(f"检测到游戏正在运行（{', '.join(running)}），请先停止游戏后再切换配置快照")
+        region = profiles.normalize_region(str(payload.get("region") or "cn"))
+        name = str(payload.get("name") or "").strip()
+        pdir = _profiles_dir(payload)
+        applied = profiles.apply_profile(region, name, pdir)
+        return {
+            "region": region,
+            "name": applied.stem,
+        }
+    finally:
+        _LAUNCH_LOCK.release()
 
 
 def profile_delete(payload: dict) -> dict:

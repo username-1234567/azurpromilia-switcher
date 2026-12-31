@@ -198,8 +198,12 @@ def _replace_preserving_shared_inode(tmp: Path, path: Path, orig_mode: int) -> N
         FILE_SHARE_ALL = 0x00000007
         OPEN_EXISTING = 3
         FILE_BASIC_INFO_CLASS = 0
+        FILE_ATTRIBUTE_READONLY = 0x0001
         INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
         kernel32 = ctypes.windll.kernel32
+
+        def _is_invalid_handle(h: object) -> bool:
+            return h in (None, 0, -1, INVALID_HANDLE_VALUE)
 
         handle = kernel32.CreateFileW(
             str(path),
@@ -210,19 +214,24 @@ def _replace_preserving_shared_inode(tmp: Path, path: Path, orig_mode: int) -> N
             0,
             None,
         )
-        if handle == INVALID_HANDLE_VALUE:
+        if _is_invalid_handle(handle):
             # 无法持有原 inode 句柄，绝不盲改共享 inode 权限
             raise PermissionError(f"无法替换只读共享文件：{path}")
+
         orig_info = _FILE_BASIC_INFO()
-        got_info = bool(kernel32.GetFileInformationByHandleEx(
-            handle, FILE_BASIC_INFO_CLASS, ctypes.byref(orig_info), ctypes.sizeof(orig_info),
-        ))
-        FILE_ATTRIBUTE_READONLY = 0x0001
         orig_ref = path.with_name(f".{path.name}.azporig.{uuid.uuid4().hex[:8]}")
-        renamed_orig = False
+        cleared_readonly = False
+        created_ref = False
+        primary_err: BaseException | None = None
+        restore_err: OSError | None = None
+
         try:
+            got_info = bool(kernel32.GetFileInformationByHandleEx(
+                handle, FILE_BASIC_INFO_CLASS, ctypes.byref(orig_info), ctypes.sizeof(orig_info),
+            ))
             if not got_info:
                 raise PermissionError(f"无法读取原文件属性：{path}")
+
             writable_attrs = (orig_info.FileAttributes & ~FILE_ATTRIBUTE_READONLY) or 0x0080
             writable_info = _FILE_BASIC_INFO(
                 CreationTime=0,
@@ -235,54 +244,104 @@ def _replace_preserving_shared_inode(tmp: Path, path: Path, orig_mode: int) -> N
                 handle, FILE_BASIC_INFO_CLASS, ctypes.byref(writable_info), ctypes.sizeof(writable_info),
             ):
                 raise PermissionError(f"无法临时解除只读属性：{path}")
-            os.replace(path, orig_ref)
-            renamed_orig = True
-            try:
-                os.replace(tmp, path)
-            except Exception:
-                # 替换失败时立即把原硬链接移回原位
-                try:
-                    os.replace(orig_ref, path)
-                    renamed_orig = False
-                except OSError:
-                    pass
-                raise
-            # 此时原共享 inode 仍处于可写状态，先删除临时目录项，再恢复原 inode 的只读属性
-            orig_ref.unlink()
-            renamed_orig = False
+            cleared_readonly = True
+
+            # 为原共享 inode 建立临时硬链接锚点，确保目标路径全程不出现空窗且替换前可先关闭目标句柄
+            os.link(path, orig_ref)
+            created_ref = True
+
+            kernel32.CloseHandle(handle)
+            handle = INVALID_HANDLE_VALUE
+
+            os.replace(tmp, path)
+        except BaseException as exc:
+            primary_err = exc
+            raise
         finally:
-            try:
-                if got_info:
-                    restore_info = _FILE_BASIC_INFO(
-                        CreationTime=0,
-                        LastAccessTime=0,
-                        LastWriteTime=0,
-                        ChangeTime=0,
-                        FileAttributes=orig_info.FileAttributes,
-                    )
-                    kernel32.SetFileInformationByHandle(
-                        handle, FILE_BASIC_INFO_CLASS, ctypes.byref(restore_info), ctypes.sizeof(restore_info),
-                    )
-            finally:
-                kernel32.CloseHandle(handle)
-                if renamed_orig and orig_ref.exists() and not path.exists():
+            restore_info = _FILE_BASIC_INFO(
+                CreationTime=0,
+                LastAccessTime=0,
+                LastWriteTime=0,
+                ChangeTime=0,
+                FileAttributes=orig_info.FileAttributes,
+            )
+            if not _is_invalid_handle(handle):
+                try:
+                    if created_ref:
+                        try:
+                            orig_ref.unlink()
+                            created_ref = False
+                        except OSError as exc:
+                            restore_err = exc
+                    if cleared_readonly:
+                        if not kernel32.SetFileInformationByHandle(
+                            handle, FILE_BASIC_INFO_CLASS, ctypes.byref(restore_info), ctypes.sizeof(restore_info),
+                        ):
+                            if restore_err is None:
+                                restore_err = PermissionError(f"无法恢复原共享文件只读属性：{path}")
+                finally:
+                    kernel32.CloseHandle(handle)
+            elif cleared_readonly and created_ref:
+                h_restore = kernel32.CreateFileW(
+                    str(orig_ref),
+                    FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_ALL,
+                    None,
+                    OPEN_EXISTING,
+                    0,
+                    None,
+                )
+                if _is_invalid_handle(h_restore):
+                    restore_err = PermissionError(f"无法打开原共享文件以恢复只读属性：{path}")
+                else:
                     try:
-                        os.replace(orig_ref, path)
-                    except OSError:
-                        pass
+                        try:
+                            orig_ref.unlink()
+                            created_ref = False
+                        except OSError as exc:
+                            restore_err = exc
+                        if not kernel32.SetFileInformationByHandle(
+                            h_restore, FILE_BASIC_INFO_CLASS, ctypes.byref(restore_info), ctypes.sizeof(restore_info),
+                        ):
+                            if restore_err is None:
+                                restore_err = PermissionError(f"无法恢复原共享文件只读属性：{path}")
+                    finally:
+                        kernel32.CloseHandle(h_restore)
+
+            if created_ref:
+                try:
+                    orig_ref.unlink(missing_ok=True)
+                except OSError as exc:
+                    if restore_err is None:
+                        restore_err = exc
+
+            if primary_err is None and restore_err is not None:
+                raise restore_err
         return
 
     # POSIX：用已打开的 fd 锚定原共享 inode，替换后按原权限恢复原 inode
     orig_fd = os.open(path, os.O_RDONLY)
+    primary_err_posix: BaseException | None = None
+    restore_err_posix: OSError | None = None
+    changed_mode = False
     try:
         os.fchmod(orig_fd, orig_mode | stat.S_IWUSR)
+        changed_mode = True
         os.replace(tmp, path)
+    except BaseException as exc:
+        primary_err_posix = exc
+        raise
     finally:
         try:
-            os.fchmod(orig_fd, orig_mode)
-        except OSError:
-            pass
-        os.close(orig_fd)
+            if changed_mode:
+                try:
+                    os.fchmod(orig_fd, orig_mode)
+                except OSError as exc:
+                    restore_err_posix = exc
+        finally:
+            os.close(orig_fd)
+        if primary_err_posix is None and restore_err_posix is not None:
+            raise restore_err_posix
 
 
 def _atomic_detach_file(path: Path) -> bool:

@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import time
+import uuid
 from pathlib import Path
 
 from . import paths, preflight
@@ -134,31 +137,57 @@ def apply_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR) -> 
             detail = (bak_proc.stderr or bak_proc.stdout or "").strip()
             raise RuntimeError(f"备份当前注册表配置失败，已中止切换：{detail or bak_proc.returncode}")
 
+    fail_stage = ""
+    fail_detail = ""
+    if had_existing:
         # 清理当前键下残留值与子键，保证应用后仅保留目标快照内容
-        del_proc = _run_reg(["delete", key, "/f"])
-        if del_proc.returncode != 0:
-            detail = (del_proc.stderr or del_proc.stdout or "").strip()
-            raise RuntimeError(f"清理旧注册表配置失败，已中止切换：{detail or del_proc.returncode}")
+        try:
+            del_proc = _run_reg(["delete", key, "/f"])
+            if del_proc.returncode != 0:
+                fail_stage = "清理旧注册表配置失败"
+                fail_detail = (del_proc.stderr or del_proc.stdout or "").strip() or str(del_proc.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            fail_stage = "清理旧注册表配置失败"
+            fail_detail = str(exc)
 
-    try:
-        proc = _run_reg(["import", str(target)])
-        import_ok = proc.returncode == 0
-        import_detail = (proc.stderr or proc.stdout or "").strip() or str(proc.returncode)
-    except (OSError, subprocess.SubprocessError) as exc:
-        import_ok = False
-        import_detail = str(exc)
+    if not fail_stage:
+        try:
+            proc = _run_reg(["import", str(target)])
+            if proc.returncode != 0:
+                fail_stage = "应用配置快照失败"
+                fail_detail = (proc.stderr or proc.stdout or "").strip() or str(proc.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            fail_stage = "应用配置快照失败"
+            fail_detail = str(exc)
 
-    if not import_ok:
+    if fail_stage:
         recovered = False
+        preserved_bak = bak
         if had_existing and bak.is_file():
             try:
-                _run_reg(["delete", key, "/f"])
-                rec = _run_reg(["import", str(bak)])
-                recovered = rec.returncode == 0
+                rec_del = _run_reg(["delete", key, "/f"])
+                cleanup_ok = rec_del.returncode == 0 or not _reg_key_exists(key)
+                if cleanup_ok:
+                    rec = _run_reg(["import", str(bak)])
+                    recovered = rec.returncode == 0
             except (OSError, subprocess.SubprocessError):
                 recovered = False
-        note = "，已自动还原切换前配置" if recovered else (f"，原配置备份位于 {bak}" if had_existing else "")
-        raise RuntimeError(f"应用配置快照失败：{import_detail}{note}")
+            if not recovered:
+                # 还原未完成时保留独立备份文件，避免后续重试覆盖原配置备份
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                safe_bak = target.parent / f"{_INTERNAL_BACKUP_NAME}_failed_{stamp}_{uuid.uuid4().hex[:6]}.reg"
+                try:
+                    shutil.copy2(bak, safe_bak)
+                    preserved_bak = safe_bak
+                except OSError:
+                    preserved_bak = bak
+        if recovered:
+            note = "，已自动还原切换前配置"
+        elif had_existing:
+            note = f"，未能完整自动还原，原配置备份已保留在 {preserved_bak}"
+        else:
+            note = ""
+        raise RuntimeError(f"{fail_stage}：{fail_detail}{note}")
     return target
 
 

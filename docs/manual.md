@@ -213,7 +213,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "JP=C:/AZUPRO_JP"
 
-    python -m azp manifests --out "%OUT%" --region jp
+    python -m azp manifests --out "%OUT%" --region cn --region jp
     python -m azp plan --out "%OUT%" --base cn --target jp --base-dir "%BASE%"
     python -m azp link --plan "%OUT%/plan_cn_to_jp.csv" --base "%BASE%" --target "%JP%"
     python -m azp fetch --plan "%OUT%/plan_cn_to_jp.csv" --target "%JP%"
@@ -240,6 +240,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
     set "GL=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
     set "JP=C:/AZUPRO_JP"
 
+    python -m azp manifests --out "%OUT%" --region global --region jp
     python -m azp plan --out "%OUT%" --base global --target jp --base-dir "%GL%"
     python -m azp link --plan "%OUT%/plan_global_to_jp.csv" --base "%GL%" --target "%JP%"
     python -m azp fetch --plan "%OUT%/plan_global_to_jp.csv" --target "%JP%"
@@ -300,10 +301,10 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 11.1 增量导出
 
-发送端先初始化数据目录变量 `OUT`：
+发送端先初始化数据目录变量 `OUT`（`--source` 需指向已装好的目标区客户端，例如国服到台服的计划应从台服客户端导出）：
 
     if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
-    python -m azp export --plan "%OUT%/plan_cn_to_global.csv" --source "C:/AzurPromilia/AzurPromilia_Game" --dest "D:/handoff"
+    python -m azp export --plan "%OUT%/plan_cn_to_global.csv" --source "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dest "D:/handoff"
 
 同分区暂存可加 `--hardlink`，减少额外占用。导出目录中的 `_handoff.csv` 用于记录交接信息。
 
@@ -315,7 +316,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 11.3 导入
 
-接收端先初始化数据目录变量 `OUT`（或直接指向实际计划 CSV 路径）：
+`export` 只会输出差异文件与 `_handoff.csv`，不会自动复制计划 CSV。请将发送端生成的原始 `plan_cn_to_global.csv` 一并拷到接收端（例如放进接收端的 `%OUT%` 目录或随交接目录一起共享），再将 `--plan` 指向该文件（仅在接收端初始化 `OUT` 并不会自动生成计划 CSV）：
 
     if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     python -m azp import --plan "%OUT%/plan_cn_to_global.csv" --source "//HOST/share/handoff" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
