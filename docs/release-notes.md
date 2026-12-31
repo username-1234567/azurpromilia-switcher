@@ -6,7 +6,7 @@
 
 普通用户只需下载 **azp.exe**，无需安装 Python 或 7-Zip。运行后会打开本地网页界面。
 
-Release 同时附带 **azp.exe.sha256** 校验文件，下载后可用 PowerShell 核对完整性：
+Release 同时附带 **azp.exe.sha256** 校验文件与 **AGENT.md**（供 AI Agent 使用者直接下载配合 `azp.exe` 执行操作），下载后可用 PowerShell 核对完整性：
 
 ```powershell
 Get-FileHash .\azp.exe -Algorithm SHA256

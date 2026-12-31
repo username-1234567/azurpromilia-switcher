@@ -1,5 +1,7 @@
 # 详细使用手册
 
+**简体中文** | [繁體中文](manual.zh-TW.md) | [日本語](manual.ja.md)
+
 本文面向需要命令行、分步执行、迁移、导出导入或故障处理的用户。快速入门见 [README](../README.md)。
 
 ## 1. 工作原理与边界
@@ -79,23 +81,34 @@
 
     python -m azp gui --port 8790
     python -m azp gui --no-browser
-    python -m azp gui --out out
+    python -m azp gui --out "D:/azp-data"
 
-检测不到自定义安装位置时，在「启动器装在其他位置」中添加启动器 exe、版本目录或安装根。记录保存在 `out/launchers.json`。
+检测不到自定义安装位置时，在「启动器装在其他位置？」中添加启动器 exe、版本目录或安装根。记录保存在数据目录的 `launchers.json`（默认 `%LOCALAPPDATA%\azurpromilia-switcher\launchers.json`）。
 
 ### 4.2 计划与执行
 
 1. 在已安装客户端卡片中点击「用作源区」。
-2. 选择目标区，核对或填写目标目录。
-3. 点击「计算计划」。
-4. 核对文件数量、下载量、新增占用、目录和环境检查。
-5. 确认后点击「开始执行」。
+2. 选择目标区，核对或填写目标目录（可点「浏览…」调用原生目录选择框）。
+3. 如有带宽控制需求，展开「下载设置」配置并发数与限速。
+4. 点击「计算计划」。
+5. 核对文件数量、下载量、新增占用、目录和环境检查。
+6. 确认后点击「开始执行」。
 
 GUI 执行使用已确认的一次性计划快照；修改源区、目标区或目录后，应重新计算计划。执行过程中可查看阶段、进度和日志，并在阶段边界请求取消。
 
-### 4.3 维护功能
+### 4.3 启动游戏与常用工具
+
+右侧「启动游戏」面板支持：
+
+- 免启动器直接启动已安装客户端，游戏运行期间自动切换为「停止」按钮（必要时通过 UAC 提权结束进程）并锁定切服与维护写入操作。
+- 常用目录快捷入口：一键打开游戏根目录，以及从 `_index/paths` 解析出的截图、游戏日志与崩溃日志目录。
+- 折叠区域「启动参数与配置快照」：可配置 Unity 无边框窗口（`-popupwindow`）、自定义分辨率与附加参数；支持按区服保存、应用和删除本地注册表配置快照（存于数据目录 `profiles/`）。
+- 检测到某区本地版本变化时，顶部会弹出可关闭的提醒条，提示核对共享硬链接或刷新渠道源。
+
+### 4.4 维护功能
 
 - 预览更新或「游戏更新到最新版」（原地更新旧文件、与同盘其他已装区共享/去重硬链接、清理旧版启动器废弃包、写入新版索引，不碰热更新）。
+- 硬链接体检（只读统计各区总文件数、硬链接数、逻辑/物理占用与节省空间）与预览/解除硬链接（先校验磁盘剩余空间，再将共享文件原子复制为独立副本）。
 - 抽检或全量校验目录。
 - 按清单修复，必要时执行全量修复。
 - 重抓清单。
@@ -112,7 +125,7 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
     python -m azp quickstart
 
-向导覆盖清单获取、计划、环境检查、硬链接、下载、索引写入、校验和必要修复。上次选择保存在 `out/quickstart.json`。
+向导覆盖清单获取、计划、环境检查、硬链接、下载、索引写入、校验和必要修复。上次选择保存在数据目录的 `quickstart.json`。
 
 已知路径时可直接传参：
 
@@ -133,14 +146,15 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 | `--jobs` | 下载并发数，默认 16 |
 | `--sample` | 内容抽检数量，默认 20 |
 | `--force` | 强制重新获取清单 |
-| `--out` | 输出目录，默认 `out` |
+| `--out` | 数据目录，默认 `%LOCALAPPDATA%\azurpromilia-switcher`（可用 `AZP_DATA_DIR` 覆盖） |
 
-`--dry-run` 仍会向 `out/` 写入清单、缓存或计划表，但不会向客户端目录写入文件。
+`--dry-run` 仍会向数据目录写入清单、缓存或计划表，但不会向客户端目录写入文件。
 
 ## 6. 分步执行：国服到台服
 
-以下示例使用 cmd 语法。先按实际路径设置变量：
+以下示例使用 cmd 语法。先按实际路径设置变量（优先沿用 `AZP_DATA_DIR`，未设置时使用默认数据目录）：
 
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "TGT=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
 
@@ -153,37 +167,37 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 ### 6.2 获取清单
 
-    python -m azp manifests --region cn --region global --force
+    python -m azp manifests --out "%OUT%" --region cn --region global --force
 
-清单位于 `out/cn/` 和 `out/global/`。接口失败时先检查 `regions` 配置、启动器识别和网络。
+清单位于 `%OUT%\cn\` 和 `%OUT%\global\`。接口失败时先检查 `regions` 配置、启动器识别和网络。
 
 ### 6.3 生成计划
 
-    python -m azp plan --base cn --target global
+    python -m azp plan --out "%OUT%" --base cn --target global
 
-默认生成 `out/plan_cn_to_global.csv`。可通过 `--csv` 指定其他计划文件。独立 `plan` 的 `--dry-run` 不会改变其只写计划、不写客户端目录的行为。
+默认生成 `%OUT%\plan_cn_to_global.csv`。可通过 `--csv` 指定其他计划文件。独立 `plan` 的 `--dry-run` 不会改变其只写计划、不写客户端目录的行为。
 
 ### 6.4 建立硬链接
 
-    python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --target "%TGT%"
+    python -m azp link --plan "%OUT%/plan_cn_to_global.csv" --base "%BASE%" --target "%TGT%"
 
 可先加 `--dry-run` 查看计划执行情况。正式执行会写入目标区并生成账本。
 
 ### 6.5 下载差异
 
-    python -m azp fetch --plan out/plan_cn_to_global.csv --target "%TGT%" --workers 16
+    python -m azp fetch --plan "%OUT%/plan_cn_to_global.csv" --target "%TGT%" --workers 16
 
 下载支持断点续传和逐文件内容校验。中断后使用相同命令继续，不要更换计划或目标目录。
 
 ### 6.6 写入启动器索引
 
-    python -m azp finalize --target "%TGT%" --manifest out/global/manifest.json --index-csv out/global/index.csv --paths-from "%BASE%"
+    python -m azp finalize --target "%TGT%" --manifest "%OUT%/global/manifest.json" --index-csv "%OUT%/global/index.csv" --paths-from "%BASE%"
 
 Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引和路径文件。
 
 ### 6.7 校验
 
-    python -m azp verify --manifest out/global/manifest.json --dir "%TGT%" --sample 20
+    python -m azp verify --manifest "%OUT%/global/manifest.json" --dir "%TGT%" --sample 20
 
 最后打开目标区官方启动器，再执行一次其内置校验或修复。
 
@@ -195,15 +209,16 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 分步示例：
 
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "JP=C:/AZUPRO_JP"
 
-    python -m azp manifests --region jp
-    python -m azp plan --base cn --target jp --base-dir "%BASE%"
-    python -m azp link --plan out/plan_cn_to_jp.csv --base "%BASE%" --target "%JP%"
-    python -m azp fetch --plan out/plan_cn_to_jp.csv --target "%JP%"
-    python -m azp finalize --target "%JP%" --manifest out/jp/manifest.json
-    python -m azp verify --manifest out/jp/manifest.json --dir "%JP%" --sample 20
+    python -m azp manifests --out "%OUT%" --region cn --region jp
+    python -m azp plan --out "%OUT%" --base cn --target jp --base-dir "%BASE%"
+    python -m azp link --plan "%OUT%/plan_cn_to_jp.csv" --base "%BASE%" --target "%JP%"
+    python -m azp fetch --plan "%OUT%/plan_cn_to_jp.csv" --target "%JP%"
+    python -m azp finalize --target "%JP%" --manifest "%OUT%/jp/manifest.json"
+    python -m azp verify --manifest "%OUT%/jp/manifest.json" --dir "%JP%" --sample 20
 
 注意事项：
 
@@ -211,7 +226,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 - `--trust-names` 会跳过跨校验方式的内容核对，只有明确接受误判风险时才使用。
 - `quickstart` 在缺少可用 7za 时会提前停止；分步 `plan` 无法核实内容时会将相关文件按下载处理。
 - 日服 `finalize` 写入 `manifest.json` 和 `game-launcher-config.json`，不使用 `--index-csv`。
-- CRC64 缓存位于 `out/cache/crc64.json`。
+- CRC64 缓存位于数据目录的 `cache/crc64.json`。
 
 以日服为源添加其他区时，同样需要在 `plan` 中通过 `--base-dir` 指定日服客户端目录。
 
@@ -221,25 +236,29 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 例如以台服为源添加日服：
 
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "GL=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
     set "JP=C:/AZUPRO_JP"
 
-    python -m azp plan --base global --target jp --base-dir "%GL%"
-    python -m azp link --plan out/plan_global_to_jp.csv --base "%GL%" --target "%JP%"
-    python -m azp fetch --plan out/plan_global_to_jp.csv --target "%JP%"
-    python -m azp finalize --target "%JP%" --manifest out/jp/manifest.json
+    python -m azp manifests --out "%OUT%" --region global --region jp
+    python -m azp plan --out "%OUT%" --base global --target jp --base-dir "%GL%"
+    python -m azp link --plan "%OUT%/plan_global_to_jp.csv" --base "%GL%" --target "%JP%"
+    python -m azp fetch --plan "%OUT%/plan_global_to_jp.csv" --target "%JP%"
+    python -m azp finalize --target "%JP%" --manifest "%OUT%/jp/manifest.json"
 
-客户端更新后，硬链接可能断开。重新获取清单并执行计划、链接和校验即可，不要通过移动或改名目录来适配。
+客户端更新后，硬链接可能断开。优先使用 `update-game` 原地更新并自动重新共享，或重新执行清单获取、计划、链接和校验，不要通过移动或改名目录来适配。
 
 ## 9. CLI 命令参考
 
-统一入口为 `python -m azp <命令>`；安装项目后也可使用 `azp <命令>`。全局版本查询为 `python -m azp --version`。
+统一入口为 `python -m azp <命令>`；独立打包版使用 `azp.exe <命令>`，安装项目后也可使用 `azp <命令>`。全局版本查询为 `python -m azp --version`。
 
 | 命令 | 用途 | 主要参数 |
 |---|---|---|
 | `detect` | 检测启动器与游戏目录 | `--root` 可重复 |
 | `regions` | 查看区服表和本地覆盖 | 无 |
 | `check` | 检查环境、同卷、空间和硬链接 | `--base`、`--target`、`--manifest`、`--plan`、`--need` |
+| `audit` | 只读统计各区客户端硬链接共享与节省空间 | `--dir` 可重复（默认自动检测全部） |
+| `detach` | 将指定客户端硬链接复制为独立副本（先检查空间） | `--target`、`--dry-run`、`--yes` |
 | `manifests` | 获取官方逐文件清单 | `--region` 可重复、`--force`、`--out` |
 | `plan` | 生成链接、复用和下载计划 | `--base`、`--target`、`--local`、`--base-dir`、`--csv` |
 | `link` | 按计划建立硬链接 | `--plan`、`--base`、`--target`、`--local`、`--workers`、`--dry-run` |
@@ -259,7 +278,11 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ## 10. 国服官服与 B 服切换
 
-官服和 B 服的渠道差异包括渠道配置与登录组件。GUI 将其放在同一个国服客户端卡片中管理。
+官服和 B 服的渠道差异包括渠道配置与登录组件。GUI 将其放在同一个国服客户端卡片中管理，并支持：
+
+- **双特征校验**：同时比对 `app_config.dat` 与 `BLPlatform64` 目录，识别半切换导致的混合异常态。
+- **切换前自动保鲜**：切换前若当前渠道状态一致，自动刷新该渠道源缓存，防止官方大版本更新后切回旧版 SDK。
+- **极速差异同步**：`CefView`（约 250MB）指纹一致时跳过重复拷贝，不一致时自动回退全量同步。
 
 使用顺序：
 
@@ -268,7 +291,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 3. 退出游戏和启动器，选择目标渠道并确认切换。
 4. 需要还原时，使用对应渠道备份。
 
-渠道源保存在 `out/cn_sources/official/` 或 `out/cn_sources/bilibili/`，切换前备份位于 `out/backup/channel/`。这些目录可能包含原始渠道配置文件，不要上传到仓库或公开问题反馈。
+渠道源保存在数据目录的 `cn_sources/official/` 或 `cn_sources/bilibili/`，切换前备份位于 `backup/channel/`。这些目录可能包含原始渠道配置文件，不要上传到仓库或公开问题反馈。
 
 渠道切换是 GUI 功能，没有独立的 CLI 子命令。
 
@@ -278,7 +301,10 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 11.1 增量导出
 
-    python -m azp export --plan out/plan_cn_to_global.csv --source "C:/AzurPromilia/AzurPromilia_Game" --dest "D:/handoff"
+发送端先初始化数据目录变量 `OUT`（`--source` 需指向已装好的目标区客户端，例如国服到台服的计划应从台服客户端导出）：
+
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
+    python -m azp export --plan "%OUT%/plan_cn_to_global.csv" --source "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dest "D:/handoff"
 
 同分区暂存可加 `--hardlink`，减少额外占用。导出目录中的 `_handoff.csv` 用于记录交接信息。
 
@@ -290,31 +316,36 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 11.3 导入
 
-    python -m azp import --plan out/plan_cn_to_global.csv --source "//HOST/share/handoff" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+`export` 只会输出差异文件与 `_handoff.csv`，不会自动复制计划 CSV。请将发送端生成的原始 `plan_cn_to_global.csv` 一并拷到接收端（例如放进接收端的 `%OUT%` 目录或随交接目录一起共享），再将 `--plan` 指向该文件（仅在接收端初始化 `OUT` 并不会自动生成计划 CSV）：
+
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
+    python -m azp import --plan "%OUT%/plan_cn_to_global.csv" --source "//HOST/share/handoff" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
 
 确认无误后去掉 `--dry-run`。导入只处理计划中需要下载的部分，之后仍可使用相同计划执行 `fetch` 补齐其他文件。
 
 ## 12. 输出与账本
 
-默认均相对当前工作目录的 `out/`：
+默认数据目录位于 `%LOCALAPPDATA%\azurpromilia-switcher`（可通过 `AZP_DATA_DIR` 或 `--out` 覆盖）。若程序旁检测到旧版 `out/` 目录，GUI 会弹窗提示一键迁移并自动修正历史账本中的备份路径。以下路径均相对数据目录：
 
 | 内容 | 位置 |
 |---|---|
-| Manjuu 清单与索引中间文件 | `out/<区服>/manifest.json`、`packageconfig.json`、`index.raw`、`index.csv` |
-| 日服清单 | `out/jp/manifest.json`、`manifest.raw.json` |
-| 计划表 | `out/plan_<源区>_to_<目标区>.csv` |
-| CRC64 缓存 | `out/cache/crc64.json` |
-| 写入账本 | `out/journal/*.json` |
-| 覆盖备份 | `out/backup/<时间>/` |
-| 渠道源与备份 | `out/cn_sources/`、`out/backup/channel/` |
-| 向导记录 | `out/quickstart.json` |
-| 手动启动器记录 | `out/launchers.json` |
+| Manjuu 清单与索引中间文件 | `<区服>/manifest.json`、`packageconfig.json`、`index.raw`、`index.csv` |
+| 日服清单 | `jp/manifest.json`、`manifest.raw.json` |
+| 计划表 | `plan_<源区>_to_<目标区>.csv` |
+| CRC64 缓存 | `cache/crc64.json` |
+| 写入账本 | `journal/*.json` |
+| 覆盖备份 | `backup/<时间>/` |
+| 渠道源与备份 | `cn_sources/`、`backup/channel/` |
+| 本地配置快照 | `profiles/<区服>/*.reg`（敏感，仅存本机） |
+| 向导、启动器与版本记录 | `quickstart.json`、`launchers.json`、`versions.json` |
 
-`link`、`fetch`、`finalize`、`repair`、向导、GUI 主任务和 GUI 渠道切换会按实际写入生成账本或备份。不要清理后续修复和回滚仍需使用的 `out/` 内容。
+`link`、`fetch`、`finalize`、`repair`、`update-game`、向导、GUI 主任务和 GUI 渠道切换会按实际写入生成账本或备份。不要清理后续修复和回滚仍需使用的数据目录内容。
 
-## 13. 回滚、删除与恢复
+## 13. 回滚、删除与硬链接管理
 
 ### 13.1 回滚
+
+若 GUI 或 `quickstart` 使用了自定义 `--out` 目录，运行命令行 `rollback`（含预览和正式执行）前请先将 `AZP_DATA_DIR` 设为同一目录，例如 `set "AZP_DATA_DIR=D:/azp-data"`。
 
 先预览：
 
@@ -340,6 +371,20 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 `remove` 只处理客户端目录，不用于卸载官方启动器。
 
+### 13.3 硬链接体检与安全解除
+
+只读查看所有已安装客户端的共享文件数、逻辑占用、物理占用与实际节省空间：
+
+    python -m azp audit
+
+如果希望在用官方启动器执行大版本更新前，将某个目标区的硬链接文件复制为独立副本，先预览所需新增空间：
+
+    python -m azp detach --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+
+确认磁盘可用空间充足后再正式执行（源区文件保持只读，不受影响）：
+
+    python -m azp detach --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --yes
+
 ## 14. 故障处理
 
 | 现象 | 处理方式 |
@@ -353,13 +398,14 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 | 校验发现缺失或内容不符 | 执行 `repair`，必要时加 `--full`，随后重新 `verify` |
 | 文件被占用 | 完全退出游戏和启动器后重试 |
 | 目录名不符 | 使用清单要求的目录名，不要修改代码或随意改名绕过 |
-| 更新后链接断开 | 重新执行清单获取、计划、链接和校验 |
+| 更新后链接断开 | 使用 `update-game` 原地更新去重，或重新执行清单获取、计划、链接和校验 |
 | 下载中断 | 使用相同命令、计划和目标目录继续下载 |
 
 修复命令示例：
 
-    python -m azp repair --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --manifest out/global/manifest.json --base "C:/AzurPromilia/AzurPromilia_Game" --full
-    python -m azp verify --manifest out/global/manifest.json --dir "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --sample 50
+    set "OUT=%LOCALAPPDATA%\azurpromilia-switcher"
+    python -m azp repair --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --manifest "%OUT%/global/manifest.json" --base "C:/AzurPromilia/AzurPromilia_Game" --full
+    python -m azp verify --manifest "%OUT%/global/manifest.json" --dir "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --sample 50
 
 ## 15. 开发、测试与打包
 
@@ -387,8 +433,8 @@ CI 的权威构建流程见 [.github/workflows/build-exe.yml](../.github/workflo
 
 ## 16. 隐私与发布反馈
 
-- 不要在仓库、Issue 或日志中发布账号、密码、cookie、token、密钥、盐或 `app_config.dat` 内容。
-- `out/`、`regions.json`、渠道源和备份可能包含本机路径或渠道配置，提交反馈前先检查并脱敏。
+- 不要在仓库、Issue 或日志中发布账号、密码、cookie、token、密钥、盐、`app_config.dat` 内容或 `profiles/` 本地注册表配置快照。
+- 数据目录、`regions.json`、渠道源和备份可能包含本机路径或渠道配置，提交反馈前先检查并脱敏（推荐使用 GUI「复制诊断信息」按钮）。
 - 日服排障可在脱敏后提供计划表、清单和 CRC64 缓存；不要提供签名材料。
 - 导出的客户端文件属于游戏资源，仅在本机或你有权使用的环境之间传输。
 - 许可范围和第三方组件见 [NOTICE](../NOTICE)。

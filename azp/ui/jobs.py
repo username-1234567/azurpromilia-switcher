@@ -13,7 +13,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from .. import fetch, game_update, indexfile, journal, link, manifest as manifest_mod, preflight, remove, repair, yostar
+from .. import fetch, game_update, hardlinks, indexfile, journal, link, manifest as manifest_mod, paths, preflight, remove, repair, yostar
 from . import backend, channels_swap, plans
 
 
@@ -85,6 +85,24 @@ class Job:
 _JOBS: dict[str, Job] = {}
 _LOCK = threading.Lock()
 _CURRENT: str | None = None
+_MIGRATING = False
+
+
+@contextlib.contextmanager
+def migration_guard():
+    """在数据目录迁移期间互斥阻塞后台任务，防止并发读写同一数据目录。"""
+    global _MIGRATING
+    with _LOCK:
+        if _MIGRATING:
+            raise ValueError("正在迁移数据目录，请勿重复操作")
+        if _CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running":
+            raise ValueError("当前有任务正在运行，请等待完成后再迁移数据目录")
+        _MIGRATING = True
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _MIGRATING = False
 
 
 def _on_link(job: Job, stats: link.LinkStats) -> None:
@@ -130,6 +148,19 @@ def _resolve_download_options(payload: dict, fallback: dict | None = None) -> tu
     return workers, max_bps
 
 
+_READONLY_ACTIONS = {"verify", "manifests", "journal-clean", "audit"}
+_DRY_CAPABLE_ACTIONS = {"game-update", "rollback", "remove", "detach"}
+
+
+def _is_blocked_while_game_running(payload: dict) -> bool:
+    action = str(payload.get("action") or "switch")
+    if action in _READONLY_ACTIONS:
+        return False
+    if action in _DRY_CAPABLE_ACTIONS and bool(payload.get("dry")):
+        return False
+    return True
+
+
 def start(payload: dict) -> dict:
     global _CURRENT
     action = str(payload.get("action") or "switch")
@@ -149,9 +180,17 @@ def start(payload: dict) -> dict:
     elif action == "switch":
         if not payload.get("plan_id"):
             raise ValueError("请先计算并确认计划")
-    elif action != "journal-clean" and not payload.get("target"):
+    elif action not in ("journal-clean", "audit") and not payload.get("target"):
         raise ValueError("没有指定目标目录")
+    if _is_blocked_while_game_running(payload):
+        running = backend._active_game_names()
+        if running:
+            raise ValueError(
+                f"检测到游戏正在运行（{', '.join(running)}），请先停止游戏后再执行该操作"
+            )
     with _LOCK:
+        if _MIGRATING:
+            raise ValueError("正在迁移数据目录，请等待完成后再启动任务")
         if _CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running":
             raise ValueError("已有任务在运行")
         job = Job()
@@ -333,7 +372,7 @@ def _execute(job: Job, payload: dict) -> None:
 
 def _execute_maintenance(job: Job, payload: dict) -> None:
     action = str(payload.get("action") or "")
-    out = Path(payload.get("out") or "out")
+    out = Path(payload.get("out") or paths.default_data_dir())
     out.mkdir(parents=True, exist_ok=True)
     journal.JOURNAL_DIR = out / "journal"
     journal.BACKUP_DIR = out / "backup"
@@ -352,18 +391,25 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         from_server = str(payload.get("from") or "")
         to_server = str(payload.get("to") or "")
         entry = journal.Entry("channel", target)
+        details: dict = {}
         backup = channels_swap.switch(
             target, from_server, to_server,
             source_dir=out / "cn_sources", backup_dir=out / "backup" / "channel",
-            journal=entry,
+            journal=entry, details=details,
         )
         if entry.backups:
             entry.save()
+        mode = "极速差异同步（跳过 CefView）" if details.get("incremental") else "全量同步"
+        refresh_note = "，已自动刷新当前渠道源" if details.get("refreshed_source") else ""
         job.result = {"channel_switch": {
             "from": from_server, "to": to_server, "backup": str(backup),
+            "incremental": bool(details.get("incremental")),
+            "refreshed_source": bool(details.get("refreshed_source")),
         }}
-        job.log(f"已切换到{channels_swap.LABELS.get(to_server, to_server)}，"
-                f"原文件备份在 {backup}")
+        job.log(
+            f"已切换到{channels_swap.LABELS.get(to_server, to_server)}"
+            f"（{mode}{refresh_note}），原文件备份在 {backup}"
+        )
         code = 0
     elif action == "channel-restore":
         job.phase = "还原渠道备份"
@@ -542,6 +588,67 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             "notes": notes,
             "dry": bool(payload.get("dry")),
         }}
+        code = 0
+    elif action == "audit":
+        job.phase = "硬链接体检"
+        roots: list[Path] = []
+        raw_targets = payload.get("targets")
+        if isinstance(raw_targets, list) and raw_targets:
+            roots = [Path(str(x)) for x in raw_targets if str(x).strip()]
+        elif payload.get("target"):
+            roots = [target]
+        else:
+            for row in backend._install_rows():
+                if row.get("installed") and row.get("game"):
+                    roots.append(Path(row["game"]))
+        if not roots:
+            raise ValueError("没有检测到已安装的客户端目录")
+        job.message = f"正在扫描 {len(roots)} 个客户端目录…"
+        res = hardlinks.audit(roots, cancel_event=job.cancel_event)
+        if _stop_if_cancelled(job):
+            return
+        for item in res.dirs:
+            job.log(
+                f"目录 {item.path}：文件 {item.total_files:,}，硬链接 {item.linked_files:,}，"
+                f"逻辑 {item.logical_bytes / 2**30:.2f} GiB"
+            )
+        job.log(
+            f"硬链接体检汇总：共 {res.total_files:,} 个文件，硬链接 {res.linked_files:,} 个，"
+            f"逻辑 {res.logical_bytes / 2**30:.2f} GiB，物理 {res.physical_bytes / 2**30:.2f} GiB，"
+            f"已节省 {res.saved_bytes / 2**30:.2f} GiB"
+        )
+        job.result = {"audit": res.to_dict()}
+        code = 0
+    elif action == "detach":
+        dry = bool(payload.get("dry"))
+        job.phase = "预览解除硬链接" if dry else "解除硬链接"
+        if not dry:
+            running = preflight.running_games()
+            if running:
+                raise RuntimeError(
+                    f"检测到游戏或启动器正在运行（{', '.join(running)}），请先完全退出后再解除硬链接"
+                )
+
+        def _on_detach_progress(done_f: int, total_f: int, done_b: int, total_b: int) -> None:
+            with job._lock:
+                job.done_files = done_f
+                job.total_files = total_f
+                job.done_bytes = done_b
+                job.total_bytes = total_b
+                job.message = f"已独立化 {done_f:,}/{total_f:,}"
+
+        res = hardlinks.detach(
+            target,
+            dry=dry,
+            cancel_event=job.cancel_event,
+            on_progress=_on_detach_progress,
+        )
+        if _stop_if_cancelled(job):
+            return
+        if res.failed:
+            prefix = "扫描不完整，" if dry else ""
+            raise RuntimeError(f"{prefix}{len(res.failed)} 个目录或文件处理失败")
+        job.result = {"detach": res.to_dict()}
         code = 0
     elif action == "remove":
         dry = bool(payload.get("dry"))

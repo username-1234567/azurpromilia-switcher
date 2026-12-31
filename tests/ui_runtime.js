@@ -6,7 +6,9 @@ function makeElement() {
   return {
     disabled: false, hidden: true, textContent: "", innerHTML: "", value: "",
     style: {}, dataset: {}, selectedOptions: [], scrollHeight: 0, options: [],
-    classList: { add() {} }, addEventListener() {},
+    classList: { add() {} }, addEventListener() {}, setAttribute() {},
+    querySelector: () => makeElement(),
+    querySelectorAll: () => [],
     appendChild(child) {
       this.options.push(child);
       if (!this.value) this.value = child.value || "";
@@ -25,6 +27,11 @@ const requests = [];
 let pickDirResponse = { ok: true, cancelled: false, path: "D:/Picked/AzurPromilia_TC_game" };
 const pickDirRequests = [];
 const launchRequests = [];
+const openRequests = [];
+const profileRequests = [];
+let statusRequests = 0;
+let stopRequests = 0;
+let migrateRequests = 0;
 let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
   if (path === "/api/run") {
@@ -36,7 +43,32 @@ const fetch = (path, options) => {
     return Promise.resolve({ json: async () => pickDirResponse });
   }
   if (path === "/api/launch-status") {
+    statusRequests += 1;
     return Promise.resolve({ json: async () => launchStatusResp });
+  }
+  if (path === "/api/stop-game") {
+    stopRequests += 1;
+    return Promise.resolve({ json: async () => ({ ok: true, stopped: ["AzurPromilia.exe"], running: false }) });
+  }
+  if (path === "/api/migrate-out") {
+    migrateRequests += 1;
+    return Promise.resolve({ json: async () => ({ ok: true, moved: 4, skipped: 0, errors: [], dest: "C:/AppData/azp" }) });
+  }
+  if (path === "/api/open") {
+    openRequests.push(JSON.parse(options.body));
+    return Promise.resolve({ json: async () => ({ ok: true, path: JSON.parse(options.body).path }) });
+  }
+  if (path === "/api/profiles") {
+    profileRequests.push({ path, body: JSON.parse(options.body) });
+    return Promise.resolve({ json: async () => ({ ok: true, region: "cn", profiles: [{ name: "acc1" }] }) });
+  }
+  if (path === "/api/profile-save" || path === "/api/profile-apply" || path === "/api/profile-delete") {
+    const body = JSON.parse(options.body);
+    profileRequests.push({ path, body });
+    return Promise.resolve({ json: async () => ({ ok: true, name: body.name, profiles: [] }) });
+  }
+  if (path === "/api/detect") {
+    return Promise.resolve({ json: async () => ({ ok: true, installs: [], defaults: {}, legacy_out: "", data_dir: "C:/AppData/azp", version_changes: [] }) });
   }
   if (path === "/api/launch-game") {
     const body = JSON.parse(options.body);
@@ -55,6 +87,7 @@ const fetch = (path, options) => {
 };
 const context = { document, console, fetch, URLSearchParams, confirm: () => true, setTimeout: () => {}, clearTimeout: () => {} };
 vm.createContext(context);
+vm.runInContext(fs.readFileSync("azp/ui/static/i18n.js", "utf8"), context);
 vm.runInContext(fs.readFileSync("azp/ui/static/app.js", "utf8"), context);
 
 async function main() {
@@ -263,9 +296,9 @@ async function main() {
   assert.strictEqual(bugUrl.searchParams.get("template"), "bug_report.yml");
   assert.strictEqual(bugUrl.searchParams.get("title"), "[Bug] 计算计划卡住");
   assert.strictEqual(bugUrl.searchParams.get("version"), "azp 0.3.2");
-  assert.strictEqual(bugUrl.searchParams.get("source_region"), "国服官服 (cn)");
-  assert.strictEqual(bugUrl.searchParams.get("target_region"), "台服 (global)");
-  assert.strictEqual(bugUrl.searchParams.get("filesystem"), "是（同盘 NTFS / ReFS）");
+  assert.strictEqual(bugUrl.searchParams.get("source_region"), null);
+  assert.strictEqual(bugUrl.searchParams.get("target_region"), null);
+  assert.strictEqual(bugUrl.searchParams.get("filesystem"), null);
   assert.strictEqual(bugUrl.searchParams.get("steps"), "路径 C:\\Users\\<USER>\\test");
   assert.ok(!bugUrl.searchParams.get("logs").includes("Alice"));
   assert.strictEqual(bugBuilt.diagCopiedNeeded, false);
@@ -280,7 +313,8 @@ async function main() {
   const featUrl = new URL(featBuilt.url);
   assert.strictEqual(featUrl.searchParams.get("template"), "feature_request.yml");
   assert.strictEqual(featUrl.searchParams.get("title"), "[Feature] 支持限速");
-  assert.strictEqual(featUrl.searchParams.get("scenario"), "晚间看视频");
+  assert.strictEqual(featUrl.searchParams.get("summary"), "支持限速");
+  assert.strictEqual(featUrl.searchParams.get("extra"), "晚间看视频");
 
   const discBuilt = context.buildFeedbackUrl({ kind: "discussion" });
   assert.strictEqual(discBuilt.url, "https://github.com/username-1234567/azurpromilia-switcher/discussions");
@@ -303,22 +337,180 @@ async function main() {
   assert.strictEqual(elements.btnLaunchGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, false);
   elements.launchDir.selectedOptions = [{ dataset: { label: "国服 · 官服" } }];
+  // 启动后自动切换为停止按钮并锁定切服/写入按钮
   await context.launchGame();
   assert.strictEqual(launchRequests.length, 1);
   assert.strictEqual(launchRequests[0].target, "D:/CN/AzurPromilia_Game");
-  // 启动后自动锁定按钮与下拉框，再次调用不会重复发请求
-  assert.strictEqual(elements.btnLaunchGame.disabled, true);
+  assert.strictEqual(elements.btnLaunchGame.hidden, true);
+  assert.strictEqual(elements.btnStopGame.hidden, false);
+  assert.strictEqual(elements.btnStopGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, true);
-  assert.strictEqual(elements.btnLaunchGame.textContent, "运行中");
+  assert.strictEqual(elements.calc.disabled, true);
+  assert.strictEqual(elements.run.disabled, true);
+  assert.strictEqual(elements.btnGameUpdate.disabled, true);
+  assert.strictEqual(elements.btnRepair.disabled, true);
+  assert.strictEqual(elements.btnRemove.disabled, true);
   await context.launchGame();
   assert.strictEqual(launchRequests.length, 1);
 
-  // 游戏退出后状态轮询解锁
+  // 游戏运行期间计算计划、切服与写入操作均被拦截
+  launchStatusResp = { ok: true, running: true, games: ["AzurPromilia.exe"] };
+  const reqCountBeforeBlocked = requests.length;
+  elements.target.value = "jp";
+  vm.runInContext(`state.base = "cn"; state.planId = "blocked-plan"; state.lastPlan = {
+    target: { key: "global", dir: "D:/t" }, base: { game: "D:/s" },
+    stats: { link_files: 1, ready_files: 0, download_files: 0, download_bytes: 0 },
+  };`, context);
+  await context.calc();
+  await context.runJob();
+  await context.runMaint("repair", "修复", "", {});
+  assert.strictEqual(requests.length, reqCountBeforeBlocked);
+  // 只读预览仍允许执行
+  await context.runMaint("verify", "校验", "", { full: false });
+  assert.strictEqual(requests.length, reqCountBeforeBlocked + 1);
+
+  // 点击停止按钮后调用 /api/stop-game 并恢复启动与写入按钮
   launchStatusResp = { ok: true, running: false, games: [] };
-  await context.refreshLaunchStatus();
+  await context.stopGame();
+  assert.strictEqual(stopRequests, 1);
+  assert.strictEqual(elements.btnLaunchGame.hidden, false);
+  assert.strictEqual(elements.btnStopGame.hidden, true);
   assert.strictEqual(elements.btnLaunchGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, false);
+  assert.strictEqual(elements.btnGameUpdate.disabled, false);
   assert.strictEqual(elements.btnLaunchGame.textContent, "启动");
+
+  // 旧版 out 目录迁移弹窗：取消后记录跳过，确认后调用 /api/migrate-out
+  vm.runInContext(`state.migratePrompted = false;`, context);
+  context.confirm = () => false;
+  await context.promptLegacyMigration("D:/Old/out", "C:/AppData/azp");
+  assert.strictEqual(migrateRequests, 0);
+  assert.strictEqual(storeMap.get("azp-skip-migrate"), "D:/Old/out");
+  vm.runInContext(`state.migratePrompted = false;`, context);
+  context.confirm = () => true;
+  await context.promptLegacyMigration("D:/Old/out", "C:/AppData/azp");
+  assert.strictEqual(migrateRequests, 0); // 已跳过不再重复弹窗
+  storeMap.delete("azp-skip-migrate");
+  await context.promptLegacyMigration("D:/Old/out", "C:/AppData/azp");
+  assert.strictEqual(migrateRequests, 1);
+
+  // Unity 启动参数持久化、校验与透传
+  elements.optPopup.checked = true;
+  elements.optCustomRes.checked = true;
+  elements.optWidth.value = "2560";
+  elements.optHeight.value = "1440";
+  elements.optExtraArgs.value = "-screen-fullscreen 0";
+  context.saveLaunchOptions();
+  elements.optPopup.checked = false;
+  elements.optCustomRes.checked = false;
+  elements.optWidth.value = "1920";
+  elements.optHeight.value = "1080";
+  elements.optExtraArgs.value = "";
+  context.loadLaunchOptions();
+  assert.strictEqual(elements.optPopup.checked, true);
+  assert.strictEqual(elements.optCustomRes.checked, true);
+  assert.strictEqual(elements.optWidth.value, "2560");
+  assert.strictEqual(elements.optHeight.value, "1440");
+  assert.strictEqual(elements.optExtraArgs.value, "-screen-fullscreen 0");
+  assert.deepStrictEqual(
+    { ...context.readLaunchOptions() },
+    { popupwindow: true, custom_resolution: true, width: 2560, height: 1440, extra_args: "-screen-fullscreen 0" },
+  );
+
+  vm.runInContext(`state.gameRunning = false; state.launching = false; state.stopping = false;`, context);
+  elements.launchDir.value = "D:/CN/AzurPromilia_Game";
+  elements.launchDir.selectedOptions = [{ dataset: { label: "国服" } }];
+  await context.launchGame();
+  assert.deepStrictEqual(launchRequests[launchRequests.length - 1].launch_options, {
+    popupwindow: true,
+    custom_resolution: true,
+    width: 2560,
+    height: 1440,
+    extra_args: "-screen-fullscreen 0",
+  });
+
+  // 快捷目录打开与版本变化提醒条
+  await context.openQuickDir("D:/CN/Shots", "截图");
+  assert.strictEqual(openRequests.length, 1);
+  assert.strictEqual(openRequests[0].path, "D:/CN/Shots");
+  context.renderVersionChanges([{ key: "cn", label: "国服", from: "1.0.1", to: "1.0.2" }]);
+  assert.strictEqual(elements.versionBanner.hidden, false);
+  assert.match(elements.versionBannerText.textContent, /1\.0\.1.*1\.0\.2/);
+  context.renderVersionChanges([]);
+  assert.strictEqual(elements.versionBanner.hidden, true);
+
+  // 硬链接体检与解除硬链接
+  const beforeAudit = requests.length;
+  await context.runAudit();
+  assert.strictEqual(requests[beforeAudit].action, "audit");
+
+  elements.maintDir.value = "D:/current-global";
+  elements.maintDir.selectedOptions = [{ dataset: { key: "global", base: "D:/current-cn" } }];
+  await context.runMaint("detach", "预览解除硬链接", "", { dry: true });
+  assert.strictEqual(requests[requests.length - 1].action, "detach");
+  assert.strictEqual(requests[requests.length - 1].dry, true);
+
+  // 本地配置快照保存与删除
+  vm.runInContext(`
+    state.gameRunning = false;
+    state.installs = [{ key: "cn", label: "国服", game: "D:/CN/AzurPromilia_Game", installed: true }];
+  `, context);
+  elements.launchDir.value = "D:/CN/AzurPromilia_Game";
+  elements.profileName.value = "main_acc";
+  await context.saveProfile();
+  assert.ok(profileRequests.some((r) => r.path === "/api/profile-save" && r.body.name === "main_acc"));
+  elements.profileList.value = "main_acc";
+  await context.applyProfile();
+  assert.ok(profileRequests.some((r) => r.path === "/api/profile-apply" && r.body.name === "main_acc"));
+  await context.deleteProfile();
+  assert.ok(profileRequests.some((r) => r.path === "/api/profile-delete" && r.body.name === "main_acc"));
+
+  // 系统/浏览器多语言自动识别与切换（zh-CN / zh-TW / ja）
+  const i18n = context.AZP_I18N;
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["ja-JP", "en-US"], sysLang: "zh-CN" }), "ja");
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["zh-HK"], sysLang: "zh-CN" }), "zh-TW");
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["en-US"], sysLang: "ja" }), "ja");
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["en-US"], sysLang: "zh-TW" }), "zh-TW");
+  assert.strictEqual(i18n.detectLang({ urlLang: "ja", savedLang: "zh-TW", browserLang: "zh-CN" }), "ja");
+  assert.strictEqual(i18n.detectLang({ savedLang: "zh-TW", browserLang: "ja-JP" }), "zh-TW");
+  assert.strictEqual(i18n.detectLang({ browserLang: "en-US", sysLang: "" }), "zh-CN");
+
+  context.setLang("ja", true);
+  assert.strictEqual(storeMap.get("azp-lang"), "ja");
+  assert.strictEqual(elements.langSelect.value, "ja");
+  assert.strictEqual(context.regionLabel("jp", "日服"), "日本版");
+  assert.strictEqual(elements.btnLaunchGame.textContent, "起動");
+  context.renderVersionChanges([{ key: "jp", label: "日服", from: "1.0", to: "1.1" }]);
+  assert.match(elements.versionBannerText.textContent, /バージョン更新を検出.*日本版 1\.0 → 1\.1/);
+
+  context.setLang("zh-TW", true);
+  assert.strictEqual(storeMap.get("azp-lang"), "zh-TW");
+  assert.strictEqual(context.regionLabel("cn", "国服"), "國服");
+  assert.strictEqual(elements.btnLaunchGame.textContent, "啟動");
+
+  // 切换语言时必须保留已选中的 target，避免与已计算计划不一致
+  vm.runInContext(`
+    state.base = "cn";
+    state.target = "jp";
+    state.planId = "jp-plan";
+    state.lastPlan = {
+      base: { game: "D:/cn" },
+      target: { key: "jp", label: "日服", dir: "D:/AZUPRO_JP" },
+      stats: { link_files: 1, ready_files: 0, download_files: 0, download_bytes: 0, total_bytes: 10 },
+      env_ok: true,
+    };
+    state.installs = [
+      { key: "cn", label: "国服", root: "D:/cn", game: "D:/cn", installed: true, kind: "manjuu" },
+      { key: "global", label: "台服", root: "D:/gl", game: "", installed: false, kind: "manjuu" },
+      { key: "jp", label: "日服", root: "D:/jp", game: "", installed: false, kind: "yostar" },
+    ];
+  `, context);
+  context.setLang("ja", false);
+  assert.strictEqual(vm.runInContext("state.target", context), "jp");
+  assert.strictEqual(elements.target.value, "jp");
+  assert.strictEqual(vm.runInContext("state.planId", context), "jp-plan");
+
+  context.setLang("zh-CN", false);
 
   console.log("UI runtime OK");
 }

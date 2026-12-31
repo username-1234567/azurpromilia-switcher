@@ -64,8 +64,12 @@ def run(source: bool, exe: str) -> None:
         if response.status != 200 or 'id="updateCheck"' not in html \
                 or 'id="pickTargetDir"' not in html or 'id="pickLauncher"' not in html \
                 or 'id="workers"' not in html or 'id="limitMbps"' not in html \
-                or 'id="copyDiag"' not in html:
+                or 'id="copyDiag"' not in html or 'id="langSelect"' not in html:
             raise AssertionError("主页或关键控件缺失")
+        with urllib.request.urlopen(base + "/static/i18n.js", timeout=10) as response:
+            i18n_script = response.read().decode("utf-8")
+        if response.status != 200 or "AZP_I18N" not in i18n_script:
+            raise AssertionError("多语言脚本缺失")
         with urllib.request.urlopen(base + "/static/app.js", timeout=10) as response:
             script = response.read().decode("utf-8")
         if response.status != 200 or "function showPlanError" not in script \

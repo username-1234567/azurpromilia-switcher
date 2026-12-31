@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import locale
+import os
 import secrets
 import threading
 import webbrowser
@@ -14,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, update
-from . import backend, jobs
+from .. import __version__, detect, journal, paths, update
+from . import backend, channels_swap, jobs
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN = secrets.token_urlsafe(24)
@@ -38,10 +40,17 @@ ROUTES = {
     "/api/plan": backend.plan_preview,
 
     "/api/open": backend.open_path,
+    "/api/open-data-dir": backend.open_data_dir,
+    "/api/migrate-out": backend.migrate_out,
     "/api/open-url": backend.open_url,
     "/api/open-installer": backend.open_installer,
     "/api/launch-game": backend.launch_game,
     "/api/launch-status": backend.launch_status,
+    "/api/stop-game": backend.stop_game,
+    "/api/profiles": backend.profiles_list,
+    "/api/profile-save": backend.profile_save,
+    "/api/profile-apply": backend.profile_apply,
+    "/api/profile-delete": backend.profile_delete,
     "/api/channel-info": backend.channel_info,
     "/api/journals": backend.journal_list,
     "/api/regions": backend.regions_info,
@@ -51,6 +60,59 @@ ROUTES = {
 }
 
 
+def _normalize_lang_tag(tag: str) -> str:
+    low = str(tag or "").strip().lower().replace("_", "-")
+    if not low:
+        return ""
+    if low == "ja" or low.startswith("ja-"):
+        return "ja"
+    if any(low.startswith(p) for p in ("zh-tw", "zh-hk", "zh-mo", "zh-hant")):
+        return "zh-TW"
+    if low == "zh" or any(low.startswith(p) for p in ("zh-cn", "zh-sg", "zh-hans")):
+        return "zh-CN"
+    return ""
+
+
+def detect_os_lang() -> str:
+    """检测操作系统界面语言，映射为 zh-CN / zh-TW / ja；未匹配返回空串。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            lcid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+            primary = lcid & 0x3FF
+            if primary == 0x11:  # LANG_JAPANESE
+                return "ja"
+            if lcid in (0x0404, 0x0C04, 0x1404, 0x7C04):  # TW / HK / MO / Hant
+                return "zh-TW"
+            if primary == 0x04:  # LANG_CHINESE
+                return "zh-CN"
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        loc = locale.getlocale()[0] or ""
+        mapped = _normalize_lang_tag(loc)
+        if mapped:
+            return mapped
+    except Exception:  # noqa: BLE001
+        pass
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        mapped = _normalize_lang_tag(os.environ.get(env_key, "").split(".", 1)[0])
+        if mapped:
+            return mapped
+    return ""
+
+
+def detect_request_lang(accept_lang: str = "") -> str:
+    """结合 HTTP Accept-Language 与系统语言推导界面语言。"""
+    for raw in str(accept_lang or "").split(","):
+        part = raw.split(";", 1)[0].strip()
+        mapped = _normalize_lang_tag(part)
+        if mapped:
+            return mapped
+    return detect_os_lang()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"azp-ui/{__version__}"
 
@@ -58,12 +120,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # 浏览器刷新、切页或关闭时提前断开连接属于正常现象，不打印冗余堆栈
+            pass
 
     def _json(self, code: int, data: dict) -> None:
         self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"))
@@ -80,7 +146,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b"forbidden", "text/plain; charset=utf-8")
                 return
             html = (STATIC / "index.html").read_text("utf-8")
-            html = html.replace("__AZP_TOKEN__", TOKEN).replace("__AZP_VERSION__", __version__)
+            sys_lang = detect_os_lang()
+            html = (
+                html.replace("__AZP_TOKEN__", TOKEN)
+                .replace("__AZP_VERSION__", __version__)
+                .replace("__AZP_SYS_LANG__", sys_lang)
+            )
             self._send(200, html.encode("utf-8"),
                        "text/html; charset=utf-8")
             return
@@ -130,13 +201,20 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, data)
 
 
-def serve(out: str = "out", port: int = 0, open_browser: bool = True) -> int:
+def serve(out: str | None = None, port: int = 0, open_browser: bool = True) -> int:
+    data_dir = Path(out) if out else paths.default_data_dir()
+    detect.MANUAL_FILE = data_dir / "launchers.json"
+    journal.JOURNAL_DIR = data_dir / "journal"
+    journal.BACKUP_DIR = data_dir / "backup"
+    channels_swap.SOURCE_DIR = data_dir / "cn_sources"
+    channels_swap.BACKUP_DIR = data_dir / "backup" / "channel"
+
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    httpd.default_out = str(Path(out))  # type: ignore[attr-defined]
+    httpd.default_out = str(data_dir)  # type: ignore[attr-defined]
     update.start_auto()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/?token={TOKEN}"
     print(f"界面地址：{url}", flush=True)
-    print(f"清单与计划输出目录：{Path(out).resolve()}", flush=True)
+    print(f"数据目录：{data_dir.resolve()}", flush=True)
     print("关闭浏览器不会结束服务；在本窗口按 Ctrl+C 停止。", flush=True)
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

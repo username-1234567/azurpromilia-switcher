@@ -16,12 +16,14 @@ from . import (
     export,
     fetch,
     game_update,
+    hardlinks,
     hashes,
     indexfile,
     journal,
     link,
     manifest,
     native,
+    paths,
 
     plan,
     preflight,
@@ -32,7 +34,7 @@ from . import (
 )
 from .api import Api
 
-DEFAULT_OUT = Path("out")
+DEFAULT_OUT = paths.default_data_dir()
 PREFS_NAME = "quickstart.json"
 
 
@@ -517,7 +519,7 @@ def cmd_repair(args) -> int:
         sample=args.sample,
         full=args.full,
         dry=args.dry_run,
-        cache=Path("out") / "cache" / "crc64.json",
+        cache=paths.default_data_dir() / "cache" / "crc64.json",
         journal=entry,
     )
     return 0 if not stats["failed"] else 2
@@ -590,6 +592,8 @@ def cmd_quickstart(args) -> int:
     print("需要：至少一个区已装好当源；目标区可以是空目录，也可以已装好客户端")
     print("      目标区已有的同大小文件不重新下载，只补差异")
     out = Path(args.out)
+    journal.JOURNAL_DIR = out / "journal"
+    journal.BACKUP_DIR = out / "backup"
     yostar.configure(launcher=args.launcher, roots=args.root or [])
     prefs = _load_prefs(out)
     if prefs.get("base") and prefs.get("target"):
@@ -971,7 +975,57 @@ def cmd_verify(args) -> int:
     data = json.loads(Path(args.manifest).read_text("utf-8"))
     root = Path(args.dir)
     print(f"清单 {len(data['files'])} 个 / {fmt_gib(data['total_size'])}")
-    return 0 if _verify_dir(data, root, args.sample, Path("out") / "cache" / "crc64.json") else 2
+    return 0 if _verify_dir(data, root, args.sample, paths.default_data_dir() / "cache" / "crc64.json") else 2
+
+
+def cmd_audit(args) -> int:
+    roots: list[Path] = [Path(d) for d in (args.dir or [])]
+    if not roots:
+        for inst in detect.find_installs():
+            roots.extend(inst.game_dirs)
+    if not roots:
+        print("没有找到已安装的客户端目录，可用 --dir 手动指定。")
+        return 1
+    res = hardlinks.audit(roots)
+    for item in res.dirs:
+        print(
+            f"  {item.path}\n"
+            f"    文件 {item.total_files:,} 个，硬链接 {item.linked_files:,} 个，"
+            f"逻辑 {fmt_gib(item.logical_bytes)}（共享 {fmt_gib(item.shared_bytes)}）"
+        )
+    print(
+        f"总计：{res.total_files:,} 个文件，硬链接 {res.linked_files:,} 个，"
+        f"逻辑 {fmt_gib(res.logical_bytes)}，实际物理 {fmt_gib(res.physical_bytes)}，"
+        f"已节省 {fmt_gib(res.saved_bytes)}"
+    )
+    return 0
+
+
+def cmd_detach(args) -> int:
+    target = Path(args.target)
+    if args.dry_run:
+        res = hardlinks.detach(target, dry=True)
+        if res.failed:
+            return 2
+        return 0 if res.enough_space else 1
+    preview = hardlinks.detach(target, dry=True)
+    if preview.failed:
+        print("扫描不完整，请解决上述读取错误后再解除硬链接。")
+        return 2
+    if not preview.enough_space:
+        return 1
+    if preview.linked_files == 0:
+        print("没有需要解除的硬链接文件。")
+        return 0
+    if not args.yes and not hardlinks.confirm_detach(target):
+        print("已取消。")
+        return 1
+    try:
+        res = hardlinks.detach(target, dry=False)
+    except RuntimeError as exc:
+        print(f"{exc}")
+        return 1
+    return 2 if res.failed else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1010,8 +1064,9 @@ def build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--yes", action="store_true", help="跳过确认")
     rb.set_defaults(func=cmd_rollback)
 
+    default_out = str(paths.default_data_dir())
     q = sub.add_parser("quickstart", help="交互式向导：一条命令走完全流程")
-    q.add_argument("--out", default=str(DEFAULT_OUT))
+    q.add_argument("--out", default=default_out)
     q.add_argument("--jobs", type=int, default=16, help="下载并发数")
     q.add_argument("--sample", type=int, default=20, help="校验时抽样校验值的文件数")
     q.add_argument("--force", action="store_true", help="强制重抓清单")
@@ -1026,13 +1081,13 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_quickstart)
 
     gu = sub.add_parser("gui", help="启动图形界面（本地网页窗口）")
-    gu.add_argument("--out", default=str(DEFAULT_OUT))
+    gu.add_argument("--out", default=default_out)
     gu.add_argument("--port", type=int, default=0, help="监听端口，默认随机")
     gu.add_argument("--no-browser", action="store_true", help="只启动服务，不自动打开浏览器")
     gu.set_defaults(func=cmd_gui)
 
     m = sub.add_parser("manifests", help="抓取各区逐文件清单")
-    m.add_argument("--out", default=str(DEFAULT_OUT))
+    m.add_argument("--out", default=default_out)
     m.add_argument("--region", action="append", help="只抓指定区（cn/bili/global/jp，见 azp regions）")
     m.add_argument("--force", action="store_true")
     m.set_defaults(func=cmd_manifests)
@@ -1040,7 +1095,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plan", help="生成硬链接 + 增量下载计划")
     pl.add_argument("--base", required=True)
     pl.add_argument("--target", required=True)
-    pl.add_argument("--out", default=str(DEFAULT_OUT))
+    pl.add_argument("--out", default=default_out)
     pl.add_argument("--local", help="额外扫描的本地离线目录（可选；默认不扫描源区清单外及热更新文件）")
     pl.add_argument("--base-dir", help="基区客户端目录；两区校验方式不同时用它逐个核对内容")
     pl.add_argument("--trust-names", action="store_true",
@@ -1107,7 +1162,7 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--no-share", action="store_true", help="不与其他已装区共享硬链接")
     ug.add_argument("--no-clean", action="store_true", help="保留旧版本启动器清单里的废弃文件")
     ug.add_argument("--workers", type=int, default=16, help="下载并发数")
-    ug.add_argument("--out", default=str(DEFAULT_OUT))
+    ug.add_argument("--out", default=default_out)
     ug.add_argument("--dry-run", action="store_true", help="仅预览更新与硬链接去重计划，不改动文件")
     ug.set_defaults(func=cmd_update_game)
 
@@ -1120,6 +1175,16 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--workers", type=int, default=16)
     rp.add_argument("--dry-run", action="store_true")
     rp.set_defaults(func=cmd_repair)
+
+    au = sub.add_parser("audit", help="只读统计各区客户端硬链接共享与节省空间")
+    au.add_argument("--dir", action="append", help="指定要统计的客户端目录，可重复（默认自动检测全部）")
+    au.set_defaults(func=cmd_audit)
+
+    dt = sub.add_parser("detach", help="将指定客户端的硬链接复制为独立副本（先检查可用空间）")
+    dt.add_argument("--target", required=True, help="要解除硬链接的客户端目录")
+    dt.add_argument("--dry-run", action="store_true", help="仅预览文件数与空间需求，不改动文件")
+    dt.add_argument("--yes", action="store_true", help="跳过确认")
+    dt.set_defaults(func=cmd_detach)
     return p
 
 

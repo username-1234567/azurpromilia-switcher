@@ -1,9 +1,15 @@
 const TOKEN = document.querySelector('meta[name="azp-token"]').content;
 const META_VERSION = document.querySelector('meta[name="azp-version"]');
+const META_SYS_LANG = document.querySelector('meta[name="azp-sys-lang"]');
 const INITIAL_VERSION = META_VERSION && META_VERSION.content && META_VERSION.content !== "__AZP_VERSION__"
   ? META_VERSION.content
   : "";
+const INITIAL_SYS_LANG = META_SYS_LANG && META_SYS_LANG.content && META_SYS_LANG.content !== "__AZP_SYS_LANG__"
+  ? META_SYS_LANG.content
+  : "";
+const LANG_KEY = "azp-lang";
 const state = {
+  lang: "zh-CN",
   version: INITIAL_VERSION,
   userHome: "",
   installs: [],
@@ -13,12 +19,132 @@ const state = {
   lastPlan: null,
   planId: "",
   channel: null,
+  lastUpdate: null,
+  versionChanges: [],
   jobId: "",
   jobKind: "",
   timer: null,
 };
 
 const $ = (id) => document.getElementById(id);
+
+function i18nApi() {
+  if (typeof AZP_I18N !== "undefined" && AZP_I18N) return AZP_I18N;
+  if (typeof window !== "undefined" && window.AZP_I18N) return window.AZP_I18N;
+  return null;
+}
+
+function t(key, vars) {
+  const api = i18nApi();
+  if (api && typeof api.translate === "function") {
+    return api.translate(state.lang, key, vars);
+  }
+  return key;
+}
+
+function regionLabel(key, fallback) {
+  if (key === "cn") return t("region_cn");
+  if (key === "bili") return t("region_bili");
+  if (key === "global") return t("region_global");
+  if (key === "jp") return t("region_jp");
+  return fallback || key || t("unknown");
+}
+
+function channelLabel(server, fallback) {
+  if (server === "official") return t("ch_official");
+  if (server === "bilibili") return t("ch_bilibili");
+  return fallback || server || t("unknown");
+}
+
+function quickDirLabel(id, fallback) {
+  if (id === "game") return t("qdir_game");
+  if (id === "screenshot") return t("qdir_screenshot");
+  if (id === "gameLog") return t("qdir_gameLog");
+  if (id === "crashLog") return t("qdir_crashLog");
+  return fallback || id || "";
+}
+
+function detectInitialLang() {
+  const api = i18nApi();
+  if (!api || typeof api.detectLang !== "function") return "zh-CN";
+  let urlLang = "";
+  try {
+    if (typeof location !== "undefined" && location.search) {
+      urlLang = new URLSearchParams(location.search).get("lang") || "";
+    }
+  } catch (err) {
+  }
+  const store = storage();
+  const savedLang = store ? store.getItem(LANG_KEY) : "";
+  const browserLangs = typeof navigator !== "undefined" && Array.isArray(navigator.languages)
+    ? navigator.languages : [];
+  const browserLang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "";
+  return api.detectLang({
+    urlLang,
+    savedLang,
+    browserLangs,
+    browserLang,
+    sysLang: INITIAL_SYS_LANG,
+  });
+}
+
+function applyI18n() {
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = state.lang;
+  }
+  if ($("langSelect")) $("langSelect").value = state.lang;
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.dataset.i18n);
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+      el.placeholder = t(el.dataset.i18nPlaceholder);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      el.title = t(el.dataset.i18nTitle);
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+      el.setAttribute("aria-label", t(el.dataset.i18nAria));
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.azpThemeTitle = (light) => t(light ? "theme_to_dark" : "theme_to_light");
+    if (typeof window.azpSyncThemeToggle === "function") window.azpSyncThemeToggle();
+  }
+}
+
+function setLang(lang, persist = true) {
+  const api = i18nApi();
+  const next = (api && api.normalizeLang(lang)) || "zh-CN";
+  state.lang = next;
+  if (persist) {
+    const store = storage();
+    if (store) {
+      try { store.setItem(LANG_KEY, next); } catch (err) {}
+    }
+  }
+  applyI18n();
+  if (state.lastUpdate) renderUpdate(state.lastUpdate);
+  if (state.installs.length) {
+    const launchers = state.installs.filter((x) => x.root);
+    $("conn").textContent = t("conn_found", { count: launchers.length });
+  }
+  renderCards();
+  renderTargets();
+  renderMaintDirs();
+  renderLaunchOptions();
+  renderVersionChanges(state.versionChanges);
+  if (state.lastPlan) {
+    $("paths").textContent = t("paths_summary", {
+      base: state.lastPlan.base.game,
+      target: state.lastPlan.target.dir,
+    });
+    renderStats(state.lastPlan.stats);
+    $("planBadge").textContent = t(state.lastPlan.env_ok ? "plan_ok" : "plan_fail");
+  }
+  syncFeedbackFields();
+  syncLaunchState();
+}
 
 function log(text) {
   state.lastLog = text;
@@ -44,29 +170,32 @@ function gib(n) {
 }
 
 function renderUpdate(result) {
+  state.lastUpdate = result;
   const status = $("updateStatus");
   const link = $("updateLink");
   status.className = "update-status";
   link.hidden = true;
   if (result.status === "update") {
-    status.textContent = `发现新版本 ${result.latest}`;
+    status.textContent = t("upd_available", { latest: result.latest });
     status.classList.add("available");
     link.href = result.url;
     link.hidden = false;
   } else if (result.status === "current") {
-    status.textContent = `已是最新 ${result.latest || result.current || ""}`;
+    status.textContent = t("upd_current", { ver: result.latest || result.current || "" }).trim();
   } else if (result.status === "checking") {
-    status.textContent = "正在检查更新…";
+    status.textContent = t("upd_checking");
   } else if (result.status === "error") {
-    status.textContent = result.error || "检查更新失败";
+    status.textContent = result.error || t("upd_error");
   } else {
     status.textContent = "";
   }
 }
 
 const UPDATE_SKIP_KEY = "azp-skip-update";
+const MIGRATE_SKIP_KEY = "azp-skip-migrate";
 const WORKERS_KEY = "azp-workers";
 const LIMIT_MBPS_KEY = "azp-limit-mbps";
+const LAUNCH_OPTS_KEY = "azp-launch-options";
 
 function storage() {
   try {
@@ -74,6 +203,70 @@ function storage() {
   } catch (err) {
     return null;
   }
+}
+
+function loadLaunchOptions() {
+  const store = storage();
+  if (!store) return;
+  try {
+    const raw = store.getItem(LAUNCH_OPTS_KEY);
+    if (!raw) return;
+    const opts = JSON.parse(raw);
+    if (!opts || typeof opts !== "object") return;
+    if ($("optPopup")) $("optPopup").checked = Boolean(opts.popupwindow);
+    if ($("optCustomRes")) $("optCustomRes").checked = Boolean(opts.custom_resolution);
+    if ($("optWidth") && opts.width) $("optWidth").value = String(opts.width);
+    if ($("optHeight") && opts.height) $("optHeight").value = String(opts.height);
+    if ($("optExtraArgs") && typeof opts.extra_args === "string") $("optExtraArgs").value = opts.extra_args;
+  } catch (err) {
+  }
+  syncResInputs();
+}
+
+function syncResInputs() {
+  const enabled = Boolean($("optCustomRes") && $("optCustomRes").checked);
+  if ($("optWidth")) $("optWidth").disabled = !enabled;
+  if ($("optHeight")) $("optHeight").disabled = !enabled;
+}
+
+function saveLaunchOptions() {
+  syncResInputs();
+  const store = storage();
+  if (!store) return;
+  const payload = {
+    popupwindow: Boolean($("optPopup") && $("optPopup").checked),
+    custom_resolution: Boolean($("optCustomRes") && $("optCustomRes").checked),
+    width: Number(($("optWidth") && $("optWidth").value) || 1920),
+    height: Number(($("optHeight") && $("optHeight").value) || 1080),
+    extra_args: String(($("optExtraArgs") && $("optExtraArgs").value) || "").trim(),
+  };
+  try {
+    store.setItem(LAUNCH_OPTS_KEY, JSON.stringify(payload));
+  } catch (err) {
+  }
+}
+
+function readLaunchOptions() {
+  const popup = Boolean($("optPopup") && $("optPopup").checked);
+  const customRes = Boolean($("optCustomRes") && $("optCustomRes").checked);
+  const extra = String(($("optExtraArgs") && $("optExtraArgs").value) || "").trim();
+  if (!popup && !customRes && !extra) return null;
+  const opts = {
+    popupwindow: popup,
+    custom_resolution: customRes,
+    extra_args: extra,
+  };
+  if (customRes) {
+    const width = Number(($("optWidth") && $("optWidth").value) || 0);
+    const height = Number(($("optHeight") && $("optHeight").value) || 0);
+    if (!Number.isInteger(width) || !Number.isInteger(height)
+        || width < 640 || width > 7680 || height < 480 || height > 4320) {
+      throw new Error("分辨率需在 640×480 到 7680×4320 之间的整数");
+    }
+    opts.width = width;
+    opts.height = height;
+  }
+  return opts;
 }
 
 function loadDownloadSettings() {
@@ -204,25 +397,6 @@ function buildDiagnosticReport() {
 const REPO_URL = "https://github.com/username-1234567/azurpromilia-switcher";
 const MAX_FEEDBACK_URL_LEN = 5500;
 
-function regionOptionLabel(key) {
-  const map = {
-    cn: "国服官服 (cn)",
-    bili: "哔哩哔哩服 (bili)",
-    global: "台服 (global)",
-    jp: "日服 Yostar (jp)",
-  };
-  return map[key] || "其他 / 不涉及";
-}
-
-function filesystemOptionLabel() {
-  const envItems = state.lastPlan && Array.isArray(state.lastPlan.env) ? state.lastPlan.env : [];
-  const volItem = envItems.find((item) => /同卷|文件系统|硬链接/.test(String(item.name || "")));
-  if (!volItem) return "不确定";
-  if (volItem.status === "ok") return "是（同盘 NTFS / ReFS）";
-  if (volItem.status === "fail") return "否（不同分区或 exFAT / FAT32）";
-  return "不确定";
-}
-
 function buildFeedbackUrl(opts = {}) {
   const kind = opts.kind || "bug";
   if (kind === "discussion") {
@@ -239,7 +413,7 @@ function buildFeedbackUrl(opts = {}) {
       params.set("title", `[Feature] ${summary}`);
       params.set("summary", summary);
     }
-    if (body) params.set("scenario", body);
+    if (body) params.set("extra", body);
     return {
       url: `${REPO_URL}/issues/new?${params.toString()}`,
       diagCopiedNeeded: false,
@@ -253,9 +427,6 @@ function buildFeedbackUrl(opts = {}) {
     params.set("template", "bug_report.yml");
     if (summary) params.set("title", `[Bug] ${summary}`);
     if (state.version) params.set("version", `azp ${state.version}`);
-    params.set("source_region", regionOptionLabel(state.base));
-    params.set("target_region", regionOptionLabel(state.target));
-    params.set("filesystem", filesystemOptionLabel());
     if (body) params.set("steps", body);
     if (logsText) params.set("logs", logsText);
     return `${REPO_URL}/issues/new?${params.toString()}`;
@@ -280,7 +451,7 @@ function syncFeedbackFields() {
   if ($("fbBodyRow")) $("fbBodyRow").hidden = isDiscussion;
   if ($("fbDiagRow")) $("fbDiagRow").hidden = !isBug;
   if ($("fbSubmit")) {
-    $("fbSubmit").textContent = isDiscussion ? "打开讨论区" : "提交到 GitHub";
+    $("fbSubmit").textContent = t(isDiscussion ? "fb_open_discussion" : "fb_submit");
   }
 }
 
@@ -407,9 +578,10 @@ function promptUpdate(result) {
   if (store && store.getItem(UPDATE_SKIP_KEY) === result.latest) return;
   const dlg = $("updateDlg");
   if (!dlg || typeof dlg.showModal !== "function") return;
-  $("updateBody").textContent =
-    `当前版本 ${result.current || "未知"}，最新版本 ${result.latest}。\n`
-    + "下载后关闭本工具再替换，已有的清单、账本和备份不受影响。";
+  $("updateBody").textContent = t("dlg_update_body", {
+    current: result.current || t("unknown"),
+    latest: result.latest,
+  });
   dlg.returnValue = "";
   dlg.addEventListener("close", () => {
     if (dlg.returnValue === "download" && result.url) {
@@ -494,16 +666,16 @@ function renderRoute() {
   const tgtNode = $("routeTarget");
   srcNode.dataset.region = src ? regionGroup(src.key) : "";
   srcNode.dataset.empty = src ? "" : "1";
-  $("routeSourceName").textContent = src ? src.label : "未选择";
-  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : "选择已安装的客户端";
+  $("routeSourceName").textContent = src ? regionLabel(src.key, src.label) : t("unselected");
+  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : t("route_source_empty");
   tgtNode.dataset.region = tgt ? regionGroup(tgt.key) : "";
   tgtNode.dataset.empty = tgt ? "" : "1";
-  $("routeTargetName").textContent = tgt ? tgt.label : "未选择";
+  $("routeTargetName").textContent = tgt ? regionLabel(tgt.key, tgt.label) : t("unselected");
   const custom = ($("targetDir").value || "").trim();
   const planned = state.lastPlan && state.lastPlan.target ? state.lastPlan.target.dir : "";
   $("routeTargetPath").textContent = tgt
-    ? (custom || planned || state.defaults[tgt.key] || "源区同盘的默认目录")
-    : "选择目标区后显示目录";
+    ? (custom || planned || state.defaults[tgt.key] || t("route_target_default"))
+    : t("route_target_empty");
 }
 
 function updateSteps() {
@@ -527,8 +699,7 @@ function renderCards() {
   const box = $("cards");
   box.innerHTML = "";
   if (!state.installs.length) {
-    box.innerHTML = '<p class="empty">没有找到启动器。先安装任意区的官方启动器，装完点「重新检测」；'
-      + '若装在其他位置，展开「启动器装在其他位置？」手动添加。</p>';
+    box.innerHTML = `<p class="empty">${escapeHtml(t("no_launcher_empty"))}</p>`;
     return;
   }
   for (const item of state.installs) {
@@ -539,34 +710,41 @@ function renderCards() {
     const card = document.createElement("article");
     card.className = "card" + (active ? " active" : "") + (item.root ? "" : " missing");
     card.dataset.region = regionGroup(item.key);
-    const status = item.installed ? "游戏已安装" : item.root ? "启动器已安装" : "未安装";
+    const status = item.installed ? t("status_installed")
+      : item.root ? t("status_launcher_only") : t("status_not_installed");
     const installer = !item.root && item.installer
-      ? `<button class="ghost">打开启动器安装包</button>`
+      ? `<button class="ghost">${escapeHtml(t("open_installer"))}</button>`
       : "";
     const home = !item.root && !item.installer && item.homepage
-      ? `<button class="ghost">打开官网安装</button>`
+      ? `<button class="ghost">${escapeHtml(t("open_homepage"))}</button>`
       : "";
     const currentChannel = state.channel ? state.channel.current : null;
     const variants = (item.variants || []).map((v) => (
-      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}">${escapeHtml(v.label)}</button>`
+      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}"${state.gameRunning || state.launching || state.stopping ? " disabled" : ""}>${escapeHtml(channelLabel(v.server, v.label))}</button>`
     )).join("");
     let channelHint = "";
     if (item.variants && item.variants.length && state.channel) {
       const src = state.channel.sources || {};
-      channelHint = `<p class="hint">当前：${escapeHtml(state.channel.current_label || "未知")}`
-        + ` · 官服源 ${src.official ? "就绪" : "缺失"}`
-        + ` · B 服源 ${src.bilibili ? "就绪" : "缺失"}</p>`;
+      channelHint = `<p class="hint">${escapeHtml(t("channel_line", {
+        current: channelLabel(state.channel.current, state.channel.current_label),
+        off: src.official ? t("ready_short") : t("missing_short"),
+        bili: src.bilibili ? t("ready_short") : t("missing_short"),
+      }))}</p>`;
+      if (state.channel.consistent === false && state.channel.mismatch) {
+        channelHint += `<p class="hint warn-text">${escapeHtml(state.channel.mismatch)}</p>`;
+      }
     }
+    const label = regionLabel(item.key, item.label);
     card.innerHTML = `
       <div class="card-head">
-        <strong>${escapeHtml(item.label)}</strong>
-        <span class="pill ${item.installed ? "ok" : "warn"}">${status}</span>
+        <strong>${escapeHtml(label)}</strong>
+        <span class="pill ${item.installed ? "ok" : "warn"}">${escapeHtml(status)}</span>
       </div>
       ${variants ? `<div class="segmented">${variants}</div>` : ""}
-      <p class="path">${escapeHtml(item.game || item.root || "未安装启动器")}</p>
+      <p class="path">${escapeHtml(item.game || item.root || t("launcher_not_installed"))}</p>
       ${channelHint}
       <div class="card-foot">
-        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${active ? "当前源区" : "用作源区"}</button>
+        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${escapeHtml(active ? t("current_source") : t("use_as_source"))}</button>
         ${installer}${home}
       </div>`;
     card.querySelector(".card-foot button").addEventListener("click", () => {
@@ -575,7 +753,7 @@ function renderCards() {
       state.base = item.key;
       renderCards();
       renderTargets();
-      log(`源区：${item.label}`);
+      log(`源区：${label}`);
     });
     const actionBtn = card.querySelectorAll(".card-foot button")[1];
     if (actionBtn) {
@@ -609,12 +787,13 @@ async function loadChannelInfo() {
 }
 
 async function switchChannel(to) {
+  if (!await ensureGameNotRunning()) return;
   const info = state.channel;
   if (!info || !info.current) {
     log("未识别到当前渠道，无法切换。");
     return;
   }
-  if (info.current === to) return;
+  if (info.current === to && info.consistent !== false) return;
   const labels = info.labels || {};
   if (!info.sources || !info.sources[to]) {
     if (to === "bilibili") {
@@ -628,32 +807,47 @@ async function switchChannel(to) {
     }
     return;
   }
-  const text = `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
-    + "会替换客户端里的渠道配置与登录组件，切换前会自动备份当前渠道文件，请先关闭游戏。";
-  runMaint("channel-switch", "切换渠道", text, { from: info.current, to });
+  const repairing = info.consistent === false;
+  const text = repairing
+    ? `当前渠道文件不一致，将重新写入${labels[to] || to}渠道配置与登录组件并备份现状。`
+    : `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
+      + "会替换客户端里的渠道配置与登录组件，切换前自动刷新当前渠道源并备份原文件，请先关闭游戏。";
+  runMaint("channel-switch", repairing ? "修复渠道" : "切换渠道", text, { from: info.current, to });
 }
 
 function renderTargets() {
   const select = $("target");
+  const prevTarget = state.target || select.value || "";
   select.innerHTML = "";
   const baseGroup = state.base === "bili" ? "cn" : state.base;
+  const available = [];
   for (const item of state.installs) {
     if (!item.key || item.key === "bili"
         || item.key === baseGroup || item.kind === "unknown") continue;
     const option = document.createElement("option");
     option.value = item.key;
+    const label = regionLabel(item.key, item.label);
     option.textContent = item.installed
-      ? `${item.label}（游戏已安装）`
-      : item.root ? `${item.label}（启动器已安装）` : `${item.label}（需先安装启动器）`;
+      ? t("opt_installed", { label })
+      : item.root ? t("opt_launcher_only", { label }) : t("opt_need_launcher", { label });
     select.appendChild(option);
+    available.push(item.key);
   }
   if (!select.options.length) {
     const option = document.createElement("option");
     option.value = "";
-    option.textContent = "没有其他可选区服";
+    option.textContent = t("no_other_region");
     select.appendChild(option);
   }
-  state.target = select.value;
+  if (prevTarget && available.includes(prevTarget)) {
+    select.value = prevTarget;
+    state.target = prevTarget;
+  } else {
+    state.target = select.value;
+    if (available.length && prevTarget && prevTarget !== state.target) {
+      invalidatePlan();
+    }
+  }
   updateTargetHint();
   select.onchange = () => {
     invalidatePlan();
@@ -662,32 +856,42 @@ function renderTargets() {
   };
 }
 
+function canCalc() {
+  const locked = Boolean(state.gameRunning || state.launching || state.stopping);
+  const busy = Boolean($("route").dataset.busy);
+  if (locked || busy) return false;
+  if (!state.installs.length) return true;
+  const item = state.installs.find((x) => x.key === state.target);
+  return Boolean(item && item.root);
+}
+
 function updateTargetHint() {
   const dir = state.defaults[state.target] || "";
   const item = state.installs.find((x) => x.key === state.target);
-  $("targetDir").placeholder = dir || "留空使用默认目录";
+  $("targetDir").placeholder = dir || t("target_dir_ph");
   renderRoute();
   if (!item || !item.root) {
     $("targetHint").textContent = item
-      ? `${item.label}未检测到启动器，请先安装或手动添加。`
-      : "没有可用目标区。";
+      ? t("target_no_launcher", { label: regionLabel(item.key, item.label) })
+      : t("target_no_available");
     $("calc").disabled = true;
     return;
   }
-  $("calc").disabled = false;
+  $("calc").disabled = !canCalc();
   $("targetHint").textContent = item.installed
-    ? `目标区已有客户端：${item.game}。已有且大小一致的文件不会重新下载。`
-    : "启动器已安装，尚未安装游戏；将创建目录并复用源区文件。";
+    ? t("target_has_client", { game: item.game })
+    : t("target_launcher_only");
 }
 
 async function detect() {
-  $("conn").textContent = "正在检测…";
+  $("conn").textContent = t("conn_detecting");
   $("conn").className = "badge";
   $("refresh").disabled = true;
   try {
     const data = await call("/api/detect");
     if (data.version) state.version = data.version;
     if (data.user_home) state.userHome = data.user_home;
+    if (data.data_dir) state.dataDir = data.data_dir;
     state.installs = data.installs || [];
     state.defaults = data.defaults || {};
     if (!state.base) {
@@ -702,16 +906,64 @@ async function detect() {
     refreshLaunchStatus();
     refreshRegions();
     const launchers = state.installs.filter((x) => x.root);
-    $("conn").textContent = `已找到 ${launchers.length} 个启动器`;
+    $("conn").textContent = t("conn_found", { count: launchers.length });
     $("conn").className = "badge ok";
     log(`检测完成：${launchers.map((x) => x.label).join("、") || "无"}`);
+    renderVersionChanges(data.version_changes || []);
+    if (data.legacy_out) {
+      promptLegacyMigration(data.legacy_out, data.data_dir || "");
+    }
   } catch (err) {
-    $("conn").textContent = "检测失败";
+    $("conn").textContent = t("conn_failed");
     $("conn").className = "badge fail";
-    $("cards").innerHTML = `<p class="empty">检测失败：${escapeHtml(err.message)}。确认本工具仍在运行后点「重新检测」。</p>`;
+    $("cards").innerHTML = `<p class="empty">${escapeHtml(t("detect_failed_empty", { error: err.message }))}</p>`;
     log(`检测失败：${err.message}`);
   } finally {
     $("refresh").disabled = false;
+  }
+}
+
+async function promptLegacyMigration(legacyOut, dataDir) {
+  if (!legacyOut || state.migratePrompted) return;
+  const store = storage();
+  if (store && store.getItem(MIGRATE_SKIP_KEY) === legacyOut) return;
+  state.migratePrompted = true;
+  const lines = [
+    `检测到程序旁存在旧版 out 目录：\n${legacyOut}`,
+    `是否将其中的清单、账本、备份、渠道源和启动器记录迁移到新的默认数据目录？\n${dataDir}`,
+  ];
+  const ok = await ask(lines.join("\n\n"), { title: "迁移旧版数据目录", okText: "立即迁移" });
+  if (!ok) {
+    if (store) store.setItem(MIGRATE_SKIP_KEY, legacyOut);
+    return;
+  }
+  log("正在迁移旧版数据目录，请勿关闭页面…");
+  toast("正在迁移旧版数据目录…");
+  try {
+    const r = await call("/api/migrate-out");
+    const extra = r.skipped ? `，跳过已存在 ${r.skipped} 个` : "";
+    const msg = `旧版数据迁移完成：已移动 ${r.moved} 个文件${extra} → ${r.dest}`;
+    log(msg);
+    if (r.errors && r.errors.length) {
+      log(`迁移时有 ${r.errors.length} 个文件失败：${r.errors.slice(0, 3).join("；")}`);
+      toast(`迁移完成但有 ${r.errors.length} 个文件失败`, "fail");
+    } else {
+      toast(`已迁移 ${r.moved} 个旧版数据文件`, "ok");
+    }
+    await detect();
+  } catch (err) {
+    log(`迁移旧版数据失败：${err.message}`);
+    toast(`迁移失败：${err.message}`, "fail");
+  }
+}
+
+async function openDataDir() {
+  try {
+    const r = await call("/api/open-data-dir");
+    log(`已打开数据目录：${r.path}`);
+  } catch (err) {
+    log(`打开数据目录失败：${err.message}`);
+    toast(`打开失败：${err.message}`, "fail");
   }
 }
 
@@ -739,35 +991,35 @@ function renderStats(stats) {
   const n = (v) => Number(v || 0);
   const hasReuse = n(stats.reuse_files) > 0 || n(stats.reuse_bytes) > 0;
   const items = [
-    ["硬链接", gib(stats.link_bytes), `${n(stats.link_files).toLocaleString()} 个文件`, ""],
-    ...(hasReuse ? [["复用", gib(stats.reuse_bytes), `${n(stats.reuse_files).toLocaleString()} 个文件`, ""]] : []),
-    ["已就绪", gib(stats.ready_bytes), `${n(stats.ready_files).toLocaleString()} 个文件`, ""],
-    ["需下载", gib(stats.download_bytes), `${n(stats.download_files).toLocaleString()} 个文件`, "key"],
-    ["新增占用", gib(stats.download_bytes), `完整安装 ${gib(stats.total_bytes)}`, ""],
+    [t("stat_link"), gib(stats.link_bytes), t("stat_files", { count: n(stats.link_files).toLocaleString() }), ""],
+    ...(hasReuse ? [[t("stat_reuse"), gib(stats.reuse_bytes), t("stat_files", { count: n(stats.reuse_files).toLocaleString() }), ""]] : []),
+    [t("stat_ready"), gib(stats.ready_bytes), t("stat_files", { count: n(stats.ready_files).toLocaleString() }), ""],
+    [t("stat_download"), gib(stats.download_bytes), t("stat_files", { count: n(stats.download_files).toLocaleString() }), "key"],
+    [t("stat_added"), gib(stats.download_bytes), t("stat_full_install", { size: gib(stats.total_bytes) }), ""],
   ];
   const parts = [
-    ["c-link", "硬链接", n(stats.link_bytes)],
-    ...(hasReuse ? [["c-reuse", "复用", n(stats.reuse_bytes)]] : []),
-    ["c-ready", "已就绪", n(stats.ready_bytes)],
-    ["c-download", "需下载", n(stats.download_bytes)],
+    ["c-link", t("stat_link"), n(stats.link_bytes)],
+    ...(hasReuse ? [["c-reuse", t("stat_reuse"), n(stats.reuse_bytes)]] : []),
+    ["c-ready", t("stat_ready"), n(stats.ready_bytes)],
+    ["c-download", t("stat_download"), n(stats.download_bytes)],
   ];
   const sum = parts.reduce((acc, p) => acc + p[2], 0);
   const pct = (v) => (sum ? (v / sum) * 100 : 0);
   const composition = sum ? `
     <div class="composition">
-      <div class="composition-bar" role="img" aria-label="文件来源构成">
+      <div class="composition-bar" role="img" aria-label="${escapeHtml(t("stat_composition_aria"))}">
         ${parts.filter((p) => p[2] > 0).map(([cls, name, v]) =>
-          `<span class="${cls}" style="flex:${pct(v).toFixed(3)} 1 0" title="${name} ${pct(v).toFixed(1)}%"></span>`).join("")}
+          `<span class="${cls}" style="flex:${pct(v).toFixed(3)} 1 0" title="${escapeHtml(name)} ${pct(v).toFixed(1)}%"></span>`).join("")}
       </div>
       <div class="composition-legend">
-        ${parts.map(([cls, name, v]) => `<span><i class="${cls}"></i>${name} ${pct(v).toFixed(1)}%</span>`).join("")}
+        ${parts.map(([cls, name, v]) => `<span><i class="${cls}"></i>${escapeHtml(name)} ${pct(v).toFixed(1)}%</span>`).join("")}
       </div>
     </div>` : "";
   $("stats").innerHTML = composition + `<div class="stat-grid">${items.map(([name, value, note, cls]) => `
     <div class="stat ${cls}">
-      <span>${name}</span>
-      <strong>${value}</strong>
-      <em>${note}</em>
+      <span>${escapeHtml(name)}</span>
+      <strong>${escapeHtml(value)}</strong>
+      <em>${escapeHtml(note)}</em>
     </div>`).join("")}</div>`;
 }
 
@@ -782,17 +1034,17 @@ function invalidatePlan() {
 }
 
 function resetCalc() {
-  $("calc").disabled = false;
-  $("calc").textContent = "计算计划";
+  $("calc").disabled = !canCalc();
+  $("calc").textContent = t("calc_plan");
 }
 
 function showPlanError(message) {
   $("planPanel").hidden = false;
   $("envPanel").hidden = true;
   $("progressBox").hidden = false;
-  $("planBadge").textContent = "计算失败";
+  $("planBadge").textContent = t("plan_calc_fail");
   $("planBadge").className = "badge fail";
-  $("jobMsg").textContent = `计算失败：${message}`;
+  $("jobMsg").textContent = `${t("plan_calc_fail")}：${message}`;
   $("notes").innerHTML = `<li>${escapeHtml(message)}</li>`;
   $("run").disabled = true;
   resetCalc();
@@ -801,9 +1053,9 @@ function showPlanError(message) {
 function showPlan(data) {
   $("planPanel").hidden = false;
   $("envPanel").hidden = false;
-  $("paths").textContent = `源区 ${data.base.game} → 目标区 ${data.target.dir}`;
+  $("paths").textContent = t("paths_summary", { base: data.base.game, target: data.target.dir });
   renderStats(data.stats);
-  $("planBadge").textContent = data.env_ok ? "环境检查通过" : "有致命项";
+  $("planBadge").textContent = t(data.env_ok ? "plan_ok" : "plan_fail");
   $("planBadge").className = `badge ${data.env_ok ? "ok" : "fail"}`;
   $("notes").innerHTML = (data.notes || [])
     .map((n) => `<li>${escapeHtml(n)}</li>`).join("");
@@ -817,7 +1069,7 @@ function showPlan(data) {
   $("run").disabled = !data.env_ok;
   renderMaintDirs();
   $("maintDir").value = data.target.dir;
-  $("maintBadge").textContent = data.target.label;
+  $("maintBadge").textContent = regionLabel(data.target.key, data.target.label);
   $("maintBadge").className = "badge ok";
   resetCalc();
   renderRoute();
@@ -825,12 +1077,13 @@ function showPlan(data) {
   if (typeof $("planPanel").scrollIntoView === "function") {
     $("planPanel").scrollIntoView({ behavior: "smooth", block: "start" });
   }
-  toast(data.env_ok ? "计划已就绪" : "环境检查有致命项，请先处理",
+  toast(t(data.env_ok ? "plan_ready_toast" : "plan_env_fail_toast"),
     data.env_ok ? "ok" : "fail");
   log(`计划完成：需下载 ${gib(data.stats.download_bytes)}，新增占用 ${gib(data.need_bytes)}`);
 }
 
 async function calc() {
+  if (!await ensureGameNotRunning()) return;
   const target = $("target").value;
   if (!state.base || !target) {
     log("先选择一个源区和一个目标区。");
@@ -864,7 +1117,6 @@ async function calc() {
       base: state.base,
       target,
       target_dir: $("targetDir").value.trim(),
-      out: "out",
       ...dlOpts,
     });
     state.jobId = r.id;
@@ -877,6 +1129,7 @@ async function calc() {
 }
 
 async function runJob() {
+  if (!await ensureGameNotRunning()) return;
   const p = state.lastPlan;
   const planId = state.planId;
   if (!p || !planId) {
@@ -935,8 +1188,10 @@ async function pollJob() {
     $("cancel").disabled = true;
     ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
      "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
-     "btnJournalClean", "btnManifests", "btnChannelExtract"]
+     "btnJournalClean", "btnManifests", "btnChannelExtract",
+     "btnAudit", "btnDetachPreview", "btnDetach"]
       .forEach((id) => { $(id).disabled = false; });
+    syncLaunchState();
     if (state.jobKind === "maint") {
       loadChannelInfo().then(() => { renderCards(); renderLaunchOptions(); });
     }
@@ -989,6 +1244,32 @@ async function pollJob() {
       } else if (state.jobKind === "maint" && s.result && s.result.manifests) {
         $("maintHint").textContent = "清单已重抓，建议重新计算计划。";
         log("清单已重抓，建议重新计算计划。");
+      } else if (state.jobKind === "maint" && s.result && s.result.audit) {
+        const a = s.result.audit;
+        const summary = t("audit_summary", {
+          saved: gib(a.saved_bytes),
+          logical: gib(a.logical_bytes),
+          physical: gib(a.physical_bytes),
+          linked: Number(a.linked_files || 0).toLocaleString(),
+          total: Number(a.total_files || 0).toLocaleString(),
+        });
+        $("auditHint").textContent = summary;
+        log(`硬链接体检：${summary}`);
+      } else if (state.jobKind === "maint" && s.result && s.result.detach) {
+        const d = s.result.detach;
+        const summary = d.dry
+          ? t("detach_preview_summary", {
+            linked: Number(d.linked_files || 0).toLocaleString(),
+            need: gib(d.need_bytes),
+            free: gib(d.free_bytes),
+            shortage: d.enough_space ? "" : t("detach_shortage"),
+          })
+          : t("detach_done_summary", {
+            count: Number(d.detached_files || 0).toLocaleString(),
+            bytes: gib(d.detached_bytes),
+          });
+        $("auditHint").textContent = summary;
+        log(`解除硬链接：${summary}`);
       } else {
         $("jobMsg").textContent = "完成";
         log("执行完成。");
@@ -1046,20 +1327,62 @@ async function openInstaller(path) {
   }
 }
 
+const WRITE_MAINT_BUTTONS = [
+  "btnGameUpdate", "btnRepair", "btnRepairFull",
+  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract", "btnDetach",
+];
+
+function isWriteMaintAction(action, extra) {
+  if (action === "verify" || action === "manifests" || action === "journal-clean" || action === "audit") return false;
+  if ((action === "game-update" || action === "rollback" || action === "remove" || action === "detach") && extra && extra.dry) {
+    return false;
+  }
+  return true;
+}
+
+function renderVersionChanges(changes) {
+  state.versionChanges = Array.isArray(changes) ? changes : [];
+  const banner = $("versionBanner");
+  const textEl = $("versionBannerText");
+  if (!banner || !textEl) return;
+  if (!state.versionChanges.length) {
+    banner.hidden = true;
+    return;
+  }
+  const parts = state.versionChanges.map((c) => `${regionLabel(c.key, c.label)} ${c.from} → ${c.to}`);
+  textEl.textContent = t("version_changed", { parts: parts.join("，") });
+  banner.hidden = false;
+  log(textEl.textContent);
+}
+
 function syncLaunchState() {
   const select = $("launchDir");
   const btn = $("btnLaunchGame");
+  const stopBtn = $("btnStopGame");
   const busy = Boolean($("route").dataset.busy);
   const hasDir = Boolean(select.value);
-  const locked = Boolean(state.gameRunning || state.launching);
+  const running = Boolean(state.gameRunning);
+  const locked = Boolean(running || state.launching || state.stopping);
   select.disabled = locked || busy || !hasDir;
+  btn.hidden = running;
   btn.disabled = locked || busy || !hasDir;
-  if (state.launching) {
-    btn.textContent = "启动中…";
-  } else if (state.gameRunning) {
-    btn.textContent = "运行中";
-  } else {
-    btn.textContent = "启动";
+  btn.textContent = t(state.launching ? "btn_launching" : "btn_launch");
+  stopBtn.hidden = !running;
+  stopBtn.disabled = Boolean(state.stopping);
+  stopBtn.textContent = t(state.stopping ? "btn_stopping" : "btn_stop");
+
+  // 游戏运行时禁止计算计划、切服、切换渠道与维护写入操作
+  $("calc").disabled = !canCalc();
+  $("run").disabled = !state.planId || locked || busy;
+  if (!busy) {
+    WRITE_MAINT_BUTTONS.forEach((id) => { $(id).disabled = locked; });
+  }
+  if ($("btnProfileApply")) $("btnProfileApply").disabled = locked || busy || !$("profileList").value;
+  if ($("btnProfileDelete")) $("btnProfileDelete").disabled = busy || !$("profileList").value;
+  if ($("btnProfileSave")) $("btnProfileSave").disabled = busy || !hasDir;
+  const cards = $("cards");
+  if (cards && typeof cards.querySelectorAll === "function") {
+    cards.querySelectorAll(".seg").forEach((el) => { el.disabled = locked || busy; });
   }
 }
 
@@ -1086,6 +1409,21 @@ async function refreshLaunchStatus() {
   scheduleLaunchPoll();
 }
 
+async function ensureGameNotRunning() {
+  if (state.launching || state.stopping) {
+    toast("正在启动或停止游戏，请稍候", "fail");
+    return false;
+  }
+  await refreshLaunchStatus();
+  if (state.gameRunning) {
+    const msg = "游戏正在运行，请先停止游戏后再执行切换或写入操作。";
+    log(msg);
+    toast(msg, "fail");
+    return false;
+  }
+  return true;
+}
+
 function renderLaunchOptions() {
   const select = $("launchDir");
   const installed = state.installs.filter((x) => x.installed && x.game);
@@ -1096,19 +1434,22 @@ function renderLaunchOptions() {
   if (!installed.length) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "未检测到已安装客户端";
+    opt.textContent = t("launch_none");
     select.appendChild(opt);
+    renderQuickDirs();
+    refreshProfiles();
     syncLaunchState();
     return;
   }
   for (const item of installed) {
     const opt = document.createElement("option");
     opt.value = item.game;
-    const chTag = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current_label
-      ? ` · ${state.channel.current_label}` : "";
-    opt.textContent = `${item.label}${chTag}`;
+    const chTag = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current
+      ? ` · ${channelLabel(state.channel.current, state.channel.current_label)}` : "";
+    const baseLabel = regionLabel(item.key, item.label);
+    opt.textContent = `${baseLabel}${chTag}`;
     opt.dataset.key = item.key || "";
-    opt.dataset.label = `${item.label}${chTag}`;
+    opt.dataset.label = `${baseLabel}${chTag}`;
     select.appendChild(opt);
   }
   if (installed.some((x) => x.game === prev)) {
@@ -1116,15 +1457,176 @@ function renderLaunchOptions() {
   } else {
     select.value = installed[0].game;
   }
+  renderQuickDirs();
+  refreshProfiles();
   syncLaunchState();
 }
 
+function selectedLaunchItem() {
+  const dir = $("launchDir").value;
+  if (!dir) return null;
+  return state.installs.find((x) => x.installed && x.game === dir) || null;
+}
+
+function renderQuickDirs() {
+  const box = $("quickDirs");
+  if (!box) return;
+  const item = selectedLaunchItem();
+  const dirs = item && Array.isArray(item.quick_dirs) ? item.quick_dirs : [];
+  box.innerHTML = "";
+  if (!dirs.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  for (const d of dirs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost small";
+    const lbl = quickDirLabel(d.id, d.label);
+    btn.textContent = lbl;
+    btn.title = d.exists ? d.path : t("qdir_not_created", { path: d.path });
+    btn.addEventListener("click", () => openQuickDir(d.path, lbl));
+    box.appendChild(btn);
+  }
+}
+
+async function openQuickDir(path, label) {
+  if (!path) return;
+  try {
+    await call("/api/open", { path });
+    log(`已打开${label || "目录"}：${path}`);
+  } catch (err) {
+    const msg = `无法打开${label || "目录"}：${err.message}`;
+    log(msg);
+    toast(msg, "fail");
+  }
+}
+
+function profileRegion() {
+  const item = selectedLaunchItem();
+  const key = item ? (item.key || "cn") : "cn";
+  return key === "bili" ? "cn" : key;
+}
+
+async function refreshProfiles() {
+  const select = $("profileList");
+  if (!select) return;
+  const gen = (state.profileReqGen || 0) + 1;
+  state.profileReqGen = gen;
+  const item = selectedLaunchItem();
+  if (!item) {
+    select.innerHTML = `<option value="">${escapeHtml(t("profile_no_client"))}</option>`;
+    if ($("profileHint")) $("profileHint").textContent = "";
+    syncLaunchState();
+    return;
+  }
+  const reqDir = item.game;
+  const region = profileRegion();
+  try {
+    const r = await call("/api/profiles", { region });
+    if (gen !== state.profileReqGen || $("launchDir").value !== reqDir) return;
+    const list = r.profiles || [];
+    const prev = select.value;
+    select.innerHTML = "";
+    if (!list.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = t("profile_none");
+      select.appendChild(opt);
+      if ($("profileHint")) $("profileHint").textContent = "";
+    } else {
+      for (const p of list) {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name;
+        select.appendChild(opt);
+      }
+      if (list.some((p) => p.name === prev)) select.value = prev;
+      if ($("profileHint")) $("profileHint").textContent = t("profile_count", { count: list.length });
+    }
+  } catch (err) {
+    if (gen !== state.profileReqGen || $("launchDir").value !== reqDir) return;
+    if ($("profileHint")) $("profileHint").textContent = err.message;
+  }
+  syncLaunchState();
+}
+
+async function saveProfile() {
+  const input = $("profileName");
+  const region = profileRegion();
+  const name = ((input && input.value) || "").trim();
+  if (!name) {
+    toast("请输入快照名称", "fail");
+    return;
+  }
+  try {
+    const r = await call("/api/profile-save", { region, name });
+    if (input) input.value = "";
+    log(`已保存配置快照：${r.name}`);
+    toast(`已保存快照 ${r.name}`, "ok");
+    await refreshProfiles();
+    if ($("profileList")) $("profileList").value = r.name;
+    syncLaunchState();
+  } catch (err) {
+    log(`保存配置快照失败：${err.message}`);
+    toast(`保存失败：${err.message}`, "fail");
+  }
+}
+
+async function applyProfile() {
+  if (!await ensureGameNotRunning()) return;
+  const name = $("profileList").value;
+  if (!name) return;
+  const region = profileRegion();
+  const ok = await ask(
+    `将把本地注册表配置切换为快照「${name}」，切换前会自动备份当前配置。`,
+    { title: "应用配置快照", okText: "应用" },
+  );
+  if (!ok) return;
+  try {
+    await call("/api/profile-apply", { region, name });
+    log(`已应用配置快照：${name}`);
+    toast(`已切换到快照 ${name}`, "ok");
+  } catch (err) {
+    log(`应用配置快照失败：${err.message}`);
+    toast(`应用失败：${err.message}`, "fail");
+  }
+}
+
+async function deleteProfile() {
+  const name = $("profileList").value;
+  if (!name) return;
+  const region = profileRegion();
+  const ok = await ask(`删除本地配置快照「${name}」，删除后无法恢复。`, {
+    title: "删除快照", danger: true, okText: "删除",
+  });
+  if (!ok) return;
+  try {
+    await call("/api/profile-delete", { region, name });
+    log(`已删除配置快照：${name}`);
+    toast(`已删除快照 ${name}`, "ok");
+    await refreshProfiles();
+  } catch (err) {
+    log(`删除配置快照失败：${err.message}`);
+    toast(`删除失败：${err.message}`, "fail");
+  }
+}
+
 async function launchGame() {
-  if (state.launching || state.gameRunning) return;
+  if (state.launching || state.stopping || state.gameRunning) return;
   const select = $("launchDir");
   const dir = select.value;
   if (!dir) {
     log("没有可启动的已安装客户端。");
+    return;
+  }
+  let launchOpts = null;
+  try {
+    launchOpts = readLaunchOptions();
+  } catch (err) {
+    log(`启动参数无效：${err.message}`);
+    toast(err.message, "fail");
     return;
   }
   const opt = select.selectedOptions[0];
@@ -1132,7 +1634,9 @@ async function launchGame() {
   state.launching = true;
   syncLaunchState();
   try {
-    const r = await call("/api/launch-game", { target: dir, out: "out" });
+    const req = { target: dir };
+    if (launchOpts) req.launch_options = launchOpts;
+    const r = await call("/api/launch-game", req);
     const argsText = (r.args || []).length ? ` ${(r.args || []).join(" ")}` : "";
     state.gameRunning = true;
     log(`已启动 ${label}：${r.exe}${argsText}`);
@@ -1148,10 +1652,30 @@ async function launchGame() {
   }
 }
 
+async function stopGame() {
+  if (state.stopping || !state.gameRunning) return;
+  state.stopping = true;
+  syncLaunchState();
+  try {
+    await call("/api/stop-game");
+    state.gameRunning = false;
+    scheduleLaunchPoll();
+    log("已停止运行中的游戏。");
+    toast("已停止游戏", "ok");
+  } catch (err) {
+    log(`停止游戏失败：${err.message}`);
+    toast(`停止失败：${err.message}`, "fail");
+    refreshLaunchStatus();
+  } finally {
+    state.stopping = false;
+    syncLaunchState();
+  }
+}
+
 function updateMaintBadge() {
   const option = $("maintDir").selectedOptions[0];
   const label = option ? option.dataset.label : "";
-  $("maintBadge").textContent = label || "未识别区服";
+  $("maintBadge").textContent = label || t("maint_unknown_region");
   $("maintBadge").className = `badge ${option && option.dataset.key ? "ok" : "fail"}`;
 }
 
@@ -1160,13 +1684,18 @@ function renderMaintDirs() {
   const items = new Map();
   for (const item of state.installs) {
     if (item.installed && item.game) {
-      items.set(item.game, { dir: item.game, key: item.key, base: "", label: item.label });
+      items.set(item.game, {
+        dir: item.game, key: item.key, base: "", label: regionLabel(item.key, item.label),
+      });
     }
   }
   if (state.lastPlan && state.lastPlan.target.dir) {
     const p = state.lastPlan;
     items.set(p.target.dir, {
-      dir: p.target.dir, key: p.target.key, base: p.base.game, label: `目标区 · ${p.target.label}`,
+      dir: p.target.dir,
+      key: p.target.key,
+      base: p.base.game,
+      label: t("maint_target_prefix", { label: regionLabel(p.target.key, p.target.label) }),
     });
   }
   const current = select.value;
@@ -1174,7 +1703,7 @@ function renderMaintDirs() {
   if (!items.size) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "没有可用目录";
+    opt.textContent = t("maint_no_dir");
     select.appendChild(opt);
     updateMaintBadge();
     return;
@@ -1214,7 +1743,7 @@ function maintContext() {
 function setMaintDisabled(disabled) {
   ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
    "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
-   "btnJournalClean", "btnManifests"]
+   "btnJournalClean", "btnManifests", "btnAudit", "btnDetachPreview", "btnDetach"]
     .forEach((id) => { $(id).disabled = disabled; });
 }
 
@@ -1241,8 +1770,8 @@ async function refreshJournals() {
   const select = $("journalList");
   const dir = maintTarget();
   if (!dir) {
-    select.innerHTML = '<option value="">没有可用目录</option>';
-    $("journalHint").textContent = "先选择维护目录。";
+    select.innerHTML = `<option value="">${escapeHtml(t("maint_no_dir"))}</option>`;
+    $("journalHint").textContent = t("journal_no_dir");
     return;
   }
   try {
@@ -1253,7 +1782,7 @@ async function refreshJournals() {
     if (!entries.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "暂无账本";
+      opt.textContent = t("journal_none");
       select.appendChild(opt);
       $("journalHint").textContent = "";
       return;
@@ -1262,11 +1791,16 @@ async function refreshJournals() {
       const opt = document.createElement("option");
       opt.value = item.id;
       const when = new Date(item.time * 1000).toLocaleString();
-      opt.textContent = `${when} · ${item.cmd} · 新建 ${item.created_files} · 备份 ${item.backup_files}`;
+      opt.textContent = t("journal_item", {
+        when,
+        cmd: item.cmd,
+        created: item.created_files,
+        backup: item.backup_files,
+      });
       select.appendChild(opt);
     }
     if (entries.some((x) => x.id === current)) select.value = current;
-    $("journalHint").textContent = `共 ${entries.length} 条账本，可先预览再回滚。`;
+    $("journalHint").textContent = t("journal_count", { count: entries.length });
   } catch (err) {
     $("journalHint").textContent = `读取账本失败：${err.message}`;
   }
@@ -1288,11 +1822,28 @@ async function runManifests() {
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "[重抓清单] 正在启动…";
   try {
-    const r = await call("/api/run", { action: "manifests", keys: [base, target], out: "out" });
+    const r = await call("/api/run", { action: "manifests", keys: [base, target] });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
     log(`启动失败：${err.message}`);
+    setMaintDisabled(false);
+  }
+}
+
+async function runAudit() {
+  state.jobKind = "maint";
+  setMaintDisabled(true);
+  $("cancel").disabled = false;
+  $("progressBox").hidden = false;
+  $("bar").style.width = "0%";
+  $("jobMsg").textContent = "[硬链接体检] 正在扫描各区客户端…";
+  try {
+    const r = await call("/api/run", { action: "audit" });
+    state.jobId = r.id;
+    pollJob();
+  } catch (err) {
+    log(`硬链接体检启动失败：${err.message}`);
     setMaintDisabled(false);
   }
 }
@@ -1307,7 +1858,7 @@ async function runJournalClean() {
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "[清理账本] 正在启动…";
   try {
-    const r = await call("/api/run", { action: "journal-clean", out: "out" });
+    const r = await call("/api/run", { action: "journal-clean" });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
@@ -1317,6 +1868,7 @@ async function runJournalClean() {
 }
 
 async function runMaint(action, title, warning, extra) {
+  if (isWriteMaintAction(action, extra) && !await ensureGameNotRunning()) return;
   const context = maintContext();
   const dir = context.dir;
   if (!dir) {
@@ -1358,7 +1910,6 @@ async function runMaint(action, title, warning, extra) {
     const r = await call("/api/run", {
       action,
       target: dir,
-      out: "out",
       base: context.base,
       key: context.key,
       ...dlOpts,
@@ -1393,6 +1944,7 @@ $("fbExport").addEventListener("click", () => {
   const ok = downloadDiagnosticFile(buildDiagnosticReport());
   toast(ok ? "已导出脱敏诊断报告 azp-diagnostic.txt" : "当前环境不支持导出文件", ok ? "ok" : "fail");
 });
+$("openDataDir").addEventListener("click", openDataDir);
 $("updateCheck").addEventListener("click", checkUpdate);
 $("calc").addEventListener("click", calc);
 $("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute(); });
@@ -1441,6 +1993,15 @@ $("btnRepairFull").addEventListener("click", () => runMaint(
 $("btnRemovePreview").addEventListener("click", () => runMaint(
   "remove", "预览删除", "只列出会删除的内容，不会真的删除。", { dry: true }));
 $("btnJournalClean").addEventListener("click", runJournalClean);
+$("btnAudit").addEventListener("click", runAudit);
+$("btnDetachPreview").addEventListener("click", () => runMaint(
+  "detach", "预览解除硬链接",
+  "统计当前目录中需要解绑的硬链接文件数与所需磁盘空间，不会改动文件。",
+  { dry: true }));
+$("btnDetach").addEventListener("click", () => runMaint(
+  "detach", "解除硬链接",
+  "将当前目录中的共享硬链接复制为独立副本（源区不受影响）。操作前会检查剩余磁盘空间；完成后可用官方启动器独立更新。",
+  { dry: false }));
 $("btnChannelExtract").addEventListener("click", () => {
   const info = state.channel;
   if (!info || !info.current) {
@@ -1453,14 +2014,32 @@ $("btnChannelExtract").addEventListener("click", () => {
 });
 $("clear").addEventListener("click", () => { $("log").textContent = ""; });
 $("btnLaunchGame").addEventListener("click", launchGame);
+$("btnStopGame").addEventListener("click", stopGame);
 $("launchDir").addEventListener("change", () => {
   try { localStorage.setItem("azp-launch-dir", $("launchDir").value || ""); } catch (e) {}
+  renderQuickDirs();
+  refreshProfiles();
   syncLaunchState();
 });
+$("optPopup").addEventListener("change", saveLaunchOptions);
+$("optCustomRes").addEventListener("change", saveLaunchOptions);
+$("optWidth").addEventListener("change", saveLaunchOptions);
+$("optHeight").addEventListener("change", saveLaunchOptions);
+$("optExtraArgs").addEventListener("change", saveLaunchOptions);
+$("btnProfileSave").addEventListener("click", saveProfile);
+$("btnProfileApply").addEventListener("click", applyProfile);
+$("btnProfileDelete").addEventListener("click", deleteProfile);
+$("versionBannerClose").addEventListener("click", () => { $("versionBanner").hidden = true; });
+if ($("langSelect")) {
+  $("langSelect").addEventListener("change", () => setLang($("langSelect").value, true));
+}
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("focus", () => { refreshLaunchStatus(); });
 }
 
+state.lang = detectInitialLang();
+applyI18n();
 loadDownloadSettings();
+loadLaunchOptions();
 detect();
 refreshUpdate();

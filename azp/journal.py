@@ -18,7 +18,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ROOT = Path("out")
+from . import paths
+
+ROOT = paths.default_data_dir()
 JOURNAL_DIR = ROOT / "journal"
 BACKUP_DIR = ROOT / "backup"
 

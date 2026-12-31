@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from azp import cli, fetch, game_update, hashes, indexfile, journal, yostar
+from azp import cli, fetch, game_update, hashes, indexfile, journal, paths, yostar
 from azp.ui import backend, jobs
 
 
@@ -410,3 +410,177 @@ class LaunchGameTest(unittest.TestCase):
                 res = backend.launch_game({"target": str(jp_dir), "out": str(root / "out")})
             self.assertEqual(res["args"], ["-from", "yostar"])
             spawn.assert_called_once_with(exe.resolve(), ["-from", "yostar"], jp_dir.resolve())
+
+    def test_stop_game_stops_running_and_ignores_launcher_exe(self):
+        # 启动器进程不应被当成运行中的游戏本体
+        with mock.patch.object(backend.preflight, "running_games",
+                               return_value=["azupro_jp_gamelauncher.exe"]):
+            self.assertFalse(backend.launch_status()["running"])
+            res = backend.stop_game()
+            self.assertEqual(res, {"stopped": [], "running": False})
+
+        # 正常结束运行中的游戏进程
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        backend._LAUNCHED_PROC = fake_proc
+        backend._LAUNCHED_NAME = "AzurPromilia.exe"
+        with mock.patch.object(backend.preflight, "running_games", return_value=[]), \
+             mock.patch.object(backend, "_stop_game_processes", return_value=([], "")) as stopper:
+            res = backend.stop_game()
+        stopper.assert_called_once()
+        self.assertEqual(res["stopped"], ["AzurPromilia.exe"])
+        self.assertFalse(res["running"])
+        self.assertIsNone(backend._LAUNCHED_PROC)
+
+        # 进程受保护无法结束时应明确报错并带回原因
+        backend._LAUNCHED_PROC = fake_proc
+        backend._LAUNCHED_NAME = "AzurPromilia.exe"
+        with mock.patch.object(backend.preflight, "running_games", return_value=[]), \
+             mock.patch.object(backend, "_stop_game_processes",
+                               return_value=(["AzurPromilia.exe"], "拒绝访问")):
+            with self.assertRaisesRegex(RuntimeError, "拒绝访问"):
+                backend.stop_game()
+
+        # 普通权限 taskkill 失败时零等待直接走 UAC 提权
+        with mock.patch.object(backend, "_taskkill_force", return_value=(1, "拒绝访问")), \
+             mock.patch.object(backend, "_taskkill_elevated", return_value=True) as elev, \
+             mock.patch.object(backend, "_remaining_targets", side_effect=[["AzurPromilia.exe"], []]), \
+             mock.patch.object(backend.time, "sleep", side_effect=AssertionError("失败后应零等待直接弹 UAC")):
+            still, detail = backend._stop_game_processes(["AzurPromilia.exe"], None, "")
+        elev.assert_called_once_with(["AzurPromilia.exe"])
+        self.assertEqual(still, [])
+        self.assertEqual(detail, "")
+
+    def test_running_game_blocks_switch_and_write_jobs_but_allows_readonly(self):
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        backend._LAUNCHED_PROC = fake_proc
+        backend._LAUNCHED_NAME = "AzurPromilia.exe"
+
+        # 计算计划、切服与写操作必须被后端拒绝
+        with mock.patch.object(backend.preflight, "running_games", return_value=[]):
+            for payload in (
+                {"action": "plan", "base": "cn", "target": "global"},
+                {"action": "switch", "plan_id": "p1"},
+                {"action": "channel-switch", "target": "D:/game", "from": "official", "to": "bilibili"},
+                {"action": "game-update", "target": "D:/game", "key": "cn", "dry": False},
+                {"action": "repair", "target": "D:/game", "key": "cn"},
+                {"action": "rollback", "target": "D:/game", "dry": False},
+                {"action": "remove", "target": "D:/game", "dry": False},
+            ):
+                with self.assertRaisesRegex(ValueError, "正在运行"):
+                    jobs.start(payload)
+
+        # 只读校验/预览任务判定应返回 False，计算计划/切服返回 True
+        self.assertTrue(jobs._is_blocked_while_game_running({"action": "plan", "base": "cn", "target": "global"}))
+        self.assertFalse(jobs._is_blocked_while_game_running({"action": "verify", "target": "D:/game"}))
+        self.assertFalse(jobs._is_blocked_while_game_running({"action": "game-update", "target": "D:/game", "dry": True}))
+        self.assertFalse(jobs._is_blocked_while_game_running({"action": "remove", "target": "D:/game", "dry": True}))
+        self.assertTrue(jobs._is_blocked_while_game_running({"action": "switch", "plan_id": "p1"}))
+        self.assertTrue(jobs._is_blocked_while_game_running({"action": "channel-switch", "target": "D:/game"}))
+
+
+class DataDirAndMigrationTest(unittest.TestCase):
+    def test_default_data_dir_env_and_localappdata(self):
+        with mock.patch.dict(os.environ, {"AZP_DATA_DIR": "D:/CustomAzp"}, clear=False):
+            self.assertEqual(paths.default_data_dir(), Path("D:/CustomAzp"))
+        env = dict(os.environ)
+        env.pop("AZP_DATA_DIR", None)
+        env["LOCALAPPDATA"] = "C:/Users/Test/AppData/Local"
+        with mock.patch.dict(os.environ, env, clear=True):
+            if os.name == "nt":
+                self.assertEqual(
+                    paths.default_data_dir(),
+                    Path("C:/Users/Test/AppData/Local") / paths.APP_DIR_NAME,
+                )
+
+    def test_find_legacy_out_checks_azp_markers_and_avoids_same_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "out"
+            dest = root / "appdata" / paths.APP_DIR_NAME
+            legacy.mkdir()
+            with mock.patch.object(paths, "legacy_out_dir", return_value=legacy):
+                # 空目录或无关文件不算旧版数据目录
+                self.assertIsNone(paths.find_legacy_out(dest))
+                (legacy / "unrelated.txt").write_text("hi", "utf-8")
+                self.assertIsNone(paths.find_legacy_out(dest))
+
+                # 含有效 azp 标记时识别为旧版目录
+                (legacy / "launchers.json").write_text("[]", "utf-8")
+                self.assertEqual(paths.find_legacy_out(dest), legacy.resolve())
+
+                # 与目标目录相同时不提示迁移
+                self.assertIsNone(paths.find_legacy_out(legacy))
+
+    def test_migrate_legacy_out_moves_skips_existing_and_rewrites_journal_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "out"
+            dest = root / "appdata" / paths.APP_DIR_NAME
+            (legacy / "backup" / "20261230").mkdir(parents=True)
+            (legacy / "journal").mkdir(parents=True)
+            (legacy / "cn").mkdir(parents=True)
+            (dest / "cn").mkdir(parents=True)
+
+            saved_bak = (legacy / "backup" / "20261230" / "version").resolve()
+            saved_bak.write_text('{"version":"100"}', "utf-8")
+            (legacy / "launchers.json").write_text('["D:/L"]', "utf-8")
+            (legacy / "cn" / "manifest.json").write_text('{"ver":"old"}', "utf-8")
+            (dest / "cn" / "manifest.json").write_text('{"ver":"new"}', "utf-8")
+            (legacy / "journal" / "20261230-gui.json").write_text(json.dumps({
+                "cmd": "gui",
+                "target": "D:/game",
+                "time": 123,
+                "created": [],
+                "backups": [{"orig": "D:/game/_index/version", "saved": str(saved_bak)}],
+            }), "utf-8")
+
+            res = paths.migrate_legacy_out(legacy, dest)
+            self.assertEqual(res["moved"], 3)
+            self.assertEqual(res["skipped"], 1)
+            self.assertEqual(res["errors"], [])
+            # 已存在文件不被覆盖
+            self.assertEqual((dest / "cn" / "manifest.json").read_text("utf-8"), '{"ver":"new"}')
+            # 迁移后的 launchers.json 与备份存在
+            self.assertEqual((dest / "launchers.json").read_text("utf-8"), '["D:/L"]')
+            new_bak = (dest / "backup" / "20261230" / "version").resolve()
+            self.assertTrue(new_bak.is_file())
+            # 账本里的备份路径已重写到新数据目录
+            jdata = json.loads((dest / "journal" / "20261230-gui.json").read_text("utf-8"))
+            self.assertEqual(Path(jdata["backups"][0]["saved"]).resolve(), new_bak)
+
+    def test_backend_detect_all_reports_legacy_out_and_migrates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "out"
+            dest = root / "appdata" / paths.APP_DIR_NAME
+            legacy.mkdir()
+            (legacy / "launchers.json").write_text("[]", "utf-8")
+
+            with mock.patch.object(paths, "legacy_out_dir", return_value=legacy), \
+                 mock.patch.object(backend, "_install_rows", return_value=[]), \
+                 mock.patch.object(backend, "find_installers", return_value={}), \
+                 mock.patch.object(jobs, "is_running", return_value=False):
+                info = backend.detect_all({"out": str(dest)})
+                self.assertEqual(Path(info["data_dir"]).resolve(), dest.resolve())
+                self.assertEqual(Path(info["legacy_out"]).resolve(), legacy.resolve())
+
+                res = backend.migrate_out({"out": str(dest)})
+                self.assertEqual(res["moved"], 1)
+                self.assertTrue(res["removed_source"])
+
+                after = backend.detect_all({"out": str(dest)})
+                self.assertEqual(after["legacy_out"], "")
+
+    def test_server_send_ignores_client_disconnect(self):
+        from azp.ui import server
+
+        handler = server.Handler.__new__(server.Handler)
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler.wfile = mock.Mock()
+        handler.wfile.write.side_effect = ConnectionAbortedError(10053, "aborted")
+        # 客户端提前断开连接时不应抛出异常或刷屏堆栈
+        handler._send(200, b'{"ok":true}')

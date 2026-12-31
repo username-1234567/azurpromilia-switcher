@@ -12,6 +12,8 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import paths
+
 try:
     import winreg  # type: ignore
 except ImportError:  # 非 Windows 平台仅支持手动 --launcher 指定
@@ -21,7 +23,7 @@ UNINSTALL_ROOTS = (
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
 )
-MANUAL_FILE = Path("out") / "launchers.json"
+MANUAL_FILE = paths.default_data_dir() / "launchers.json"
 
 
 @dataclass
@@ -245,6 +247,85 @@ def _install_root_of(path: Path) -> Path:
     return p
 
 
+def _root_from_process_exe(exe_path: Path) -> Path | None:
+    """根据正在运行的启动器或游戏可执行文件路径反推安装根。"""
+    low_name = exe_path.name.lower()
+    low_full = str(exe_path).lower()
+    if not any(h in low_full for h in HINTS):
+        return None
+    if low_name == "launcher.exe" or low_name.endswith("gamelauncher.exe"):
+        parent = exe_path.parent
+        if parent.name.lower().endswith("gamelauncher") or _is_version_dir(parent.name):
+            return parent.parent
+        return parent
+    if low_name.endswith(".exe") and ("azurpromilia" in low_name or "azupro" in low_name):
+        return _install_root_of(exe_path.parent)
+    return None
+
+
+def _running_process_roots() -> list[Path]:
+    """从运行中的游戏或启动器进程反推安装目录（仅 Windows，使用 Win32 API 零子进程开销）。"""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE:
+        return []
+    roots: list[Path] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return []
+        buf = ctypes.create_unicode_buffer(1024)
+        while True:
+            exe_name = entry.szExeFile.lower()
+            if (
+                exe_name == "launcher.exe"
+                or exe_name.endswith("gamelauncher.exe")
+                or "azurpromilia" in exe_name
+                or "azupro" in exe_name
+            ):
+                proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID)
+                if proc:
+                    try:
+                        size = wintypes.DWORD(len(buf))
+                        if kernel32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
+                            root = _root_from_process_exe(Path(buf.value))
+                            if root is not None:
+                                roots.append(root)
+                    finally:
+                        kernel32.CloseHandle(proc)
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+    except OSError:
+        return []
+    finally:
+        kernel32.CloseHandle(snap)
+    return roots
+
+
 HINTS = ("azurpromilia", "azupro", "yostar")
 SCAN_PARENTS = ("program files", "program files (x86)", "playstation", "games", "game")
 
@@ -305,6 +386,7 @@ def find_installs(extra_roots: list[str] | None = None) -> list[Install]:
     registered = _registry_game_dirs()
     for game_dir in registered:
         roots.append(_install_root_of(game_dir))
+    roots.extend(_running_process_roots())
     for drive in string.ascii_uppercase:
         base = Path(f"{drive}:/")
         if not base.exists():

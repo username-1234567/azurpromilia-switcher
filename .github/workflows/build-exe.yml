@@ -81,6 +81,7 @@ jobs:
           path: |
             dist/azp.exe
             dist/azp.exe.sha256
+            AGENT.md
           if-no-files-found: error
 
       - name: Upload to GitHub Release
@@ -90,5 +91,6 @@ jobs:
           files: |
             dist/azp.exe
             dist/azp.exe.sha256
+            AGENT.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: docs/release-notes.md
