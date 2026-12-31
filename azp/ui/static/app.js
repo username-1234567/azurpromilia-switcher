@@ -1,9 +1,15 @@
 const TOKEN = document.querySelector('meta[name="azp-token"]').content;
 const META_VERSION = document.querySelector('meta[name="azp-version"]');
+const META_SYS_LANG = document.querySelector('meta[name="azp-sys-lang"]');
 const INITIAL_VERSION = META_VERSION && META_VERSION.content && META_VERSION.content !== "__AZP_VERSION__"
   ? META_VERSION.content
   : "";
+const INITIAL_SYS_LANG = META_SYS_LANG && META_SYS_LANG.content && META_SYS_LANG.content !== "__AZP_SYS_LANG__"
+  ? META_SYS_LANG.content
+  : "";
+const LANG_KEY = "azp-lang";
 const state = {
+  lang: "zh-CN",
   version: INITIAL_VERSION,
   userHome: "",
   installs: [],
@@ -13,12 +19,132 @@ const state = {
   lastPlan: null,
   planId: "",
   channel: null,
+  lastUpdate: null,
+  versionChanges: [],
   jobId: "",
   jobKind: "",
   timer: null,
 };
 
 const $ = (id) => document.getElementById(id);
+
+function i18nApi() {
+  if (typeof AZP_I18N !== "undefined" && AZP_I18N) return AZP_I18N;
+  if (typeof window !== "undefined" && window.AZP_I18N) return window.AZP_I18N;
+  return null;
+}
+
+function t(key, vars) {
+  const api = i18nApi();
+  if (api && typeof api.translate === "function") {
+    return api.translate(state.lang, key, vars);
+  }
+  return key;
+}
+
+function regionLabel(key, fallback) {
+  if (key === "cn") return t("region_cn");
+  if (key === "bili") return t("region_bili");
+  if (key === "global") return t("region_global");
+  if (key === "jp") return t("region_jp");
+  return fallback || key || t("unknown");
+}
+
+function channelLabel(server, fallback) {
+  if (server === "official") return t("ch_official");
+  if (server === "bilibili") return t("ch_bilibili");
+  return fallback || server || t("unknown");
+}
+
+function quickDirLabel(id, fallback) {
+  if (id === "game") return t("qdir_game");
+  if (id === "screenshot") return t("qdir_screenshot");
+  if (id === "gameLog") return t("qdir_gameLog");
+  if (id === "crashLog") return t("qdir_crashLog");
+  return fallback || id || "";
+}
+
+function detectInitialLang() {
+  const api = i18nApi();
+  if (!api || typeof api.detectLang !== "function") return "zh-CN";
+  let urlLang = "";
+  try {
+    if (typeof location !== "undefined" && location.search) {
+      urlLang = new URLSearchParams(location.search).get("lang") || "";
+    }
+  } catch (err) {
+  }
+  const store = storage();
+  const savedLang = store ? store.getItem(LANG_KEY) : "";
+  const browserLangs = typeof navigator !== "undefined" && Array.isArray(navigator.languages)
+    ? navigator.languages : [];
+  const browserLang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "";
+  return api.detectLang({
+    urlLang,
+    savedLang,
+    browserLangs,
+    browserLang,
+    sysLang: INITIAL_SYS_LANG,
+  });
+}
+
+function applyI18n() {
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = state.lang;
+  }
+  if ($("langSelect")) $("langSelect").value = state.lang;
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.dataset.i18n);
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+      el.placeholder = t(el.dataset.i18nPlaceholder);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      el.title = t(el.dataset.i18nTitle);
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+      el.setAttribute("aria-label", t(el.dataset.i18nAria));
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.azpThemeTitle = (light) => t(light ? "theme_to_dark" : "theme_to_light");
+    if (typeof window.azpSyncThemeToggle === "function") window.azpSyncThemeToggle();
+  }
+}
+
+function setLang(lang, persist = true) {
+  const api = i18nApi();
+  const next = (api && api.normalizeLang(lang)) || "zh-CN";
+  state.lang = next;
+  if (persist) {
+    const store = storage();
+    if (store) {
+      try { store.setItem(LANG_KEY, next); } catch (err) {}
+    }
+  }
+  applyI18n();
+  if (state.lastUpdate) renderUpdate(state.lastUpdate);
+  if (state.installs.length) {
+    const launchers = state.installs.filter((x) => x.root);
+    $("conn").textContent = t("conn_found", { count: launchers.length });
+  }
+  renderCards();
+  renderTargets();
+  renderMaintDirs();
+  renderLaunchOptions();
+  renderVersionChanges(state.versionChanges);
+  if (state.lastPlan) {
+    $("paths").textContent = t("paths_summary", {
+      base: state.lastPlan.base.game,
+      target: state.lastPlan.target.dir,
+    });
+    renderStats(state.lastPlan.stats);
+    $("planBadge").textContent = t(state.lastPlan.env_ok ? "plan_ok" : "plan_fail");
+  }
+  syncFeedbackFields();
+  syncLaunchState();
+}
 
 function log(text) {
   state.lastLog = text;
@@ -44,21 +170,22 @@ function gib(n) {
 }
 
 function renderUpdate(result) {
+  state.lastUpdate = result;
   const status = $("updateStatus");
   const link = $("updateLink");
   status.className = "update-status";
   link.hidden = true;
   if (result.status === "update") {
-    status.textContent = `发现新版本 ${result.latest}`;
+    status.textContent = t("upd_available", { latest: result.latest });
     status.classList.add("available");
     link.href = result.url;
     link.hidden = false;
   } else if (result.status === "current") {
-    status.textContent = `已是最新 ${result.latest || result.current || ""}`;
+    status.textContent = t("upd_current", { ver: result.latest || result.current || "" }).trim();
   } else if (result.status === "checking") {
-    status.textContent = "正在检查更新…";
+    status.textContent = t("upd_checking");
   } else if (result.status === "error") {
-    status.textContent = result.error || "检查更新失败";
+    status.textContent = result.error || t("upd_error");
   } else {
     status.textContent = "";
   }
@@ -324,7 +451,7 @@ function syncFeedbackFields() {
   if ($("fbBodyRow")) $("fbBodyRow").hidden = isDiscussion;
   if ($("fbDiagRow")) $("fbDiagRow").hidden = !isBug;
   if ($("fbSubmit")) {
-    $("fbSubmit").textContent = isDiscussion ? "打开讨论区" : "提交到 GitHub";
+    $("fbSubmit").textContent = t(isDiscussion ? "fb_open_discussion" : "fb_submit");
   }
 }
 
@@ -451,9 +578,10 @@ function promptUpdate(result) {
   if (store && store.getItem(UPDATE_SKIP_KEY) === result.latest) return;
   const dlg = $("updateDlg");
   if (!dlg || typeof dlg.showModal !== "function") return;
-  $("updateBody").textContent =
-    `当前版本 ${result.current || "未知"}，最新版本 ${result.latest}。\n`
-    + "下载后关闭本工具再替换，已有的清单、账本和备份不受影响。";
+  $("updateBody").textContent = t("dlg_update_body", {
+    current: result.current || t("unknown"),
+    latest: result.latest,
+  });
   dlg.returnValue = "";
   dlg.addEventListener("close", () => {
     if (dlg.returnValue === "download" && result.url) {
@@ -538,16 +666,16 @@ function renderRoute() {
   const tgtNode = $("routeTarget");
   srcNode.dataset.region = src ? regionGroup(src.key) : "";
   srcNode.dataset.empty = src ? "" : "1";
-  $("routeSourceName").textContent = src ? src.label : "未选择";
-  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : "选择已安装的客户端";
+  $("routeSourceName").textContent = src ? regionLabel(src.key, src.label) : t("unselected");
+  $("routeSourcePath").textContent = src ? (src.game || src.root || "") : t("route_source_empty");
   tgtNode.dataset.region = tgt ? regionGroup(tgt.key) : "";
   tgtNode.dataset.empty = tgt ? "" : "1";
-  $("routeTargetName").textContent = tgt ? tgt.label : "未选择";
+  $("routeTargetName").textContent = tgt ? regionLabel(tgt.key, tgt.label) : t("unselected");
   const custom = ($("targetDir").value || "").trim();
   const planned = state.lastPlan && state.lastPlan.target ? state.lastPlan.target.dir : "";
   $("routeTargetPath").textContent = tgt
-    ? (custom || planned || state.defaults[tgt.key] || "源区同盘的默认目录")
-    : "选择目标区后显示目录";
+    ? (custom || planned || state.defaults[tgt.key] || t("route_target_default"))
+    : t("route_target_empty");
 }
 
 function updateSteps() {
@@ -571,8 +699,7 @@ function renderCards() {
   const box = $("cards");
   box.innerHTML = "";
   if (!state.installs.length) {
-    box.innerHTML = '<p class="empty">没有找到启动器。先安装任意区的官方启动器，装完点「重新检测」；'
-      + '若装在其他位置，展开「启动器装在其他位置？」手动添加。</p>';
+    box.innerHTML = `<p class="empty">${escapeHtml(t("no_launcher_empty"))}</p>`;
     return;
   }
   for (const item of state.installs) {
@@ -583,37 +710,41 @@ function renderCards() {
     const card = document.createElement("article");
     card.className = "card" + (active ? " active" : "") + (item.root ? "" : " missing");
     card.dataset.region = regionGroup(item.key);
-    const status = item.installed ? "游戏已安装" : item.root ? "启动器已安装" : "未安装";
+    const status = item.installed ? t("status_installed")
+      : item.root ? t("status_launcher_only") : t("status_not_installed");
     const installer = !item.root && item.installer
-      ? `<button class="ghost">打开启动器安装包</button>`
+      ? `<button class="ghost">${escapeHtml(t("open_installer"))}</button>`
       : "";
     const home = !item.root && !item.installer && item.homepage
-      ? `<button class="ghost">打开官网安装</button>`
+      ? `<button class="ghost">${escapeHtml(t("open_homepage"))}</button>`
       : "";
     const currentChannel = state.channel ? state.channel.current : null;
     const variants = (item.variants || []).map((v) => (
-      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}"${state.gameRunning || state.launching || state.stopping ? " disabled" : ""}>${escapeHtml(v.label)}</button>`
+      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}"${state.gameRunning || state.launching || state.stopping ? " disabled" : ""}>${escapeHtml(channelLabel(v.server, v.label))}</button>`
     )).join("");
     let channelHint = "";
     if (item.variants && item.variants.length && state.channel) {
       const src = state.channel.sources || {};
-      channelHint = `<p class="hint">当前：${escapeHtml(state.channel.current_label || "未知")}`
-        + ` · 官服源 ${src.official ? "就绪" : "缺失"}`
-        + ` · B 服源 ${src.bilibili ? "就绪" : "缺失"}</p>`;
+      channelHint = `<p class="hint">${escapeHtml(t("channel_line", {
+        current: channelLabel(state.channel.current, state.channel.current_label),
+        off: src.official ? t("ready_short") : t("missing_short"),
+        bili: src.bilibili ? t("ready_short") : t("missing_short"),
+      }))}</p>`;
       if (state.channel.consistent === false && state.channel.mismatch) {
         channelHint += `<p class="hint warn-text">${escapeHtml(state.channel.mismatch)}</p>`;
       }
     }
+    const label = regionLabel(item.key, item.label);
     card.innerHTML = `
       <div class="card-head">
-        <strong>${escapeHtml(item.label)}</strong>
-        <span class="pill ${item.installed ? "ok" : "warn"}">${status}</span>
+        <strong>${escapeHtml(label)}</strong>
+        <span class="pill ${item.installed ? "ok" : "warn"}">${escapeHtml(status)}</span>
       </div>
       ${variants ? `<div class="segmented">${variants}</div>` : ""}
-      <p class="path">${escapeHtml(item.game || item.root || "未安装启动器")}</p>
+      <p class="path">${escapeHtml(item.game || item.root || t("launcher_not_installed"))}</p>
       ${channelHint}
       <div class="card-foot">
-        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${active ? "当前源区" : "用作源区"}</button>
+        <button class="ghost" ${item.installed && !active ? "" : "disabled"}>${escapeHtml(active ? t("current_source") : t("use_as_source"))}</button>
         ${installer}${home}
       </div>`;
     card.querySelector(".card-foot button").addEventListener("click", () => {
@@ -622,7 +753,7 @@ function renderCards() {
       state.base = item.key;
       renderCards();
       renderTargets();
-      log(`源区：${item.label}`);
+      log(`源区：${label}`);
     });
     const actionBtn = card.querySelectorAll(".card-foot button")[1];
     if (actionBtn) {
@@ -693,15 +824,16 @@ function renderTargets() {
         || item.key === baseGroup || item.kind === "unknown") continue;
     const option = document.createElement("option");
     option.value = item.key;
+    const label = regionLabel(item.key, item.label);
     option.textContent = item.installed
-      ? `${item.label}（游戏已安装）`
-      : item.root ? `${item.label}（启动器已安装）` : `${item.label}（需先安装启动器）`;
+      ? t("opt_installed", { label })
+      : item.root ? t("opt_launcher_only", { label }) : t("opt_need_launcher", { label });
     select.appendChild(option);
   }
   if (!select.options.length) {
     const option = document.createElement("option");
     option.value = "";
-    option.textContent = "没有其他可选区服";
+    option.textContent = t("no_other_region");
     select.appendChild(option);
   }
   state.target = select.value;
@@ -725,23 +857,23 @@ function canCalc() {
 function updateTargetHint() {
   const dir = state.defaults[state.target] || "";
   const item = state.installs.find((x) => x.key === state.target);
-  $("targetDir").placeholder = dir || "留空使用默认目录";
+  $("targetDir").placeholder = dir || t("target_dir_ph");
   renderRoute();
   if (!item || !item.root) {
     $("targetHint").textContent = item
-      ? `${item.label}未检测到启动器，请先安装或手动添加。`
-      : "没有可用目标区。";
+      ? t("target_no_launcher", { label: regionLabel(item.key, item.label) })
+      : t("target_no_available");
     $("calc").disabled = true;
     return;
   }
   $("calc").disabled = !canCalc();
   $("targetHint").textContent = item.installed
-    ? `目标区已有客户端：${item.game}。已有且大小一致的文件不会重新下载。`
-    : "启动器已安装，尚未安装游戏；将创建目录并复用源区文件。";
+    ? t("target_has_client", { game: item.game })
+    : t("target_launcher_only");
 }
 
 async function detect() {
-  $("conn").textContent = "正在检测…";
+  $("conn").textContent = t("conn_detecting");
   $("conn").className = "badge";
   $("refresh").disabled = true;
   try {
@@ -763,7 +895,7 @@ async function detect() {
     refreshLaunchStatus();
     refreshRegions();
     const launchers = state.installs.filter((x) => x.root);
-    $("conn").textContent = `已找到 ${launchers.length} 个启动器`;
+    $("conn").textContent = t("conn_found", { count: launchers.length });
     $("conn").className = "badge ok";
     log(`检测完成：${launchers.map((x) => x.label).join("、") || "无"}`);
     renderVersionChanges(data.version_changes || []);
@@ -771,9 +903,9 @@ async function detect() {
       promptLegacyMigration(data.legacy_out, data.data_dir || "");
     }
   } catch (err) {
-    $("conn").textContent = "检测失败";
+    $("conn").textContent = t("conn_failed");
     $("conn").className = "badge fail";
-    $("cards").innerHTML = `<p class="empty">检测失败：${escapeHtml(err.message)}。确认本工具仍在运行后点「重新检测」。</p>`;
+    $("cards").innerHTML = `<p class="empty">${escapeHtml(t("detect_failed_empty", { error: err.message }))}</p>`;
     log(`检测失败：${err.message}`);
   } finally {
     $("refresh").disabled = false;
@@ -848,35 +980,35 @@ function renderStats(stats) {
   const n = (v) => Number(v || 0);
   const hasReuse = n(stats.reuse_files) > 0 || n(stats.reuse_bytes) > 0;
   const items = [
-    ["硬链接", gib(stats.link_bytes), `${n(stats.link_files).toLocaleString()} 个文件`, ""],
-    ...(hasReuse ? [["复用", gib(stats.reuse_bytes), `${n(stats.reuse_files).toLocaleString()} 个文件`, ""]] : []),
-    ["已就绪", gib(stats.ready_bytes), `${n(stats.ready_files).toLocaleString()} 个文件`, ""],
-    ["需下载", gib(stats.download_bytes), `${n(stats.download_files).toLocaleString()} 个文件`, "key"],
-    ["新增占用", gib(stats.download_bytes), `完整安装 ${gib(stats.total_bytes)}`, ""],
+    [t("stat_link"), gib(stats.link_bytes), t("stat_files", { count: n(stats.link_files).toLocaleString() }), ""],
+    ...(hasReuse ? [[t("stat_reuse"), gib(stats.reuse_bytes), t("stat_files", { count: n(stats.reuse_files).toLocaleString() }), ""]] : []),
+    [t("stat_ready"), gib(stats.ready_bytes), t("stat_files", { count: n(stats.ready_files).toLocaleString() }), ""],
+    [t("stat_download"), gib(stats.download_bytes), t("stat_files", { count: n(stats.download_files).toLocaleString() }), "key"],
+    [t("stat_added"), gib(stats.download_bytes), t("stat_full_install", { size: gib(stats.total_bytes) }), ""],
   ];
   const parts = [
-    ["c-link", "硬链接", n(stats.link_bytes)],
-    ...(hasReuse ? [["c-reuse", "复用", n(stats.reuse_bytes)]] : []),
-    ["c-ready", "已就绪", n(stats.ready_bytes)],
-    ["c-download", "需下载", n(stats.download_bytes)],
+    ["c-link", t("stat_link"), n(stats.link_bytes)],
+    ...(hasReuse ? [["c-reuse", t("stat_reuse"), n(stats.reuse_bytes)]] : []),
+    ["c-ready", t("stat_ready"), n(stats.ready_bytes)],
+    ["c-download", t("stat_download"), n(stats.download_bytes)],
   ];
   const sum = parts.reduce((acc, p) => acc + p[2], 0);
   const pct = (v) => (sum ? (v / sum) * 100 : 0);
   const composition = sum ? `
     <div class="composition">
-      <div class="composition-bar" role="img" aria-label="文件来源构成">
+      <div class="composition-bar" role="img" aria-label="${escapeHtml(t("stat_composition_aria"))}">
         ${parts.filter((p) => p[2] > 0).map(([cls, name, v]) =>
-          `<span class="${cls}" style="flex:${pct(v).toFixed(3)} 1 0" title="${name} ${pct(v).toFixed(1)}%"></span>`).join("")}
+          `<span class="${cls}" style="flex:${pct(v).toFixed(3)} 1 0" title="${escapeHtml(name)} ${pct(v).toFixed(1)}%"></span>`).join("")}
       </div>
       <div class="composition-legend">
-        ${parts.map(([cls, name, v]) => `<span><i class="${cls}"></i>${name} ${pct(v).toFixed(1)}%</span>`).join("")}
+        ${parts.map(([cls, name, v]) => `<span><i class="${cls}"></i>${escapeHtml(name)} ${pct(v).toFixed(1)}%</span>`).join("")}
       </div>
     </div>` : "";
   $("stats").innerHTML = composition + `<div class="stat-grid">${items.map(([name, value, note, cls]) => `
     <div class="stat ${cls}">
-      <span>${name}</span>
-      <strong>${value}</strong>
-      <em>${note}</em>
+      <span>${escapeHtml(name)}</span>
+      <strong>${escapeHtml(value)}</strong>
+      <em>${escapeHtml(note)}</em>
     </div>`).join("")}</div>`;
 }
 
@@ -892,16 +1024,16 @@ function invalidatePlan() {
 
 function resetCalc() {
   $("calc").disabled = !canCalc();
-  $("calc").textContent = "计算计划";
+  $("calc").textContent = t("calc_plan");
 }
 
 function showPlanError(message) {
   $("planPanel").hidden = false;
   $("envPanel").hidden = true;
   $("progressBox").hidden = false;
-  $("planBadge").textContent = "计算失败";
+  $("planBadge").textContent = t("plan_calc_fail");
   $("planBadge").className = "badge fail";
-  $("jobMsg").textContent = `计算失败：${message}`;
+  $("jobMsg").textContent = `${t("plan_calc_fail")}：${message}`;
   $("notes").innerHTML = `<li>${escapeHtml(message)}</li>`;
   $("run").disabled = true;
   resetCalc();
@@ -910,9 +1042,9 @@ function showPlanError(message) {
 function showPlan(data) {
   $("planPanel").hidden = false;
   $("envPanel").hidden = false;
-  $("paths").textContent = `源区 ${data.base.game} → 目标区 ${data.target.dir}`;
+  $("paths").textContent = t("paths_summary", { base: data.base.game, target: data.target.dir });
   renderStats(data.stats);
-  $("planBadge").textContent = data.env_ok ? "环境检查通过" : "有致命项";
+  $("planBadge").textContent = t(data.env_ok ? "plan_ok" : "plan_fail");
   $("planBadge").className = `badge ${data.env_ok ? "ok" : "fail"}`;
   $("notes").innerHTML = (data.notes || [])
     .map((n) => `<li>${escapeHtml(n)}</li>`).join("");
@@ -926,7 +1058,7 @@ function showPlan(data) {
   $("run").disabled = !data.env_ok;
   renderMaintDirs();
   $("maintDir").value = data.target.dir;
-  $("maintBadge").textContent = data.target.label;
+  $("maintBadge").textContent = regionLabel(data.target.key, data.target.label);
   $("maintBadge").className = "badge ok";
   resetCalc();
   renderRoute();
@@ -934,7 +1066,7 @@ function showPlan(data) {
   if (typeof $("planPanel").scrollIntoView === "function") {
     $("planPanel").scrollIntoView({ behavior: "smooth", block: "start" });
   }
-  toast(data.env_ok ? "计划已就绪" : "环境检查有致命项，请先处理",
+  toast(t(data.env_ok ? "plan_ready_toast" : "plan_env_fail_toast"),
     data.env_ok ? "ok" : "fail");
   log(`计划完成：需下载 ${gib(data.stats.download_bytes)}，新增占用 ${gib(data.need_bytes)}`);
 }
@@ -1103,14 +1235,28 @@ async function pollJob() {
         log("清单已重抓，建议重新计算计划。");
       } else if (state.jobKind === "maint" && s.result && s.result.audit) {
         const a = s.result.audit;
-        const summary = `已节省 ${gib(a.saved_bytes)} · 逻辑 ${gib(a.logical_bytes)} / 物理 ${gib(a.physical_bytes)} · 硬链接 ${Number(a.linked_files || 0).toLocaleString()} / ${Number(a.total_files || 0).toLocaleString()}`;
+        const summary = t("audit_summary", {
+          saved: gib(a.saved_bytes),
+          logical: gib(a.logical_bytes),
+          physical: gib(a.physical_bytes),
+          linked: Number(a.linked_files || 0).toLocaleString(),
+          total: Number(a.total_files || 0).toLocaleString(),
+        });
         $("auditHint").textContent = summary;
         log(`硬链接体检：${summary}`);
       } else if (state.jobKind === "maint" && s.result && s.result.detach) {
         const d = s.result.detach;
         const summary = d.dry
-          ? `预览：${Number(d.linked_files || 0).toLocaleString()} 个硬链接，需新增 ${gib(d.need_bytes)}（可用 ${gib(d.free_bytes)}${d.enough_space ? "" : "，空间不足"}）`
-          : `已独立化 ${Number(d.detached_files || 0).toLocaleString()} 个文件（${gib(d.detached_bytes)}）`;
+          ? t("detach_preview_summary", {
+            linked: Number(d.linked_files || 0).toLocaleString(),
+            need: gib(d.need_bytes),
+            free: gib(d.free_bytes),
+            shortage: d.enough_space ? "" : t("detach_shortage"),
+          })
+          : t("detach_done_summary", {
+            count: Number(d.detached_files || 0).toLocaleString(),
+            bytes: gib(d.detached_bytes),
+          });
         $("auditHint").textContent = summary;
         log(`解除硬链接：${summary}`);
       } else {
@@ -1184,15 +1330,16 @@ function isWriteMaintAction(action, extra) {
 }
 
 function renderVersionChanges(changes) {
+  state.versionChanges = Array.isArray(changes) ? changes : [];
   const banner = $("versionBanner");
   const textEl = $("versionBannerText");
   if (!banner || !textEl) return;
-  if (!Array.isArray(changes) || !changes.length) {
+  if (!state.versionChanges.length) {
     banner.hidden = true;
     return;
   }
-  const parts = changes.map((c) => `${c.label || c.key} ${c.from} → ${c.to}`);
-  textEl.textContent = `客户端版本变化：${parts.join("，")}。建议核对共享硬链接或刷新渠道源。`;
+  const parts = state.versionChanges.map((c) => `${regionLabel(c.key, c.label)} ${c.from} → ${c.to}`);
+  textEl.textContent = t("version_changed", { parts: parts.join("，") });
   banner.hidden = false;
   log(textEl.textContent);
 }
@@ -1208,10 +1355,10 @@ function syncLaunchState() {
   select.disabled = locked || busy || !hasDir;
   btn.hidden = running;
   btn.disabled = locked || busy || !hasDir;
-  btn.textContent = state.launching ? "启动中…" : "启动";
+  btn.textContent = t(state.launching ? "btn_launching" : "btn_launch");
   stopBtn.hidden = !running;
   stopBtn.disabled = Boolean(state.stopping);
-  stopBtn.textContent = state.stopping ? "停止中…" : "停止";
+  stopBtn.textContent = t(state.stopping ? "btn_stopping" : "btn_stop");
 
   // 游戏运行时禁止计算计划、切服、切换渠道与维护写入操作
   $("calc").disabled = !canCalc();
@@ -1276,19 +1423,22 @@ function renderLaunchOptions() {
   if (!installed.length) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "未检测到已安装客户端";
+    opt.textContent = t("launch_none");
     select.appendChild(opt);
+    renderQuickDirs();
+    refreshProfiles();
     syncLaunchState();
     return;
   }
   for (const item of installed) {
     const opt = document.createElement("option");
     opt.value = item.game;
-    const chTag = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current_label
-      ? ` · ${state.channel.current_label}` : "";
-    opt.textContent = `${item.label}${chTag}`;
+    const chTag = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current
+      ? ` · ${channelLabel(state.channel.current, state.channel.current_label)}` : "";
+    const baseLabel = regionLabel(item.key, item.label);
+    opt.textContent = `${baseLabel}${chTag}`;
     opt.dataset.key = item.key || "";
-    opt.dataset.label = `${item.label}${chTag}`;
+    opt.dataset.label = `${baseLabel}${chTag}`;
     select.appendChild(opt);
   }
   if (installed.some((x) => x.game === prev)) {
@@ -1322,9 +1472,10 @@ function renderQuickDirs() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "ghost small";
-    btn.textContent = d.label;
-    btn.title = d.exists ? d.path : `${d.path}（尚未生成）`;
-    btn.addEventListener("click", () => openQuickDir(d.path, d.label));
+    const lbl = quickDirLabel(d.id, d.label);
+    btn.textContent = lbl;
+    btn.title = d.exists ? d.path : t("qdir_not_created", { path: d.path });
+    btn.addEventListener("click", () => openQuickDir(d.path, lbl));
     box.appendChild(btn);
   }
 }
@@ -1352,7 +1503,7 @@ async function refreshProfiles() {
   if (!select) return;
   const item = selectedLaunchItem();
   if (!item) {
-    select.innerHTML = '<option value="">无可用客户端</option>';
+    select.innerHTML = `<option value="">${escapeHtml(t("profile_no_client"))}</option>`;
     if ($("profileHint")) $("profileHint").textContent = "";
     syncLaunchState();
     return;
@@ -1366,7 +1517,7 @@ async function refreshProfiles() {
     if (!list.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "暂无快照";
+      opt.textContent = t("profile_none");
       select.appendChild(opt);
       if ($("profileHint")) $("profileHint").textContent = "";
     } else {
@@ -1377,7 +1528,7 @@ async function refreshProfiles() {
         select.appendChild(opt);
       }
       if (list.some((p) => p.name === prev)) select.value = prev;
-      if ($("profileHint")) $("profileHint").textContent = `共 ${list.length} 个快照`;
+      if ($("profileHint")) $("profileHint").textContent = t("profile_count", { count: list.length });
     }
   } catch (err) {
     if ($("profileHint")) $("profileHint").textContent = err.message;
@@ -1508,7 +1659,7 @@ async function stopGame() {
 function updateMaintBadge() {
   const option = $("maintDir").selectedOptions[0];
   const label = option ? option.dataset.label : "";
-  $("maintBadge").textContent = label || "未识别区服";
+  $("maintBadge").textContent = label || t("maint_unknown_region");
   $("maintBadge").className = `badge ${option && option.dataset.key ? "ok" : "fail"}`;
 }
 
@@ -1517,13 +1668,18 @@ function renderMaintDirs() {
   const items = new Map();
   for (const item of state.installs) {
     if (item.installed && item.game) {
-      items.set(item.game, { dir: item.game, key: item.key, base: "", label: item.label });
+      items.set(item.game, {
+        dir: item.game, key: item.key, base: "", label: regionLabel(item.key, item.label),
+      });
     }
   }
   if (state.lastPlan && state.lastPlan.target.dir) {
     const p = state.lastPlan;
     items.set(p.target.dir, {
-      dir: p.target.dir, key: p.target.key, base: p.base.game, label: `目标区 · ${p.target.label}`,
+      dir: p.target.dir,
+      key: p.target.key,
+      base: p.base.game,
+      label: t("maint_target_prefix", { label: regionLabel(p.target.key, p.target.label) }),
     });
   }
   const current = select.value;
@@ -1531,7 +1687,7 @@ function renderMaintDirs() {
   if (!items.size) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "没有可用目录";
+    opt.textContent = t("maint_no_dir");
     select.appendChild(opt);
     updateMaintBadge();
     return;
@@ -1598,8 +1754,8 @@ async function refreshJournals() {
   const select = $("journalList");
   const dir = maintTarget();
   if (!dir) {
-    select.innerHTML = '<option value="">没有可用目录</option>';
-    $("journalHint").textContent = "先选择维护目录。";
+    select.innerHTML = `<option value="">${escapeHtml(t("maint_no_dir"))}</option>`;
+    $("journalHint").textContent = t("journal_no_dir");
     return;
   }
   try {
@@ -1610,7 +1766,7 @@ async function refreshJournals() {
     if (!entries.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "暂无账本";
+      opt.textContent = t("journal_none");
       select.appendChild(opt);
       $("journalHint").textContent = "";
       return;
@@ -1619,11 +1775,16 @@ async function refreshJournals() {
       const opt = document.createElement("option");
       opt.value = item.id;
       const when = new Date(item.time * 1000).toLocaleString();
-      opt.textContent = `${when} · ${item.cmd} · 新建 ${item.created_files} · 备份 ${item.backup_files}`;
+      opt.textContent = t("journal_item", {
+        when,
+        cmd: item.cmd,
+        created: item.created_files,
+        backup: item.backup_files,
+      });
       select.appendChild(opt);
     }
     if (entries.some((x) => x.id === current)) select.value = current;
-    $("journalHint").textContent = `共 ${entries.length} 条账本，可先预览再回滚。`;
+    $("journalHint").textContent = t("journal_count", { count: entries.length });
   } catch (err) {
     $("journalHint").textContent = `读取账本失败：${err.message}`;
   }
@@ -1853,10 +2014,15 @@ $("btnProfileSave").addEventListener("click", saveProfile);
 $("btnProfileApply").addEventListener("click", applyProfile);
 $("btnProfileDelete").addEventListener("click", deleteProfile);
 $("versionBannerClose").addEventListener("click", () => { $("versionBanner").hidden = true; });
+if ($("langSelect")) {
+  $("langSelect").addEventListener("change", () => setLang($("langSelect").value, true));
+}
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("focus", () => { refreshLaunchStatus(); });
 }
 
+state.lang = detectInitialLang();
+applyI18n();
 loadDownloadSettings();
 loadLaunchOptions();
 detect();

@@ -919,6 +919,22 @@ details.fold[open] > summary::before { content: "▾ "; }
 .footer-button { font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer; }
 .footer-button:disabled { cursor: wait; opacity: 0.55; transform: none; }
 
+.lang-select {
+  width: auto;
+  min-height: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.lang-select:hover { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.lang-select option { background: var(--bg); color: var(--text); }
+
 .update-status { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .update-status:empty { display: none; }
 .update-status.available { color: var(--accent); font-weight: 600; }

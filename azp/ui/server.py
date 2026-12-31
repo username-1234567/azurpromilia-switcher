@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import locale
+import os
 import secrets
 import threading
 import webbrowser
@@ -58,6 +60,59 @@ ROUTES = {
 }
 
 
+def _normalize_lang_tag(tag: str) -> str:
+    low = str(tag or "").strip().lower().replace("_", "-")
+    if not low:
+        return ""
+    if low == "ja" or low.startswith("ja-"):
+        return "ja"
+    if any(low.startswith(p) for p in ("zh-tw", "zh-hk", "zh-mo", "zh-hant")):
+        return "zh-TW"
+    if low == "zh" or any(low.startswith(p) for p in ("zh-cn", "zh-sg", "zh-hans")):
+        return "zh-CN"
+    return ""
+
+
+def detect_os_lang() -> str:
+    """检测操作系统界面语言，映射为 zh-CN / zh-TW / ja；未匹配返回空串。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            lcid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+            primary = lcid & 0x3FF
+            if primary == 0x11:  # LANG_JAPANESE
+                return "ja"
+            if lcid in (0x0404, 0x0C04, 0x1404, 0x7C04):  # TW / HK / MO / Hant
+                return "zh-TW"
+            if primary == 0x04:  # LANG_CHINESE
+                return "zh-CN"
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        loc = locale.getlocale()[0] or ""
+        mapped = _normalize_lang_tag(loc)
+        if mapped:
+            return mapped
+    except Exception:  # noqa: BLE001
+        pass
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        mapped = _normalize_lang_tag(os.environ.get(env_key, "").split(".", 1)[0])
+        if mapped:
+            return mapped
+    return ""
+
+
+def detect_request_lang(accept_lang: str = "") -> str:
+    """结合 HTTP Accept-Language 与系统语言推导界面语言。"""
+    for raw in str(accept_lang or "").split(","):
+        part = raw.split(";", 1)[0].strip()
+        mapped = _normalize_lang_tag(part)
+        if mapped:
+            return mapped
+    return detect_os_lang()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"azp-ui/{__version__}"
 
@@ -91,7 +146,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b"forbidden", "text/plain; charset=utf-8")
                 return
             html = (STATIC / "index.html").read_text("utf-8")
-            html = html.replace("__AZP_TOKEN__", TOKEN).replace("__AZP_VERSION__", __version__)
+            sys_lang = detect_os_lang()
+            html = (
+                html.replace("__AZP_TOKEN__", TOKEN)
+                .replace("__AZP_VERSION__", __version__)
+                .replace("__AZP_SYS_LANG__", sys_lang)
+            )
             self._send(200, html.encode("utf-8"),
                        "text/html; charset=utf-8")
             return

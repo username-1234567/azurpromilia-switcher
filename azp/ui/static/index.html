@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="azp-token" content="__AZP_TOKEN__">
   <meta name="azp-version" content="__AZP_VERSION__">
+  <meta name="azp-sys-lang" content="__AZP_SYS_LANG__">
   <meta name="color-scheme" content="dark light">
   <title>azurpromilia-switcher</title>
   <script>
@@ -20,9 +21,13 @@
         if (!btn) return;
         var sync = function () {
           var light = document.documentElement.dataset.theme === "light";
-          btn.title = light ? "切换到深色" : "切换到浅色";
-          btn.setAttribute("aria-label", btn.title);
+          var title = typeof window.azpThemeTitle === "function"
+            ? window.azpThemeTitle(light)
+            : (light ? "切换到深色" : "切换到浅色");
+          btn.title = title;
+          btn.setAttribute("aria-label", title);
         };
+        window.azpSyncThemeToggle = sync;
         sync();
         btn.addEventListener("click", function () {
           var next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -41,21 +46,26 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>azurpromilia-switcher</h1>
-        <p class="sub">《蓝色星原：旅谣》多区服共存：硬链接复用相同文件，只下载差异</p>
+        <p class="sub" data-i18n="sub">《蓝色星原：旅谣》多区服共存：硬链接复用相同文件，只下载差异</p>
       </div>
     </div>
     <div class="topbar-tools">
       <a class="footer-link" href="https://github.com/username-1234567/azurpromilia-switcher"
          target="_blank" rel="noopener">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-        GitHub 主页
+        <span data-i18n="github_home">GitHub 主页</span>
       </a>
-      <button class="footer-link footer-button" id="openDataDir" type="button">数据目录</button>
-      <button class="footer-link footer-button" id="updateCheck" type="button">检查更新</button>
-      <button class="footer-link footer-button" id="feedbackBtn" type="button">反馈问题</button>
+      <button class="footer-link footer-button" id="openDataDir" type="button" data-i18n="open_data_dir">数据目录</button>
+      <button class="footer-link footer-button" id="updateCheck" type="button" data-i18n="update_check">检查更新</button>
+      <button class="footer-link footer-button" id="feedbackBtn" type="button" data-i18n="feedback_btn">反馈问题</button>
       <span class="update-status" id="updateStatus" aria-live="polite"></span>
-      <a class="footer-link" id="updateLink" target="_blank" rel="noopener" hidden>下载新版</a>
-      <span class="badge" id="conn">正在检测…</span>
+      <a class="footer-link" id="updateLink" target="_blank" rel="noopener" hidden data-i18n="update_download">下载新版</a>
+      <span class="badge" id="conn" data-i18n="conn_detecting">正在检测…</span>
+      <select class="lang-select" id="langSelect" data-i18n-aria="lang_aria" aria-label="界面语言">
+        <option value="zh-CN">简体中文</option>
+        <option value="zh-TW">繁體中文</option>
+        <option value="ja">日本語</option>
+      </select>
       <button class="ghost icon small theme-toggle" id="themeToggle" type="button" title="切换到浅色" aria-label="切换到浅色">
         <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
         <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -63,26 +73,26 @@
     </div>
   </header>
 
-  <section class="route" id="route" aria-label="当前路线">
+  <section class="route" id="route" data-i18n-aria="route_aria" aria-label="当前路线">
     <div class="route-node" id="routeSource">
-      <span class="route-role">源区（只读）</span>
-      <strong class="route-name" id="routeSourceName">未选择</strong>
-      <span class="route-path" id="routeSourcePath">选择已安装的客户端</span>
+      <span class="route-role" data-i18n="route_source_role">源区（只读）</span>
+      <strong class="route-name" id="routeSourceName" data-i18n="unselected">未选择</strong>
+      <span class="route-path" id="routeSourcePath" data-i18n="route_source_empty">选择已安装的客户端</span>
     </div>
     <div class="route-line" aria-hidden="true">
       <span class="route-track"></span>
       <svg class="route-arrow" viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
     <div class="route-node is-target" id="routeTarget">
-      <span class="route-role">目标区（写入）</span>
-      <strong class="route-name" id="routeTargetName">未选择</strong>
-      <span class="route-path" id="routeTargetPath">选择目标区后显示目录</span>
+      <span class="route-role" data-i18n="route_target_role">目标区（写入）</span>
+      <strong class="route-name" id="routeTargetName" data-i18n="unselected">未选择</strong>
+      <span class="route-path" id="routeTargetPath" data-i18n="route_target_empty">选择目标区后显示目录</span>
     </div>
   </section>
 
   <div class="version-banner" id="versionBanner" hidden role="status">
     <p id="versionBannerText"></p>
-    <button class="ghost small" id="versionBannerClose" type="button">知道了</button>
+    <button class="ghost small" id="versionBannerClose" type="button" data-i18n="dismiss">知道了</button>
   </div>
 
   <div class="layout">
@@ -91,25 +101,25 @@
         <div class="step-head">
           <span class="step-num" aria-hidden="true">1</span>
           <div class="step-title">
-            <h2>选择源区</h2>
+            <h2 data-i18n="step1_title">选择源区</h2>
           </div>
-          <button class="ghost small" id="refresh">重新检测</button>
+          <button class="ghost small" id="refresh" data-i18n="refresh">重新检测</button>
         </div>
         <div class="cards" id="cards">
           <div class="card skeleton" aria-hidden="true"></div>
           <div class="card skeleton" aria-hidden="true"></div>
         </div>
         <details class="fold launcher-details">
-          <summary>启动器装在其他位置？</summary>
+          <summary data-i18n="launcher_elsewhere">启动器装在其他位置？</summary>
           <div class="launcher-form">
             <label class="field">
-              <span>启动器路径</span>
+              <span data-i18n="launcher_path">启动器路径</span>
               <div class="input-row">
-                <input id="launcherPath" placeholder="启动器 exe 或安装目录" spellcheck="false">
-                <button class="ghost" id="pickLauncher" type="button">浏览…</button>
+                <input id="launcherPath" data-i18n-placeholder="launcher_path_ph" placeholder="启动器 exe 或安装目录" spellcheck="false">
+                <button class="ghost" id="pickLauncher" type="button" data-i18n="browse">浏览…</button>
               </div>
             </label>
-            <button class="ghost" id="addLauncher" type="button">添加启动器</button>
+            <button class="ghost" id="addLauncher" type="button" data-i18n="add_launcher">添加启动器</button>
           </div>
         </details>
       </section>
@@ -118,33 +128,33 @@
         <div class="step-head">
           <span class="step-num" aria-hidden="true">2</span>
           <div class="step-title">
-            <h2>选择目标区与目录</h2>
+            <h2 data-i18n="step2_title">选择目标区与目录</h2>
           </div>
         </div>
         <div class="target-form">
           <label class="field">
-            <span>目标区</span>
+            <span data-i18n="target_region">目标区</span>
             <select id="target"></select>
           </label>
           <label class="field">
-            <span>目标目录</span>
+            <span data-i18n="target_dir">目标目录</span>
             <div class="input-row">
-              <input id="targetDir" placeholder="留空使用默认目录" spellcheck="false">
-              <button class="ghost" id="pickTargetDir" type="button">浏览…</button>
+              <input id="targetDir" data-i18n-placeholder="target_dir_ph" placeholder="留空使用默认目录" spellcheck="false">
+              <button class="ghost" id="pickTargetDir" type="button" data-i18n="browse">浏览…</button>
             </div>
           </label>
-          <button class="primary" id="calc">计算计划</button>
+          <button class="primary" id="calc" data-i18n="calc_plan">计算计划</button>
         </div>
         <p class="hint" id="targetHint"></p>
         <details class="fold download-settings" id="downloadSettings">
-          <summary>下载设置</summary>
+          <summary data-i18n="dl_settings">下载设置</summary>
           <div class="download-form">
             <label class="field">
-              <span>并发数（1–64）</span>
+              <span data-i18n="dl_workers">并发数（1–64）</span>
               <input id="workers" type="number" min="1" max="64" step="1" value="16" inputmode="numeric">
             </label>
             <label class="field">
-              <span>限速（MB/s，0 不限速）</span>
+              <span data-i18n="dl_limit">限速（MB/s，0 不限速）</span>
               <input id="limitMbps" type="number" min="0" max="10000" step="0.5" value="0" inputmode="decimal">
             </label>
           </div>
@@ -155,8 +165,8 @@
         <div class="step-head">
           <span class="step-num" aria-hidden="true">3</span>
           <div class="step-title">
-            <h2>核对计划并执行</h2>
-            <p>确认后开始；写入会记入账本，可回滚。</p>
+            <h2 data-i18n="step3_title">核对计划并执行</h2>
+            <p data-i18n="step3_sub">确认后开始；写入会记入账本，可回滚。</p>
           </div>
           <span class="badge" id="planBadge"></span>
         </div>
@@ -164,24 +174,24 @@
         <div class="stats" id="stats"></div>
         <ul class="notes" id="notes"></ul>
         <div class="env-block" id="envPanel" hidden>
-          <h3>环境检查</h3>
+          <h3 data-i18n="env_check">环境检查</h3>
           <ul class="env" id="env"></ul>
         </div>
         <div class="actions plan-actions">
-          <button class="primary large" id="run" disabled>开始执行</button>
+          <button class="primary large" id="run" disabled data-i18n="start_exec">开始执行</button>
         </div>
       </section>
 
       <section class="panel" id="maintPanel">
         <div class="panel-head">
           <div class="step-title">
-            <h2>维护</h2>
+            <h2 data-i18n="maint_title">维护</h2>
           </div>
-          <span class="badge" id="maintBadge">未选择目录</span>
+          <span class="badge" id="maintBadge" data-i18n="maint_unselected">未选择目录</span>
         </div>
 
         <label class="field">
-          <span>维护目录</span>
+          <span data-i18n="maint_dir">维护目录</span>
           <select id="maintDir"></select>
         </label>
         <p class="hint" id="maintHint"></p>
@@ -189,72 +199,72 @@
         <div class="tool-groups">
           <div class="tool-group tool-group-wide tool-group-inline">
             <div class="tool-group-head">
-              <h3>游戏更新</h3>
+              <h3 data-i18n="grp_game_update">游戏更新</h3>
             </div>
             <div class="tool-row">
-              <button class="ghost" id="btnGameUpdatePreview" title="拉取最新官方启动器清单，预览需要更新和可硬链接去重的文件，不改动磁盘">预览更新</button>
-              <button class="primary" id="btnGameUpdate" title="按最新官方启动器清单原地更新旧文件，并与同盘其他已装区共享硬链接（不触碰热更新）">游戏更新到最新版</button>
-            </div>
-          </div>
-
-          <div class="tool-group">
-            <h3>校验与修复</h3>
-            <div class="tool-row">
-              <button class="ghost" id="btnVerify" title="按清单抽样核对 20 个文件">抽检</button>
-              <button class="ghost" id="btnVerifyFull" title="逐个核对清单内所有文件">全量校验</button>
-              <button class="ghost" id="btnRepair" title="仅重新下载校验不符的文件">按清单修复</button>
-              <button class="ghost" id="btnRepairFull" title="重新下载全部与清单不符的文件">全量修复</button>
+              <button class="ghost" id="btnGameUpdatePreview" data-i18n="btn_update_preview" data-i18n-title="btn_update_preview_tip" title="拉取最新官方启动器清单，预览需要更新和可硬链接去重的文件，不改动磁盘">预览更新</button>
+              <button class="primary" id="btnGameUpdate" data-i18n="btn_update_run" data-i18n-title="btn_update_run_tip" title="按最新官方启动器清单原地更新旧文件，并与同盘其他已装区共享硬链接（不触碰热更新）">游戏更新到最新版</button>
             </div>
           </div>
 
           <div class="tool-group">
-            <h3>清单与渠道</h3>
+            <h3 data-i18n="grp_verify_repair">校验与修复</h3>
             <div class="tool-row">
-              <button class="ghost" id="btnManifests" title="重新查询版本并下载源区与目标区清单">重抓清单</button>
-              <button class="ghost" id="btnChannelExtract" title="缓存当前国服渠道配置，供之后切换">提取当前渠道源</button>
+              <button class="ghost" id="btnVerify" data-i18n="btn_verify" data-i18n-title="btn_verify_tip" title="按清单抽样核对 20 个文件">抽检</button>
+              <button class="ghost" id="btnVerifyFull" data-i18n="btn_verify_full" data-i18n-title="btn_verify_full_tip" title="逐个核对清单内所有文件">全量校验</button>
+              <button class="ghost" id="btnRepair" data-i18n="btn_repair" data-i18n-title="btn_repair_tip" title="仅重新下载校验不符的文件">按清单修复</button>
+              <button class="ghost" id="btnRepairFull" data-i18n="btn_repair_full" data-i18n-title="btn_repair_full_tip" title="重新下载全部与清单不符的文件">全量修复</button>
+            </div>
+          </div>
+
+          <div class="tool-group">
+            <h3 data-i18n="grp_manifest_channel">清单与渠道</h3>
+            <div class="tool-row">
+              <button class="ghost" id="btnManifests" data-i18n="btn_manifests" data-i18n-title="btn_manifests_tip" title="重新查询版本并下载源区与目标区清单">重抓清单</button>
+              <button class="ghost" id="btnChannelExtract" data-i18n="btn_channel_extract" data-i18n-title="btn_channel_extract_tip" title="缓存当前国服渠道配置，供之后切换">提取当前渠道源</button>
             </div>
           </div>
 
           <div class="tool-group tool-group-wide">
-            <h3>硬链接</h3>
+            <h3 data-i18n="grp_hardlink">硬链接</h3>
             <div class="tool-row">
-              <button class="ghost" id="btnAudit" title="只读统计各区客户端的硬链接共享与节省空间">硬链接体检</button>
-              <button class="ghost" id="btnDetachPreview" title="预览解除当前目录硬链接需要的新增空间，不改动文件">预览解除硬链接</button>
-              <button class="ghost" id="btnDetach" title="把当前目录的共享硬链接复制为独立副本（大版本用官方启动器更新前使用）">解除硬链接</button>
+              <button class="ghost" id="btnAudit" data-i18n="btn_audit" data-i18n-title="btn_audit_tip" title="只读统计各区客户端的硬链接共享与节省空间">硬链接体检</button>
+              <button class="ghost" id="btnDetachPreview" data-i18n="btn_detach_preview" data-i18n-title="btn_detach_preview_tip" title="预览解除当前目录硬链接需要的新增空间，不改动文件">预览解除硬链接</button>
+              <button class="ghost" id="btnDetach" data-i18n="btn_detach" data-i18n-title="btn_detach_tip" title="把当前目录的共享硬链接复制为独立副本（大版本用官方启动器更新前使用）">解除硬链接</button>
             </div>
             <p class="hint" id="auditHint"></p>
           </div>
 
           <div class="tool-group tool-group-wide">
-            <h3>写入账本</h3>
+            <h3 data-i18n="grp_journal">写入账本</h3>
             <div class="journal-row">
-              <select id="journalList" aria-label="写入账本"></select>
-              <button class="ghost icon" id="btnJournalRefresh" title="刷新账本" aria-label="刷新账本">
+              <select id="journalList" data-i18n-aria="journal_aria" aria-label="写入账本"></select>
+              <button class="ghost icon" id="btnJournalRefresh" data-i18n-title="btn_journal_refresh" data-i18n-aria="btn_journal_refresh" title="刷新账本" aria-label="刷新账本">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
             </div>
             <div class="tool-row">
-              <button class="ghost" id="btnJournalPreview">预览回滚</button>
-              <button class="ghost" id="btnJournalRollback">回滚选中</button>
-              <button class="ghost" id="btnRollback">回滚最近一次</button>
-              <button class="ghost" id="btnJournalClean">清理失效账本</button>
+              <button class="ghost" id="btnJournalPreview" data-i18n="btn_journal_preview">预览回滚</button>
+              <button class="ghost" id="btnJournalRollback" data-i18n="btn_journal_rollback">回滚选中</button>
+              <button class="ghost" id="btnRollback" data-i18n="btn_rollback_latest">回滚最近一次</button>
+              <button class="ghost" id="btnJournalClean" data-i18n="btn_journal_clean">清理失效账本</button>
             </div>
             <p class="hint" id="journalHint"></p>
           </div>
 
           <div class="tool-group tool-group-wide tool-group-inline danger-zone">
             <div class="tool-group-head">
-              <h3>删除客户端</h3>
+              <h3 data-i18n="grp_remove">删除客户端</h3>
             </div>
             <div class="tool-row">
-              <button class="ghost" id="btnRemovePreview">预览删除</button>
-              <button class="danger-ghost" id="btnRemove">删除到回收站</button>
+              <button class="ghost" id="btnRemovePreview" data-i18n="btn_remove_preview">预览删除</button>
+              <button class="danger-ghost" id="btnRemove" data-i18n="btn_remove">删除到回收站</button>
             </div>
           </div>
         </div>
 
         <details class="fold region-details">
-          <summary>区服信息</summary>
+          <summary data-i18n="region_details">区服信息</summary>
           <ul class="env" id="regionList"></ul>
         </details>
       </section>
@@ -263,45 +273,45 @@
     <aside class="side">
       <section class="panel launch-panel" id="launchPanel">
         <div class="panel-head">
-          <h2>启动游戏</h2>
+          <h2 data-i18n="launch_title">启动游戏</h2>
         </div>
         <div class="launch-row">
-          <select id="launchDir" aria-label="选择要启动的客户端"></select>
-          <button class="primary" id="btnLaunchGame" type="button" disabled>启动</button>
-          <button class="danger-ghost" id="btnStopGame" type="button" title="强制结束游戏进程（卡死或后台残留时使用）" hidden>停止</button>
+          <select id="launchDir" data-i18n-aria="launch_dir_aria" aria-label="选择要启动的客户端"></select>
+          <button class="primary" id="btnLaunchGame" type="button" disabled data-i18n="btn_launch">启动</button>
+          <button class="danger-ghost" id="btnStopGame" type="button" data-i18n="btn_stop" data-i18n-title="btn_stop_tip" title="强制结束游戏进程（卡死或后台残留时使用）" hidden>停止</button>
         </div>
         <div class="quick-dirs" id="quickDirs" hidden></div>
         <details class="fold launch-settings" id="launchSettings">
-          <summary>启动参数与配置快照</summary>
+          <summary data-i18n="launch_settings">启动参数与配置快照</summary>
           <div class="launch-opts">
             <label class="feedback-check">
               <input type="checkbox" id="optPopup">
-              <span>无边框窗口（-popupwindow）</span>
+              <span data-i18n="opt_popup">无边框窗口（-popupwindow）</span>
             </label>
             <label class="feedback-check">
               <input type="checkbox" id="optCustomRes">
-              <span>指定分辨率</span>
+              <span data-i18n="opt_custom_res">指定分辨率</span>
             </label>
             <div class="res-row">
-              <input id="optWidth" type="number" min="640" max="7680" step="1" value="1920" aria-label="宽度" disabled>
+              <input id="optWidth" type="number" min="640" max="7680" step="1" value="1920" data-i18n-aria="opt_width_aria" aria-label="宽度" disabled>
               <span>×</span>
-              <input id="optHeight" type="number" min="480" max="4320" step="1" value="1080" aria-label="高度" disabled>
+              <input id="optHeight" type="number" min="480" max="4320" step="1" value="1080" data-i18n-aria="opt_height_aria" aria-label="高度" disabled>
             </div>
             <label class="field">
-              <span>附加参数</span>
-              <input id="optExtraArgs" placeholder="如 -screen-fullscreen 0" spellcheck="false">
+              <span data-i18n="opt_extra_args">附加参数</span>
+              <input id="optExtraArgs" data-i18n-placeholder="opt_extra_args_ph" placeholder="如 -screen-fullscreen 0" spellcheck="false">
             </label>
           </div>
           <div class="profile-box">
-            <span class="profile-title">本地配置快照</span>
+            <span class="profile-title" data-i18n="profile_title">本地配置快照</span>
             <div class="profile-row">
-              <select id="profileList" aria-label="本地配置快照"></select>
-              <button class="ghost small" id="btnProfileApply" type="button">应用</button>
-              <button class="ghost small" id="btnProfileDelete" type="button">删除</button>
+              <select id="profileList" data-i18n-aria="profile_aria" aria-label="本地配置快照"></select>
+              <button class="ghost small" id="btnProfileApply" type="button" data-i18n="btn_profile_apply">应用</button>
+              <button class="ghost small" id="btnProfileDelete" type="button" data-i18n="btn_profile_delete">删除</button>
             </div>
             <div class="profile-row">
-              <input id="profileName" maxlength="48" placeholder="快照名称" spellcheck="false">
-              <button class="ghost small" id="btnProfileSave" type="button">保存当前</button>
+              <input id="profileName" maxlength="48" data-i18n-placeholder="profile_name_ph" placeholder="快照名称" spellcheck="false">
+              <button class="ghost small" id="btnProfileSave" type="button" data-i18n="btn_profile_save">保存当前</button>
             </div>
             <p class="hint" id="profileHint"></p>
           </div>
@@ -310,20 +320,20 @@
 
       <section class="panel activity">
         <div class="panel-head">
-          <h2>任务与日志</h2>
+          <h2 data-i18n="activity_title">任务与日志</h2>
           <div class="panel-actions">
-            <button class="ghost small" id="copyDiag" type="button">复制诊断信息</button>
-            <button class="ghost small" id="clear" type="button">清空日志</button>
+            <button class="ghost small" id="copyDiag" type="button" data-i18n="copy_diag">复制诊断信息</button>
+            <button class="ghost small" id="clear" type="button" data-i18n="clear_log">清空日志</button>
           </div>
         </div>
         <div class="progress" id="progressBox" hidden>
           <div class="bar"><span id="bar"></span></div>
           <div class="progress-foot">
             <p class="job-msg" id="jobMsg"></p>
-            <button class="ghost small" id="cancel" disabled>取消</button>
+            <button class="ghost small" id="cancel" disabled data-i18n="btn_cancel">取消</button>
           </div>
         </div>
-        <p class="job-idle">当前没有运行中的任务</p>
+        <p class="job-idle" data-i18n="job_idle">当前没有运行中的任务</p>
         <pre class="log" id="log" aria-live="polite"></pre>
       </section>
     </aside>
@@ -331,63 +341,64 @@
 
   <dialog class="dialog" id="confirmDlg" aria-labelledby="confirmTitle">
     <form method="dialog">
-      <h3 id="confirmTitle">请确认</h3>
+      <h3 id="confirmTitle" data-i18n="dlg_confirm_title">请确认</h3>
       <p class="dialog-body" id="confirmBody"></p>
       <div class="dialog-actions">
-        <button class="ghost" value="cancel" id="confirmCancel">取消</button>
-        <button class="primary" value="ok" id="confirmOk">继续</button>
+        <button class="ghost" value="cancel" id="confirmCancel" data-i18n="dlg_cancel">取消</button>
+        <button class="primary" value="ok" id="confirmOk" data-i18n="dlg_ok">继续</button>
       </div>
     </form>
   </dialog>
 
   <dialog class="dialog" id="updateDlg" aria-labelledby="updateTitle">
     <form method="dialog">
-      <h3 id="updateTitle">发现新版本</h3>
+      <h3 id="updateTitle" data-i18n="dlg_update_title">发现新版本</h3>
       <p class="dialog-body" id="updateBody"></p>
       <div class="dialog-actions">
-        <button class="ghost" value="skip" id="updateSkip">跳过此版本</button>
-        <button class="ghost" value="later">稍后</button>
-        <button class="primary" value="download" id="updateDownload">下载新版</button>
+        <button class="ghost" value="skip" id="updateSkip" data-i18n="dlg_update_skip">跳过此版本</button>
+        <button class="ghost" value="later" data-i18n="dlg_update_later">稍后</button>
+        <button class="primary" value="download" id="updateDownload" data-i18n="dlg_update_download">下载新版</button>
       </div>
     </form>
   </dialog>
 
   <dialog class="dialog" id="feedbackDlg" aria-labelledby="feedbackTitle">
     <form method="dialog" id="feedbackForm">
-      <h3 id="feedbackTitle">反馈与建议</h3>
-      <p class="dialog-body">提交时会在浏览器打开 GitHub。诊断信息会自动将 Windows 用户名替换为 &lt;USER&gt; 并遮蔽 token。</p>
+      <h3 id="feedbackTitle" data-i18n="dlg_fb_title">反馈与建议</h3>
+      <p class="dialog-body" data-i18n="dlg_fb_desc">提交时会在浏览器打开 GitHub。诊断信息会自动将 Windows 用户名替换为 &lt;USER&gt; 并遮蔽 token。</p>
       <div class="feedback-form">
         <label class="field">
-          <span>类型</span>
+          <span data-i18n="fb_kind">类型</span>
           <select id="fbKind">
-            <option value="bug">报告 Bug</option>
-            <option value="feature">功能建议</option>
-            <option value="discussion">讨论区交流</option>
+            <option value="bug" data-i18n="fb_kind_bug">报告 Bug</option>
+            <option value="feature" data-i18n="fb_kind_feature">功能建议</option>
+            <option value="discussion" data-i18n="fb_kind_discussion">讨论区交流</option>
           </select>
         </label>
         <label class="field" id="fbSummaryRow">
-          <span>标题</span>
-          <input id="fbSummary" maxlength="100" placeholder="一句话描述问题或建议">
+          <span data-i18n="fb_summary">标题</span>
+          <input id="fbSummary" maxlength="100" data-i18n-placeholder="fb_summary_ph" placeholder="一句话描述问题或建议">
         </label>
         <label class="field" id="fbBodyRow">
-          <span>补充说明（可选）</span>
-          <textarea id="fbBody" rows="3" maxlength="2000" placeholder="复现步骤、使用场景或期望效果"></textarea>
+          <span data-i18n="fb_body">补充说明（可选）</span>
+          <textarea id="fbBody" rows="3" maxlength="2000" data-i18n-placeholder="fb_body_ph" placeholder="复现步骤、使用场景或期望效果"></textarea>
         </label>
         <label class="feedback-check" id="fbDiagRow">
           <input type="checkbox" id="fbIncludeDiag" checked>
-          <span>附带脱敏诊断信息（过长时复制到剪贴板）</span>
+          <span data-i18n="fb_include_diag">附带脱敏诊断信息（过长时复制到剪贴板）</span>
         </label>
       </div>
       <div class="dialog-actions">
-        <button class="ghost" type="button" id="fbExport">导出诊断文件</button>
-        <button class="ghost" value="cancel">关闭</button>
-        <button class="primary" type="button" id="fbSubmit">提交到 GitHub</button>
+        <button class="ghost" type="button" id="fbExport" data-i18n="fb_export">导出诊断文件</button>
+        <button class="ghost" value="cancel" data-i18n="dlg_close">关闭</button>
+        <button class="primary" type="button" id="fbSubmit" data-i18n="fb_submit">提交到 GitHub</button>
       </div>
     </form>
   </dialog>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
+  <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

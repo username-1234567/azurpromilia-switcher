@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from azp import cli, detect, hardlinks, profiles
-from azp.ui import backend, channels_swap, jobs
+from azp.ui import backend, channels_swap, jobs, server
 
 
 def _make_cn_client(root: Path, *, cfg: bytes, has_bl: bool, cef: bytes = b"CEF-V1", sdk_tag: bytes = b"SDK") -> None:
@@ -335,6 +335,21 @@ class ProfilesTest(unittest.TestCase):
             with mock.patch("azp.preflight.running_games", return_value=["AzurPromilia.exe"]):
                 with self.assertRaisesRegex(RuntimeError, "正在运行"):
                     profiles.apply_profile("cn", "account_1", pdir)
+
+
+class ServerI18nTest(unittest.TestCase):
+    def test_normalize_and_detect_lang(self):
+        self.assertEqual(server._normalize_lang_tag("ja-JP"), "ja")
+        self.assertEqual(server._normalize_lang_tag("zh_TW"), "zh-TW")
+        self.assertEqual(server._normalize_lang_tag("zh-Hant-HK"), "zh-TW")
+        self.assertEqual(server._normalize_lang_tag("zh-CN"), "zh-CN")
+        self.assertEqual(server._normalize_lang_tag("en-US"), "")
+
+        self.assertEqual(server.detect_request_lang("en-US,en;q=0.9,ja;q=0.8"), "ja")
+        self.assertEqual(server.detect_request_lang("zh-HK,zh;q=0.9"), "zh-TW")
+
+        with mock.patch.object(server, "detect_os_lang", return_value="zh-TW"):
+            self.assertEqual(server.detect_request_lang("en-US,en;q=0.9"), "zh-TW")
 
 
 if __name__ == "__main__":

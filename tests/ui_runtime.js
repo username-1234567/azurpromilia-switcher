@@ -6,7 +6,9 @@ function makeElement() {
   return {
     disabled: false, hidden: true, textContent: "", innerHTML: "", value: "",
     style: {}, dataset: {}, selectedOptions: [], scrollHeight: 0, options: [],
-    classList: { add() {} }, addEventListener() {},
+    classList: { add() {} }, addEventListener() {}, setAttribute() {},
+    querySelector: () => makeElement(),
+    querySelectorAll: () => [],
     appendChild(child) {
       this.options.push(child);
       if (!this.value) this.value = child.value || "";
@@ -85,6 +87,7 @@ const fetch = (path, options) => {
 };
 const context = { document, console, fetch, URLSearchParams, confirm: () => true, setTimeout: () => {}, clearTimeout: () => {} };
 vm.createContext(context);
+vm.runInContext(fs.readFileSync("azp/ui/static/i18n.js", "utf8"), context);
 vm.runInContext(fs.readFileSync("azp/ui/static/app.js", "utf8"), context);
 
 async function main() {
@@ -461,6 +464,30 @@ async function main() {
   assert.ok(profileRequests.some((r) => r.path === "/api/profile-apply" && r.body.name === "main_acc"));
   await context.deleteProfile();
   assert.ok(profileRequests.some((r) => r.path === "/api/profile-delete" && r.body.name === "main_acc"));
+
+  // 系统/浏览器多语言自动识别与切换（zh-CN / zh-TW / ja）
+  const i18n = context.AZP_I18N;
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["ja-JP", "en-US"], sysLang: "zh-CN" }), "ja");
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["zh-HK"], sysLang: "zh-CN" }), "zh-TW");
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["en-US"], sysLang: "ja" }), "ja");
+  assert.strictEqual(i18n.detectLang({ browserLangs: ["en-US"], sysLang: "zh-TW" }), "zh-TW");
+  assert.strictEqual(i18n.detectLang({ urlLang: "ja", savedLang: "zh-TW", browserLang: "zh-CN" }), "ja");
+  assert.strictEqual(i18n.detectLang({ savedLang: "zh-TW", browserLang: "ja-JP" }), "zh-TW");
+  assert.strictEqual(i18n.detectLang({ browserLang: "en-US", sysLang: "" }), "zh-CN");
+
+  context.setLang("ja", true);
+  assert.strictEqual(storeMap.get("azp-lang"), "ja");
+  assert.strictEqual(elements.langSelect.value, "ja");
+  assert.strictEqual(context.regionLabel("jp", "日服"), "日本版");
+  assert.strictEqual(elements.btnLaunchGame.textContent, "起動");
+  context.renderVersionChanges([{ key: "jp", label: "日服", from: "1.0", to: "1.1" }]);
+  assert.match(elements.versionBannerText.textContent, /バージョン更新を検出.*日本版 1\.0 → 1\.1/);
+
+  context.setLang("zh-TW", true);
+  assert.strictEqual(storeMap.get("azp-lang"), "zh-TW");
+  assert.strictEqual(context.regionLabel("cn", "国服"), "國服");
+  assert.strictEqual(elements.btnLaunchGame.textContent, "啟動");
+  context.setLang("zh-CN", false);
 
   console.log("UI runtime OK");
 }
