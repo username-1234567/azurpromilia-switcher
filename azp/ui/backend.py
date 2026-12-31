@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .. import __version__, channels, detect, fetch, journal, manifest, paths, plan, preflight, regions, yostar
+from .. import __version__, channels, detect, fetch, journal, manifest, paths, plan, preflight, profiles, regions, yostar
 from ..api import Api
 from . import channels_swap, plans
 
@@ -178,6 +180,119 @@ def add_launcher(payload: dict) -> dict:
     return {"root": str(install.root), "launcher": str(install.launcher_exe)}
 
 
+def _read_local_version(game_dir: Path, kind: str) -> str:
+    """仅从启动器索引文件读取当前本地版本，不扫描游戏目录。"""
+    if kind == "yostar":
+        fp = game_dir / "manifest.json"
+        if fp.is_file():
+            try:
+                doc = json.loads(fp.read_text("utf-8"))
+                return str(doc.get("version") or "")
+            except (OSError, ValueError):
+                return ""
+        return ""
+    fp = game_dir / "_index" / "version"
+    if fp.is_file():
+        try:
+            doc = json.loads(fp.read_text("utf-8"))
+            return str(doc.get("version") or "")
+        except (OSError, ValueError):
+            return ""
+    return ""
+
+
+def _quick_dirs_for(game_dir: Path) -> list[dict]:
+    """返回客户端常用目录（游戏根目录 + 解析 _index/paths 中的截图与日志目录）。"""
+    items: list[dict] = [
+        {"id": "game", "label": "游戏目录", "path": str(game_dir), "exists": game_dir.is_dir()},
+    ]
+    paths_file = game_dir / "_index" / "paths"
+    if not paths_file.is_file():
+        return items
+    try:
+        raw = json.loads(paths_file.read_text("utf-8"))
+    except (OSError, ValueError):
+        return items
+    if not isinstance(raw, dict):
+        return items
+
+    user_home = str(Path.home())
+    local_app = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+    temp_dir = tempfile.gettempdir()
+
+    def _expand(template: str) -> str:
+        out = (
+            template.replace("{user}", user_home)
+            .replace("{local_appdata}", local_app)
+            .replace("{temp}", temp_dir)
+            .replace("{game}", str(game_dir))
+        )
+        return os.path.normpath(out)
+
+    for key, label in (("screenshot", "截图"), ("gameLog", "日志"), ("crashLog", "崩溃日志")):
+        entries = raw.get(key)
+        if not isinstance(entries, list) or not entries:
+            continue
+        first = entries[0]
+        if not isinstance(first, dict) or not first.get("path"):
+            continue
+        resolved = _expand(str(first["path"]))
+        if not resolved:
+            continue
+        items.append({
+            "id": key,
+            "label": label,
+            "path": resolved,
+            "exists": Path(resolved).is_dir(),
+        })
+    return items
+
+
+def _check_version_changes(rows: list[dict], out: Path) -> list[dict]:
+    """对比上次记录的本地版本，返回发生变化（如官方启动器更新过）的区服列表。"""
+    ver_file = out / "versions.json"
+    prev: dict[str, str] = {}
+    try:
+        loaded = json.loads(ver_file.read_text("utf-8"))
+        if isinstance(loaded, dict):
+            prev = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+    except (OSError, ValueError):
+        prev = {}
+
+    updated = dict(prev)
+    changes: list[dict] = []
+    for row in rows:
+        if not row.get("installed") or not row.get("game"):
+            continue
+        ver = str(row.get("local_version") or "").strip()
+        if not ver:
+            continue
+        try:
+            key = os.path.normcase(os.path.normpath(str(Path(row["game"]).resolve())))
+        except OSError:
+            continue
+        old = prev.get(key, "")
+        if old and old != ver:
+            changes.append({
+                "key": row.get("key") or "",
+                "label": row.get("label") or "",
+                "game": row["game"],
+                "from": old,
+                "to": ver,
+            })
+        updated[key] = ver
+
+    if updated != prev:
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            tmp = ver_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), "utf-8")
+            tmp.replace(ver_file)
+        except OSError:
+            pass
+    return changes
+
+
 def detect_all(payload: dict | None = None) -> dict:
     rows = _install_rows()
     installers = find_installers()
@@ -197,6 +312,13 @@ def detect_all(payload: dict | None = None) -> dict:
         group = _group(row["key"])
         row["installer"] = installers.get(row["key"]) or installers.get(group) or ""
         row["variants"] = _variants_for(row["key"])
+        if row.get("installed") and row.get("game"):
+            gdir = Path(row["game"])
+            row["local_version"] = _read_local_version(gdir, str(row.get("kind") or ""))
+            row["quick_dirs"] = _quick_dirs_for(gdir)
+        else:
+            row["local_version"] = ""
+            row["quick_dirs"] = []
         return row
 
     for row in rows:
@@ -213,6 +335,7 @@ def detect_all(payload: dict | None = None) -> dict:
             }))
     out = Path((payload or {}).get("out") or paths.default_data_dir())
     legacy = paths.find_legacy_out(out)
+    version_changes = _check_version_changes(rows, out)
     return {
         "version": __version__,
         "user_home": str(Path.home()),
@@ -221,6 +344,7 @@ def detect_all(payload: dict | None = None) -> dict:
         "installs": rows,
         "defaults": defaults,
         "installers": installers,
+        "version_changes": version_changes,
     }
 
 
@@ -710,6 +834,41 @@ def _spawn_detached(exe: Path, args: list[str], cwd: Path) -> tuple[int, subproc
         raise
 
 
+def parse_launch_options(raw: object) -> list[str]:
+    """解析并校验 Unity 启动参数（无边框、分辨率、自定义附加参数）。"""
+    if not isinstance(raw, dict):
+        return []
+    extra: list[str] = []
+    if raw.get("popupwindow"):
+        extra.append("-popupwindow")
+    if raw.get("custom_resolution"):
+        try:
+            width = int(raw.get("width") or 0)
+            height = int(raw.get("height") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("自定义分辨率必须是整数") from None
+        if not (640 <= width <= 7680 and 480 <= height <= 4320):
+            raise ValueError("分辨率需在 640×480 到 7680×4320 之间")
+        extra.extend(["-screen-width", str(width), "-screen-height", str(height)])
+    raw_extra = str(raw.get("extra_args") or "").strip()
+    if raw_extra:
+        if any(ch in raw_extra for ch in ("\r", "\n", "\x00")):
+            raise ValueError("附加参数不能包含换行或控制字符")
+        try:
+            tokens = shlex.split(raw_extra, posix=False)
+        except ValueError as exc:
+            raise ValueError(f"附加参数引号不匹配：{exc}") from None
+        if len(tokens) > 12:
+            raise ValueError("附加参数最多 12 项")
+        for tok in tokens:
+            cleaned = tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] == '"' else tok
+            if len(cleaned) > 128:
+                raise ValueError("单项附加参数不能超过 128 个字符")
+            if cleaned:
+                extra.append(cleaned)
+    return extra
+
+
 def launch_game(payload: dict) -> dict:
     """免启动器直接启动已安装的游戏客户端（仅拉起官方 exe 与参数，不注入进程）。"""
     global _LAUNCHED_PROC, _LAUNCHED_NAME, _LAUNCH_COOLDOWN_UNTIL
@@ -742,6 +901,10 @@ def launch_game(payload: dict) -> dict:
 
         out = Path(payload.get("out") or paths.default_data_dir())
         exe, args = _resolve_launch_command(matched, target, out)
+        for opt in parse_launch_options(payload.get("launch_options")):
+            if opt == "-popupwindow" and "-popupwindow" in args:
+                continue
+            args.append(opt)
         pid, proc = _spawn_detached(exe, args, target)
         _LAUNCHED_PROC = proc
         _LAUNCHED_NAME = exe.name
@@ -759,19 +922,79 @@ def launch_game(payload: dict) -> dict:
 
 
 def channel_info(payload: dict) -> dict:
-    """当前客户端的渠道（官服 / B 服）与已有渠道源。"""
+    """当前客户端的渠道（官服 / B 服）、一致性校验结果与已有渠道源。"""
     raw = str(payload.get("target") or "").strip()
     if not raw:
         raise ValueError("没有指定目录")
     root = Path(raw)
-    current = channels_swap.current(root)
     source_dir = Path(payload["out"]) / "cn_sources" if payload.get("out") else channels_swap.SOURCE_DIR
+    info = channels_swap.inspect(root, source_dir=source_dir)
+    current = info["current"]
     return {
         "target": raw,
         "current": current,
         "current_label": channels_swap.LABELS.get(current or "", ""),
+        "consistent": info["consistent"],
+        "mismatch": info["mismatch"],
         "sources": channels_swap.sources(source_dir),
         "labels": channels_swap.LABELS,
+    }
+
+
+def _profiles_dir(payload: dict | None) -> Path:
+    out = Path((payload or {}).get("out") or paths.default_data_dir())
+    return out / "profiles"
+
+
+def profiles_list(payload: dict) -> dict:
+    region = profiles.normalize_region(str(payload.get("region") or "cn"))
+    items = profiles.list_profiles(region, _profiles_dir(payload))
+    return {
+        "region": region,
+        "reg_key": profiles.reg_key_for(region),
+        "profiles": items,
+    }
+
+
+def profile_save(payload: dict) -> dict:
+    region = profiles.normalize_region(str(payload.get("region") or "cn"))
+    name = str(payload.get("name") or "").strip()
+    pdir = _profiles_dir(payload)
+    saved = profiles.save_profile(region, name, pdir)
+    return {
+        "region": region,
+        "name": saved.stem,
+        "profiles": profiles.list_profiles(region, pdir),
+    }
+
+
+def profile_apply(payload: dict) -> dict:
+    from . import jobs
+
+    if jobs.is_running():
+        raise ValueError("当前有任务正在运行，请等待完成后再切换配置快照")
+    running = _active_game_names()
+    if running:
+        raise ValueError(f"检测到游戏正在运行（{', '.join(running)}），请先停止游戏后再切换配置快照")
+    region = profiles.normalize_region(str(payload.get("region") or "cn"))
+    name = str(payload.get("name") or "").strip()
+    pdir = _profiles_dir(payload)
+    applied = profiles.apply_profile(region, name, pdir)
+    return {
+        "region": region,
+        "name": applied.stem,
+    }
+
+
+def profile_delete(payload: dict) -> dict:
+    region = profiles.normalize_region(str(payload.get("region") or "cn"))
+    name = str(payload.get("name") or "").strip()
+    pdir = _profiles_dir(payload)
+    profiles.delete_profile(region, name, pdir)
+    return {
+        "region": region,
+        "name": name,
+        "profiles": profiles.list_profiles(region, pdir),
     }
 
 def regions_info(payload: dict | None = None) -> dict:

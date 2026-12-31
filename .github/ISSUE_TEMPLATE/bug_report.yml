@@ -6,66 +6,23 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！提交前请先使用界面右侧「复制诊断信息」按钮收集基础环境与日志（该按钮会自动将路径中的 Windows 用户名替换为 `<USER>`）。请勿上传账号凭据、Cookie 或客户端游戏资源。
+        感谢反馈！提交前请先使用界面「复制诊断信息」按钮收集基础环境与日志（该按钮会自动将路径中的 Windows 用户名替换为 `<USER>`）。请勿上传账号凭据、Cookie、密钥或本地配置快照。
 
   - type: input
     id: version
     attributes:
-      label: 工具版本号
-      description: 请运行 `azp.exe --version` 或 `python -m azp --version`，或查看诊断报告中的版本号。
-      placeholder: 例如：azp 0.3.2
-    validations:
-      required: true
-
-  - type: dropdown
-    id: source_region
-    attributes:
-      label: 源区
-      description: 作为只读来源的已安装客户端区服
-      options:
-        - 国服官服 (cn)
-        - 哔哩哔哩服 (bili)
-        - 台服 (global)
-        - 日服 Yostar (jp)
-        - 其他 / 不涉及
-    validations:
-      required: true
-
-  - type: dropdown
-    id: target_region
-    attributes:
-      label: 目标区
-      description: 要安装、切换或维护的目标客户端区服
-      options:
-        - 国服官服 (cn)
-        - 哔哩哔哩服 (bili)
-        - 台服 (global)
-        - 日服 Yostar (jp)
-        - 其他 / 不涉及
-    validations:
-      required: true
-
-  - type: dropdown
-    id: filesystem
-    attributes:
-      label: 源区与目标区是否同盘且为 NTFS / ReFS？
-      description: 硬链接要求源区和目标区位于同一 NTFS 或 ReFS 分区
-      options:
-        - 是（同盘 NTFS / ReFS）
-        - 否（不同分区或 exFAT / FAT32）
-        - 不确定
+      label: 工具版本
+      description: 可运行 `azp.exe --version` 或查看诊断报告中的版本号。
+      placeholder: 例如：azp 0.4.0
     validations:
       required: true
 
   - type: textarea
     id: steps
     attributes:
-      label: 问题现象与复现步骤
-      description: 简述你执行了什么操作、期望结果和实际表现。
-      placeholder: |
-        1. 启动 azp.exe 并选择源区/目标区
-        2. 点击「计算计划」或「开始执行」
-        3. 出现的问题是……
+      label: 问题描述
+      description: 简述发生了什么、在什么操作后出现。
+      placeholder: 例如：选择日服计算计划时报错……
     validations:
       required: true
 
@@ -73,7 +30,7 @@ body:
     id: logs
     attributes:
       label: 报错日志 / 诊断信息
-      description: 建议直接粘贴 GUI「复制诊断信息」按钮生成的脱敏文本，或命令行完整报错输出。
+      description: 建议直接粘贴 GUI「复制诊断信息」生成的脱敏文本，或命令行完整报错输出。
       render: text
     validations:
       required: true

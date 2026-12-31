@@ -16,6 +16,7 @@ from . import (
     export,
     fetch,
     game_update,
+    hardlinks,
     hashes,
     indexfile,
     journal,
@@ -975,6 +976,47 @@ def cmd_verify(args) -> int:
     return 0 if _verify_dir(data, root, args.sample, paths.default_data_dir() / "cache" / "crc64.json") else 2
 
 
+def cmd_audit(args) -> int:
+    roots: list[Path] = [Path(d) for d in (args.dir or [])]
+    if not roots:
+        for inst in detect.find_installs():
+            roots.extend(inst.game_dirs)
+    if not roots:
+        print("没有找到已安装的客户端目录，可用 --dir 手动指定。")
+        return 1
+    res = hardlinks.audit(roots)
+    for item in res.dirs:
+        print(
+            f"  {item.path}\n"
+            f"    文件 {item.total_files:,} 个，硬链接 {item.linked_files:,} 个，"
+            f"逻辑 {fmt_gib(item.logical_bytes)}（共享 {fmt_gib(item.shared_bytes)}）"
+        )
+    print(
+        f"总计：{res.total_files:,} 个文件，硬链接 {res.linked_files:,} 个，"
+        f"逻辑 {fmt_gib(res.logical_bytes)}，实际物理 {fmt_gib(res.physical_bytes)}，"
+        f"已节省 {fmt_gib(res.saved_bytes)}"
+    )
+    return 0
+
+
+def cmd_detach(args) -> int:
+    target = Path(args.target)
+    if args.dry_run:
+        res = hardlinks.detach(target, dry=True)
+        return 0 if res.enough_space else 1
+    preview = hardlinks.detach(target, dry=True)
+    if not preview.enough_space:
+        return 1
+    if preview.linked_files == 0:
+        print("没有需要解除的硬链接文件。")
+        return 0
+    if not args.yes and not hardlinks.confirm_detach(target):
+        print("已取消。")
+        return 1
+    res = hardlinks.detach(target, dry=False)
+    return 2 if res.failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="azp", description="蓝色星原 国服/台服/日服客户端切换工具")
     p.add_argument("--version", action="version", version=f"azp {__version__}")
@@ -1122,6 +1164,16 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--workers", type=int, default=16)
     rp.add_argument("--dry-run", action="store_true")
     rp.set_defaults(func=cmd_repair)
+
+    au = sub.add_parser("audit", help="只读统计各区客户端硬链接共享与节省空间")
+    au.add_argument("--dir", action="append", help="指定要统计的客户端目录，可重复（默认自动检测全部）")
+    au.set_defaults(func=cmd_audit)
+
+    dt = sub.add_parser("detach", help="将指定客户端的硬链接复制为独立副本（先检查可用空间）")
+    dt.add_argument("--target", required=True, help="要解除硬链接的客户端目录")
+    dt.add_argument("--dry-run", action="store_true", help="仅预览文件数与空间需求，不改动文件")
+    dt.add_argument("--yes", action="store_true", help="跳过确认")
+    dt.set_defaults(func=cmd_detach)
     return p
 
 

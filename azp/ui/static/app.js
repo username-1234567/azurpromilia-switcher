@@ -68,6 +68,7 @@ const UPDATE_SKIP_KEY = "azp-skip-update";
 const MIGRATE_SKIP_KEY = "azp-skip-migrate";
 const WORKERS_KEY = "azp-workers";
 const LIMIT_MBPS_KEY = "azp-limit-mbps";
+const LAUNCH_OPTS_KEY = "azp-launch-options";
 
 function storage() {
   try {
@@ -75,6 +76,70 @@ function storage() {
   } catch (err) {
     return null;
   }
+}
+
+function loadLaunchOptions() {
+  const store = storage();
+  if (!store) return;
+  try {
+    const raw = store.getItem(LAUNCH_OPTS_KEY);
+    if (!raw) return;
+    const opts = JSON.parse(raw);
+    if (!opts || typeof opts !== "object") return;
+    if ($("optPopup")) $("optPopup").checked = Boolean(opts.popupwindow);
+    if ($("optCustomRes")) $("optCustomRes").checked = Boolean(opts.custom_resolution);
+    if ($("optWidth") && opts.width) $("optWidth").value = String(opts.width);
+    if ($("optHeight") && opts.height) $("optHeight").value = String(opts.height);
+    if ($("optExtraArgs") && typeof opts.extra_args === "string") $("optExtraArgs").value = opts.extra_args;
+  } catch (err) {
+  }
+  syncResInputs();
+}
+
+function syncResInputs() {
+  const enabled = Boolean($("optCustomRes") && $("optCustomRes").checked);
+  if ($("optWidth")) $("optWidth").disabled = !enabled;
+  if ($("optHeight")) $("optHeight").disabled = !enabled;
+}
+
+function saveLaunchOptions() {
+  syncResInputs();
+  const store = storage();
+  if (!store) return;
+  const payload = {
+    popupwindow: Boolean($("optPopup") && $("optPopup").checked),
+    custom_resolution: Boolean($("optCustomRes") && $("optCustomRes").checked),
+    width: Number(($("optWidth") && $("optWidth").value) || 1920),
+    height: Number(($("optHeight") && $("optHeight").value) || 1080),
+    extra_args: String(($("optExtraArgs") && $("optExtraArgs").value) || "").trim(),
+  };
+  try {
+    store.setItem(LAUNCH_OPTS_KEY, JSON.stringify(payload));
+  } catch (err) {
+  }
+}
+
+function readLaunchOptions() {
+  const popup = Boolean($("optPopup") && $("optPopup").checked);
+  const customRes = Boolean($("optCustomRes") && $("optCustomRes").checked);
+  const extra = String(($("optExtraArgs") && $("optExtraArgs").value) || "").trim();
+  if (!popup && !customRes && !extra) return null;
+  const opts = {
+    popupwindow: popup,
+    custom_resolution: customRes,
+    extra_args: extra,
+  };
+  if (customRes) {
+    const width = Number(($("optWidth") && $("optWidth").value) || 0);
+    const height = Number(($("optHeight") && $("optHeight").value) || 0);
+    if (!Number.isInteger(width) || !Number.isInteger(height)
+        || width < 640 || width > 7680 || height < 480 || height > 4320) {
+      throw new Error("分辨率需在 640×480 到 7680×4320 之间的整数");
+    }
+    opts.width = width;
+    opts.height = height;
+  }
+  return opts;
 }
 
 function loadDownloadSettings() {
@@ -205,25 +270,6 @@ function buildDiagnosticReport() {
 const REPO_URL = "https://github.com/username-1234567/azurpromilia-switcher";
 const MAX_FEEDBACK_URL_LEN = 5500;
 
-function regionOptionLabel(key) {
-  const map = {
-    cn: "国服官服 (cn)",
-    bili: "哔哩哔哩服 (bili)",
-    global: "台服 (global)",
-    jp: "日服 Yostar (jp)",
-  };
-  return map[key] || "其他 / 不涉及";
-}
-
-function filesystemOptionLabel() {
-  const envItems = state.lastPlan && Array.isArray(state.lastPlan.env) ? state.lastPlan.env : [];
-  const volItem = envItems.find((item) => /同卷|文件系统|硬链接/.test(String(item.name || "")));
-  if (!volItem) return "不确定";
-  if (volItem.status === "ok") return "是（同盘 NTFS / ReFS）";
-  if (volItem.status === "fail") return "否（不同分区或 exFAT / FAT32）";
-  return "不确定";
-}
-
 function buildFeedbackUrl(opts = {}) {
   const kind = opts.kind || "bug";
   if (kind === "discussion") {
@@ -240,7 +286,7 @@ function buildFeedbackUrl(opts = {}) {
       params.set("title", `[Feature] ${summary}`);
       params.set("summary", summary);
     }
-    if (body) params.set("scenario", body);
+    if (body) params.set("extra", body);
     return {
       url: `${REPO_URL}/issues/new?${params.toString()}`,
       diagCopiedNeeded: false,
@@ -254,9 +300,6 @@ function buildFeedbackUrl(opts = {}) {
     params.set("template", "bug_report.yml");
     if (summary) params.set("title", `[Bug] ${summary}`);
     if (state.version) params.set("version", `azp ${state.version}`);
-    params.set("source_region", regionOptionLabel(state.base));
-    params.set("target_region", regionOptionLabel(state.target));
-    params.set("filesystem", filesystemOptionLabel());
     if (body) params.set("steps", body);
     if (logsText) params.set("logs", logsText);
     return `${REPO_URL}/issues/new?${params.toString()}`;
@@ -557,6 +600,9 @@ function renderCards() {
       channelHint = `<p class="hint">当前：${escapeHtml(state.channel.current_label || "未知")}`
         + ` · 官服源 ${src.official ? "就绪" : "缺失"}`
         + ` · B 服源 ${src.bilibili ? "就绪" : "缺失"}</p>`;
+      if (state.channel.consistent === false && state.channel.mismatch) {
+        channelHint += `<p class="hint warn-text">${escapeHtml(state.channel.mismatch)}</p>`;
+      }
     }
     card.innerHTML = `
       <div class="card-head">
@@ -616,7 +662,7 @@ async function switchChannel(to) {
     log("未识别到当前渠道，无法切换。");
     return;
   }
-  if (info.current === to) return;
+  if (info.current === to && info.consistent !== false) return;
   const labels = info.labels || {};
   if (!info.sources || !info.sources[to]) {
     if (to === "bilibili") {
@@ -630,9 +676,12 @@ async function switchChannel(to) {
     }
     return;
   }
-  const text = `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
-    + "会替换客户端里的渠道配置与登录组件，切换前会自动备份当前渠道文件，请先关闭游戏。";
-  runMaint("channel-switch", "切换渠道", text, { from: info.current, to });
+  const repairing = info.consistent === false;
+  const text = repairing
+    ? `当前渠道文件不一致，将重新写入${labels[to] || to}渠道配置与登录组件并备份现状。`
+    : `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
+      + "会替换客户端里的渠道配置与登录组件，切换前自动刷新当前渠道源并备份原文件，请先关闭游戏。";
+  runMaint("channel-switch", repairing ? "修复渠道" : "切换渠道", text, { from: info.current, to });
 }
 
 function renderTargets() {
@@ -717,6 +766,7 @@ async function detect() {
     $("conn").textContent = `已找到 ${launchers.length} 个启动器`;
     $("conn").className = "badge ok";
     log(`检测完成：${launchers.map((x) => x.label).join("、") || "无"}`);
+    renderVersionChanges(data.version_changes || []);
     if (data.legacy_out) {
       promptLegacyMigration(data.legacy_out, data.data_dir || "");
     }
@@ -995,7 +1045,8 @@ async function pollJob() {
     $("cancel").disabled = true;
     ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
      "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
-     "btnJournalClean", "btnManifests", "btnChannelExtract"]
+     "btnJournalClean", "btnManifests", "btnChannelExtract",
+     "btnAudit", "btnDetachPreview", "btnDetach"]
       .forEach((id) => { $(id).disabled = false; });
     syncLaunchState();
     if (state.jobKind === "maint") {
@@ -1050,6 +1101,18 @@ async function pollJob() {
       } else if (state.jobKind === "maint" && s.result && s.result.manifests) {
         $("maintHint").textContent = "清单已重抓，建议重新计算计划。";
         log("清单已重抓，建议重新计算计划。");
+      } else if (state.jobKind === "maint" && s.result && s.result.audit) {
+        const a = s.result.audit;
+        const summary = `已节省 ${gib(a.saved_bytes)} · 逻辑 ${gib(a.logical_bytes)} / 物理 ${gib(a.physical_bytes)} · 硬链接 ${Number(a.linked_files || 0).toLocaleString()} / ${Number(a.total_files || 0).toLocaleString()}`;
+        $("auditHint").textContent = summary;
+        log(`硬链接体检：${summary}`);
+      } else if (state.jobKind === "maint" && s.result && s.result.detach) {
+        const d = s.result.detach;
+        const summary = d.dry
+          ? `预览：${Number(d.linked_files || 0).toLocaleString()} 个硬链接，需新增 ${gib(d.need_bytes)}（可用 ${gib(d.free_bytes)}${d.enough_space ? "" : "，空间不足"}）`
+          : `已独立化 ${Number(d.detached_files || 0).toLocaleString()} 个文件（${gib(d.detached_bytes)}）`;
+        $("auditHint").textContent = summary;
+        log(`解除硬链接：${summary}`);
       } else {
         $("jobMsg").textContent = "完成";
         log("执行完成。");
@@ -1109,15 +1172,29 @@ async function openInstaller(path) {
 
 const WRITE_MAINT_BUTTONS = [
   "btnGameUpdate", "btnRepair", "btnRepairFull",
-  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract",
+  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract", "btnDetach",
 ];
 
 function isWriteMaintAction(action, extra) {
-  if (action === "verify" || action === "manifests" || action === "journal-clean") return false;
-  if ((action === "game-update" || action === "rollback" || action === "remove") && extra && extra.dry) {
+  if (action === "verify" || action === "manifests" || action === "journal-clean" || action === "audit") return false;
+  if ((action === "game-update" || action === "rollback" || action === "remove" || action === "detach") && extra && extra.dry) {
     return false;
   }
   return true;
+}
+
+function renderVersionChanges(changes) {
+  const banner = $("versionBanner");
+  const textEl = $("versionBannerText");
+  if (!banner || !textEl) return;
+  if (!Array.isArray(changes) || !changes.length) {
+    banner.hidden = true;
+    return;
+  }
+  const parts = changes.map((c) => `${c.label || c.key} ${c.from} → ${c.to}`);
+  textEl.textContent = `客户端版本变化：${parts.join("，")}。建议核对共享硬链接或刷新渠道源。`;
+  banner.hidden = false;
+  log(textEl.textContent);
 }
 
 function syncLaunchState() {
@@ -1142,6 +1219,9 @@ function syncLaunchState() {
   if (!busy) {
     WRITE_MAINT_BUTTONS.forEach((id) => { $(id).disabled = locked; });
   }
+  if ($("btnProfileApply")) $("btnProfileApply").disabled = locked || busy || !$("profileList").value;
+  if ($("btnProfileDelete")) $("btnProfileDelete").disabled = busy || !$("profileList").value;
+  if ($("btnProfileSave")) $("btnProfileSave").disabled = busy || !hasDir;
   const cards = $("cards");
   if (cards && typeof cards.querySelectorAll === "function") {
     cards.querySelectorAll(".seg").forEach((el) => { el.disabled = locked || busy; });
@@ -1216,7 +1296,154 @@ function renderLaunchOptions() {
   } else {
     select.value = installed[0].game;
   }
+  renderQuickDirs();
+  refreshProfiles();
   syncLaunchState();
+}
+
+function selectedLaunchItem() {
+  const dir = $("launchDir").value;
+  if (!dir) return null;
+  return state.installs.find((x) => x.installed && x.game === dir) || null;
+}
+
+function renderQuickDirs() {
+  const box = $("quickDirs");
+  if (!box) return;
+  const item = selectedLaunchItem();
+  const dirs = item && Array.isArray(item.quick_dirs) ? item.quick_dirs : [];
+  box.innerHTML = "";
+  if (!dirs.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  for (const d of dirs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost small";
+    btn.textContent = d.label;
+    btn.title = d.exists ? d.path : `${d.path}（尚未生成）`;
+    btn.addEventListener("click", () => openQuickDir(d.path, d.label));
+    box.appendChild(btn);
+  }
+}
+
+async function openQuickDir(path, label) {
+  if (!path) return;
+  try {
+    await call("/api/open", { path });
+    log(`已打开${label || "目录"}：${path}`);
+  } catch (err) {
+    const msg = `无法打开${label || "目录"}：${err.message}`;
+    log(msg);
+    toast(msg, "fail");
+  }
+}
+
+function profileRegion() {
+  const item = selectedLaunchItem();
+  const key = item ? (item.key || "cn") : "cn";
+  return key === "bili" ? "cn" : key;
+}
+
+async function refreshProfiles() {
+  const select = $("profileList");
+  if (!select) return;
+  const item = selectedLaunchItem();
+  if (!item) {
+    select.innerHTML = '<option value="">无可用客户端</option>';
+    if ($("profileHint")) $("profileHint").textContent = "";
+    syncLaunchState();
+    return;
+  }
+  const region = profileRegion();
+  try {
+    const r = await call("/api/profiles", { region });
+    const list = r.profiles || [];
+    const prev = select.value;
+    select.innerHTML = "";
+    if (!list.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "暂无快照";
+      select.appendChild(opt);
+      if ($("profileHint")) $("profileHint").textContent = "";
+    } else {
+      for (const p of list) {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name;
+        select.appendChild(opt);
+      }
+      if (list.some((p) => p.name === prev)) select.value = prev;
+      if ($("profileHint")) $("profileHint").textContent = `共 ${list.length} 个快照`;
+    }
+  } catch (err) {
+    if ($("profileHint")) $("profileHint").textContent = err.message;
+  }
+  syncLaunchState();
+}
+
+async function saveProfile() {
+  const input = $("profileName");
+  const region = profileRegion();
+  const name = ((input && input.value) || "").trim();
+  if (!name) {
+    toast("请输入快照名称", "fail");
+    return;
+  }
+  try {
+    const r = await call("/api/profile-save", { region, name });
+    if (input) input.value = "";
+    log(`已保存配置快照：${r.name}`);
+    toast(`已保存快照 ${r.name}`, "ok");
+    await refreshProfiles();
+    if ($("profileList")) $("profileList").value = r.name;
+    syncLaunchState();
+  } catch (err) {
+    log(`保存配置快照失败：${err.message}`);
+    toast(`保存失败：${err.message}`, "fail");
+  }
+}
+
+async function applyProfile() {
+  if (!await ensureGameNotRunning()) return;
+  const name = $("profileList").value;
+  if (!name) return;
+  const region = profileRegion();
+  const ok = await ask(
+    `将把本地注册表配置切换为快照「${name}」，切换前会自动备份当前配置。`,
+    { title: "应用配置快照", okText: "应用" },
+  );
+  if (!ok) return;
+  try {
+    await call("/api/profile-apply", { region, name });
+    log(`已应用配置快照：${name}`);
+    toast(`已切换到快照 ${name}`, "ok");
+  } catch (err) {
+    log(`应用配置快照失败：${err.message}`);
+    toast(`应用失败：${err.message}`, "fail");
+  }
+}
+
+async function deleteProfile() {
+  const name = $("profileList").value;
+  if (!name) return;
+  const region = profileRegion();
+  const ok = await ask(`删除本地配置快照「${name}」，删除后无法恢复。`, {
+    title: "删除快照", danger: true, okText: "删除",
+  });
+  if (!ok) return;
+  try {
+    await call("/api/profile-delete", { region, name });
+    log(`已删除配置快照：${name}`);
+    toast(`已删除快照 ${name}`, "ok");
+    await refreshProfiles();
+  } catch (err) {
+    log(`删除配置快照失败：${err.message}`);
+    toast(`删除失败：${err.message}`, "fail");
+  }
 }
 
 async function launchGame() {
@@ -1227,12 +1454,22 @@ async function launchGame() {
     log("没有可启动的已安装客户端。");
     return;
   }
+  let launchOpts = null;
+  try {
+    launchOpts = readLaunchOptions();
+  } catch (err) {
+    log(`启动参数无效：${err.message}`);
+    toast(err.message, "fail");
+    return;
+  }
   const opt = select.selectedOptions[0];
   const label = (opt && opt.dataset.label) || "游戏";
   state.launching = true;
   syncLaunchState();
   try {
-    const r = await call("/api/launch-game", { target: dir });
+    const req = { target: dir };
+    if (launchOpts) req.launch_options = launchOpts;
+    const r = await call("/api/launch-game", req);
     const argsText = (r.args || []).length ? ` ${(r.args || []).join(" ")}` : "";
     state.gameRunning = true;
     log(`已启动 ${label}：${r.exe}${argsText}`);
@@ -1334,7 +1571,7 @@ function maintContext() {
 function setMaintDisabled(disabled) {
   ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
    "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
-   "btnJournalClean", "btnManifests"]
+   "btnJournalClean", "btnManifests", "btnAudit", "btnDetachPreview", "btnDetach"]
     .forEach((id) => { $(id).disabled = disabled; });
 }
 
@@ -1413,6 +1650,23 @@ async function runManifests() {
     pollJob();
   } catch (err) {
     log(`启动失败：${err.message}`);
+    setMaintDisabled(false);
+  }
+}
+
+async function runAudit() {
+  state.jobKind = "maint";
+  setMaintDisabled(true);
+  $("cancel").disabled = false;
+  $("progressBox").hidden = false;
+  $("bar").style.width = "0%";
+  $("jobMsg").textContent = "[硬链接体检] 正在扫描各区客户端…";
+  try {
+    const r = await call("/api/run", { action: "audit" });
+    state.jobId = r.id;
+    pollJob();
+  } catch (err) {
+    log(`硬链接体检启动失败：${err.message}`);
     setMaintDisabled(false);
   }
 }
@@ -1562,6 +1816,15 @@ $("btnRepairFull").addEventListener("click", () => runMaint(
 $("btnRemovePreview").addEventListener("click", () => runMaint(
   "remove", "预览删除", "只列出会删除的内容，不会真的删除。", { dry: true }));
 $("btnJournalClean").addEventListener("click", runJournalClean);
+$("btnAudit").addEventListener("click", runAudit);
+$("btnDetachPreview").addEventListener("click", () => runMaint(
+  "detach", "预览解除硬链接",
+  "统计当前目录中需要解绑的硬链接文件数与所需磁盘空间，不会改动文件。",
+  { dry: true }));
+$("btnDetach").addEventListener("click", () => runMaint(
+  "detach", "解除硬链接",
+  "将当前目录中的共享硬链接复制为独立副本（源区不受影响）。操作前会检查剩余磁盘空间；完成后可用官方启动器独立更新。",
+  { dry: false }));
 $("btnChannelExtract").addEventListener("click", () => {
   const info = state.channel;
   if (!info || !info.current) {
@@ -1577,12 +1840,24 @@ $("btnLaunchGame").addEventListener("click", launchGame);
 $("btnStopGame").addEventListener("click", stopGame);
 $("launchDir").addEventListener("change", () => {
   try { localStorage.setItem("azp-launch-dir", $("launchDir").value || ""); } catch (e) {}
+  renderQuickDirs();
+  refreshProfiles();
   syncLaunchState();
 });
+$("optPopup").addEventListener("change", saveLaunchOptions);
+$("optCustomRes").addEventListener("change", saveLaunchOptions);
+$("optWidth").addEventListener("change", saveLaunchOptions);
+$("optHeight").addEventListener("change", saveLaunchOptions);
+$("optExtraArgs").addEventListener("change", saveLaunchOptions);
+$("btnProfileSave").addEventListener("click", saveProfile);
+$("btnProfileApply").addEventListener("click", applyProfile);
+$("btnProfileDelete").addEventListener("click", deleteProfile);
+$("versionBannerClose").addEventListener("click", () => { $("versionBanner").hidden = true; });
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("focus", () => { refreshLaunchStatus(); });
 }
 
 loadDownloadSettings();
+loadLaunchOptions();
 detect();
 refreshUpdate();

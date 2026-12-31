@@ -794,6 +794,56 @@ details.fold[open] > summary::before { content: "▾ "; }
 .launch-row select { flex: 1; min-width: 0; }
 .launch-row button { flex: none; min-width: 76px; }
 
+.quick-dirs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.quick-dirs[hidden] { display: none; }
+.quick-dirs button {
+  flex: 1 1 auto;
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.launch-settings { margin-top: 10px; }
+.launch-opts { display: grid; gap: 8px; margin-top: 10px; }
+.res-row { display: flex; align-items: center; gap: 8px; }
+.res-row input { flex: 1; min-width: 0; }
+.res-row span { color: var(--muted); font-size: 12px; }
+
+.profile-box {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.profile-title { color: var(--muted); font-size: 12px; font-weight: 600; }
+.profile-row { display: flex; gap: 6px; align-items: stretch; }
+.profile-row select, .profile-row input { flex: 1; min-width: 0; }
+.profile-row button { flex: none; }
+
+.version-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 1240px;
+  margin: 12px auto 0;
+  padding: 10px 16px;
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--line));
+  border-left: 3px solid var(--warn);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warn) 10%, var(--panel-bot));
+  font-size: 13px;
+}
+.version-banner[hidden] { display: none; }
+.version-banner p { margin: 0; color: var(--text); }
+.hint.warn-text { color: var(--warn); }
+
 .activity { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 260px; overflow: hidden; }
 .activity .panel-head { margin-bottom: 12px; }
 
@@ -993,6 +1043,7 @@ details.fold[open] > summary::before { content: "▾ "; }
 
 @media (max-width: 760px) {
   .topbar, .route, .layout, .footer { padding-left: 16px; padding-right: 16px; }
+  .version-banner { margin-left: 16px; margin-right: 16px; flex-wrap: wrap; }
   .sub { display: none; }
   .route { grid-template-columns: 1fr; gap: 6px; }
   .route-node.is-target { text-align: left; }

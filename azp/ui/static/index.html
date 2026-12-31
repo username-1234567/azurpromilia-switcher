@@ -80,6 +80,11 @@
     </div>
   </section>
 
+  <div class="version-banner" id="versionBanner" hidden role="status">
+    <p id="versionBannerText"></p>
+    <button class="ghost small" id="versionBannerClose" type="button">知道了</button>
+  </div>
+
   <div class="layout">
     <main class="flow">
       <section class="panel step" id="step1">
@@ -211,6 +216,16 @@
           </div>
 
           <div class="tool-group tool-group-wide">
+            <h3>硬链接</h3>
+            <div class="tool-row">
+              <button class="ghost" id="btnAudit" title="只读统计各区客户端的硬链接共享与节省空间">硬链接体检</button>
+              <button class="ghost" id="btnDetachPreview" title="预览解除当前目录硬链接需要的新增空间，不改动文件">预览解除硬链接</button>
+              <button class="ghost" id="btnDetach" title="把当前目录的共享硬链接复制为独立副本（大版本用官方启动器更新前使用）">解除硬链接</button>
+            </div>
+            <p class="hint" id="auditHint"></p>
+          </div>
+
+          <div class="tool-group tool-group-wide">
             <h3>写入账本</h3>
             <div class="journal-row">
               <select id="journalList" aria-label="写入账本"></select>
@@ -255,6 +270,42 @@
           <button class="primary" id="btnLaunchGame" type="button" disabled>启动</button>
           <button class="danger-ghost" id="btnStopGame" type="button" title="强制结束游戏进程（卡死或后台残留时使用）" hidden>停止</button>
         </div>
+        <div class="quick-dirs" id="quickDirs" hidden></div>
+        <details class="fold launch-settings" id="launchSettings">
+          <summary>启动参数与配置快照</summary>
+          <div class="launch-opts">
+            <label class="feedback-check">
+              <input type="checkbox" id="optPopup">
+              <span>无边框窗口（-popupwindow）</span>
+            </label>
+            <label class="feedback-check">
+              <input type="checkbox" id="optCustomRes">
+              <span>指定分辨率</span>
+            </label>
+            <div class="res-row">
+              <input id="optWidth" type="number" min="640" max="7680" step="1" value="1920" aria-label="宽度" disabled>
+              <span>×</span>
+              <input id="optHeight" type="number" min="480" max="4320" step="1" value="1080" aria-label="高度" disabled>
+            </div>
+            <label class="field">
+              <span>附加参数</span>
+              <input id="optExtraArgs" placeholder="如 -screen-fullscreen 0" spellcheck="false">
+            </label>
+          </div>
+          <div class="profile-box">
+            <span class="profile-title">本地配置快照</span>
+            <div class="profile-row">
+              <select id="profileList" aria-label="本地配置快照"></select>
+              <button class="ghost small" id="btnProfileApply" type="button">应用</button>
+              <button class="ghost small" id="btnProfileDelete" type="button">删除</button>
+            </div>
+            <div class="profile-row">
+              <input id="profileName" maxlength="48" placeholder="快照名称" spellcheck="false">
+              <button class="ghost small" id="btnProfileSave" type="button">保存当前</button>
+            </div>
+            <p class="hint" id="profileHint"></p>
+          </div>
+        </details>
       </section>
 
       <section class="panel activity">
