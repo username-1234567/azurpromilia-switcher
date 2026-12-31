@@ -1,12 +1,10 @@
 # AGENT.md
 
-面向 AI agent 的项目操作规范。目标是在执行客户端切换、修复、导出或删除时保持源区安全、操作可解释、结果可回退。
+面向终端用户 AI agent 的 `azurpromilia-switcher` 操作规范。目标是在执行客户端切换、原地更新、硬链接体检/解绑、修复、导出或删除时保持源区安全、操作可解释、结果可回退。
 
-本文件约束项目内的实际操作，也随 Release 一并发布供使用者交由 AI agent 执行。与通用习惯冲突时以本文件为准；信息不足或路径不确定时停止并询问用户。纯代码审查、文档编辑和离线测试不要求本机安装游戏客户端。
+本文件随 Release 与 `azp.exe` 一并发布。信息不足或路径不确定时必须停止并询问用户。下文命令默认使用独立可执行文件 `azp.exe`（已内置依赖，无需 Python 或 7-Zip）；若从源码运行，将 `azp.exe` 替换为 `python -m azp` 即可。
 
-使用 Release 下载的独立可执行文件时，下文所有 `python -m azp ...` 命令均可直接替换为 `azp.exe ...`（`azp.exe` 已内置依赖，无需额外安装 Python 或 7-Zip）。
-
-默认数据目录为 `%LOCALAPPDATA%\azurpromilia-switcher`（可用 `AZP_DATA_DIR` 或 `--out` 自定义；下文出现 `out/` 时均指当前数据目录）。
+默认数据目录为 `%LOCALAPPDATA%\azurpromilia-switcher`（可用环境变量 `AZP_DATA_DIR` 或命令行 `--out` 自定义）。
 
 ## 1. 不可违反的规则
 
@@ -15,7 +13,7 @@
 - **删除、回滚与解绑先预览**。`remove`、`rollback`、`detach` 必须先执行 `--dry-run`，报告影响与空间需求并取得明确同意后才能正式执行。
 - **不绕过确认**。非交互终端要求 `--yes` 时，不得通过管道输入或其他方式规避确认。
 - **不修改游戏程序或注入进程**。不得改 `GameAssembly.dll` 或游戏资源包，不得进行 ACE 对抗操作。
-- **不泄露敏感信息**。不得提交或发布账号、cookie、token、密钥、盐、`app_config.dat` 内容、本地注册表快照（`profiles/`）或未经检查的数据目录文件。
+- **不泄露敏感信息**。不得在日志、聊天或 Issue 中暴露账号、cookie、token、密钥、盐、`app_config.dat` 内容、本地配置快照（`profiles/`）或未经脱敏的数据目录文件。
 - **不伪造配置**。不得编造区服域名、日服签名材料或清单内容。
 - **限制失败重试**。同一失败最多重试两次；仍失败即停止并保留原始错误输出。
 
@@ -28,26 +26,24 @@
 | `global` | 台服 | `434/C500` | `AzurPromilia_TC_game` |
 | `jp` | 日服 Yostar | `AZUPRO_JP` | `AZUPRO_JP`，大小写敏感 |
 
-目录名由清单和启动器配置决定，不得自行改名以绕过校验。官服与 B 服共用目录名，渠道切换只通过 GUI 的提取、备份和切换流程完成。
+目录名由清单和启动器配置决定，不得自行改名以绕过校验。官服与 B 服共用目录名，两者的渠道热切换（提取、备份、切换）以及本地配置快照管理通过 GUI（`azp.exe gui`）完成，没有独立 CLI 子命令。
 
 自定义区服配置见 `regions.example.json`，也可由 `AZP_REGIONS` 指定。未匹配渠道只能检测，不能抓清单。
 
 ## 3. 实际客户端操作前的环境确认
 
-在工具所在目录执行（使用 `azp.exe` 时无需检查 Python）：
+在工具所在目录执行：
 
-    python --version
-    python -m azp --version
-    python -m azp detect
-    python -m azp regions
+    azp.exe --version
+    azp.exe detect
+    azp.exe regions
 
 要求：
 
-- Windows；源码运行需要 Python 3.10+（独立 `azp.exe` 无需 Python）。
-- 包入口可用，四个内置区服均有有效定义。
+- Windows；独立 `azp.exe` 无需 Python（源码运行需要 Python 3.10+、`pycryptodome` 或 `openssl`、以及日服核对所需的 7za）。
+- 四个内置区服均有有效定义。
 - `detect` 至少识别一个启动器；源区必须有完整游戏目录。
 - 源区与目标区位于同一个支持硬链接的 NTFS/ReFS 卷。
-- 源码运行时 AES 后端为 `pycryptodome` 或 PATH 中的 `openssl`，日服内容核对需可用 7za（可用 `AZP_7ZA` 指定）；`azp.exe` 已内置。
 
 任一必要条件不满足时停止，报告原始输出，不要继续写入客户端。
 
@@ -57,13 +53,14 @@
 - 日服清单默认从本机 Yostar 启动器读取签名材料，也可由用户设置 `AZP_YOSTAR_SALT`。不得联网寻找、猜测或写死该值。
 - Manjuu 系使用 MD5，日服使用 CRC64。涉及日服的 `plan` 必须通过 `--base-dir` 指定源客户端目录，以实际计算同名同大小文件的校验值。
 - `--trust-names` 会跳过跨校验方式的内容核对，只有用户明确接受风险时才可使用。
-- `quickstart` 缺少 7za 时会提前停止。独立 `plan` 无法核实内容时会将相关文件按下载处理，不得把它描述为已完成内容比对。
+- `quickstart` 缺少可用 7za 时会提前停止。独立 `plan` 无法核实内容时会将相关文件按下载处理，不得把它描述为已完成内容比对。
 - 日服 `finalize` 只传 `--target` 与 `--manifest`，写入 `manifest.json` 和 `game-launcher-config.json`，不传 `--index-csv`。
 
 ## 5. 标准分步流程
 
-以下以国服到台服为例：
+以下以国服到台服为例（cmd 语法）：
 
+    set "OUT=%LOCALAPPDATA%\azurpromilia-switcher"
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "TGT=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
 
@@ -71,21 +68,25 @@
 
 | 步骤 | 命令 | 通过标准 |
 |---|---|---|
-| 1 | `python -m azp check --base "%BASE%" --target "%TGT%"` | 无致命检查项 |
-| 2 | `python -m azp manifests --region cn --region global --force` | 两区清单均成功生成 |
-| 3 | `python -m azp plan --base cn --target global` | 链接、下载和新增占用合理 |
-| 4 | `python -m azp link --plan out/plan_cn_to_global.csv --base "%BASE%" --target "%TGT%"` | 失败数为 0 |
-| 5 | `python -m azp fetch --plan out/plan_cn_to_global.csv --target "%TGT%" --workers 16` | 失败数为 0 |
-| 6 | `python -m azp finalize --target "%TGT%" --manifest out/global/manifest.json --index-csv out/global/index.csv --paths-from "%BASE%"` | 索引写入成功 |
-| 7 | `python -m azp verify --manifest out/global/manifest.json --dir "%TGT%" --sample 20` | 缺失、大小不符和抽检失败均为 0 |
+| 1 | `azp.exe check --base "%BASE%" --target "%TGT%"` | 无致命检查项 |
+| 2 | `azp.exe manifests --region cn --region global --force` | 两区清单均成功生成 |
+| 3 | `azp.exe plan --base cn --target global` | 链接、下载和新增占用合理 |
+| 4 | `azp.exe link --plan "%OUT%/plan_cn_to_global.csv" --base "%BASE%" --target "%TGT%"` | 失败数为 0 |
+| 5 | `azp.exe fetch --plan "%OUT%/plan_cn_to_global.csv" --target "%TGT%" --workers 16` | 失败数为 0 |
+| 6 | `azp.exe finalize --target "%TGT%" --manifest "%OUT%/global/manifest.json" --index-csv "%OUT%/global/index.csv" --paths-from "%BASE%"` | 索引写入成功 |
+| 7 | `azp.exe verify --manifest "%OUT%/global/manifest.json" --dir "%TGT%" --sample 20` | 缺失、大小不符和抽检失败均为 0 |
 
 切换到其他区时替换区服代号、计划名、清单路径和目标目录。目标为日服时按第 4 节调整。
 
-`quickstart` 可以组合执行完整流程，但 agent 自行操作时优先分步，以便单独检查和重试。已知路径时可使用：
+`quickstart` 可以组合执行完整流程，但 agent 操作时优先分步，以便单独检查和重试。已知路径时可使用预演：
 
-    python -m azp quickstart --base cn --target global --target-dir "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+    azp.exe quickstart --base cn --target global --target-dir "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
 
-`--dry-run` 只写 `out/` 中的清单、缓存和计划，不写客户端目录。`--yes` 表示用户已经授权正式写入，不代表可以跳过第 6 节的首次链接确认。
+`--dry-run` 只写数据目录中的清单、缓存和计划，不写客户端目录。`--yes` 表示用户已经授权正式写入，不代表可以跳过第 6 节的首次链接确认。
+
+原地更新已有客户端并与同盘其他区共享硬链接，可先预览再执行：
+
+    azp.exe update-game --target "%TGT%" --dry-run
 
 ## 6. 确认、账本与备份
 
@@ -116,23 +117,23 @@
 
 只读硬链接体检：
 
-    python -m azp audit
+    azp.exe audit
 
 解除硬链接（将共享文件复制为独立副本，供官方启动器独立更新前使用）：
 
-    python -m azp detach --target "%TGT%" --dry-run
+    azp.exe detach --target "%TGT%" --dry-run
 
 报告共享文件数、新增空间需求与磁盘可用空间；确认空间充足且用户明确同意后才能加 `--yes` 正式执行。
 
 `rollback`：
 
-    python -m azp rollback --target "%TGT%" --dry-run
+    azp.exe rollback --target "%TGT%" --dry-run
 
 报告将删除、还原和保留的数量。用户明确同意后才能加 `--yes` 正式执行。部分文件无法处理时保留账本，不要强行删除。
 
 `remove`：
 
-    python -m azp remove --target "%TGT%" --base "%BASE%" --dry-run
+    azp.exe remove --target "%TGT%" --base "%BASE%" --dry-run
 
 报告共享文件、独占文件和实际释放空间，并提供直接删除、移入回收站或取消的选择。用户未明确选择时不得执行。
 
@@ -146,9 +147,9 @@
 - 不要移动、改名或删除源区；这会破坏硬链接关系和后续修复来源。
 - 不要手动复制、移动或改名来“协助”工具，避免链接、清单和索引状态不一致。
 - 下载中断后使用相同命令、计划和目标目录继续，不要随意更换参数。
-- 不要清理 `out/` 中的清单、计划、账本、缓存和备份。
+- 不要清理数据目录中的清单、计划、账本、缓存和备份。
 - 文件被占用或读取失败时不能当成缺失文件直接重建。
-- 大版本更新后重新执行清单、计划、链接和校验，不要通过整目录改名适配。
+- 大版本更新后优先使用 `update-game` 原地更新，或重新执行清单、计划、链接和校验，不要通过整目录改名适配。
 
 ## 8. 导出与迁移
 
@@ -158,18 +159,7 @@
 - 导出文件属于游戏资源，不得发布到仓库或公开 Issue。
 - `import` 先用 `--dry-run` 核对来源、计划和目标目录。
 
-## 9. 代码修改后的验证
-
-根据改动范围运行：
-
-    python -m unittest discover -s tests -v
-    node --check azp/ui/static/app.js
-    node tests/ui_runtime.js
-    python tests/gui_smoke.py --source
-
-修改打包配置时，还应按 `.github/workflows/build-exe.yml` 验证 PyInstaller 构建和打包后 GUI 冒烟。测试失败时区分本次改动与既有问题，不得隐瞒未验证项目。
-
-## 10. 汇报要求
+## 9. 汇报要求
 
 每步只报告一行结论；失败时附必要原始错误。完成客户端操作后至少说明：
 
