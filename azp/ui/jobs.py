@@ -130,6 +130,19 @@ def _resolve_download_options(payload: dict, fallback: dict | None = None) -> tu
     return workers, max_bps
 
 
+_READONLY_ACTIONS = {"verify", "manifests", "journal-clean"}
+_DRY_CAPABLE_ACTIONS = {"game-update", "rollback", "remove"}
+
+
+def _is_blocked_while_game_running(payload: dict) -> bool:
+    action = str(payload.get("action") or "switch")
+    if action in _READONLY_ACTIONS:
+        return False
+    if action in _DRY_CAPABLE_ACTIONS and bool(payload.get("dry")):
+        return False
+    return True
+
+
 def start(payload: dict) -> dict:
     global _CURRENT
     action = str(payload.get("action") or "switch")
@@ -151,6 +164,12 @@ def start(payload: dict) -> dict:
             raise ValueError("请先计算并确认计划")
     elif action != "journal-clean" and not payload.get("target"):
         raise ValueError("没有指定目标目录")
+    if _is_blocked_while_game_running(payload):
+        running = backend._active_game_names()
+        if running:
+            raise ValueError(
+                f"检测到游戏正在运行（{', '.join(running)}），请先停止游戏后再执行该操作"
+            )
     with _LOCK:
         if _CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running":
             raise ValueError("已有任务在运行")

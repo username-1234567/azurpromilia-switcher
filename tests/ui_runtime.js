@@ -25,6 +25,7 @@ const requests = [];
 let pickDirResponse = { ok: true, cancelled: false, path: "D:/Picked/AzurPromilia_TC_game" };
 const pickDirRequests = [];
 const launchRequests = [];
+let statusRequests = 0;
 let stopRequests = 0;
 let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
@@ -37,6 +38,7 @@ const fetch = (path, options) => {
     return Promise.resolve({ json: async () => pickDirResponse });
   }
   if (path === "/api/launch-status") {
+    statusRequests += 1;
     return Promise.resolve({ json: async () => launchStatusResp });
   }
   if (path === "/api/stop-game") {
@@ -308,24 +310,47 @@ async function main() {
   assert.strictEqual(elements.btnLaunchGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, false);
   elements.launchDir.selectedOptions = [{ dataset: { label: "国服 · 官服" } }];
+  // 启动后自动切换为停止按钮并锁定切服/写入按钮
   await context.launchGame();
   assert.strictEqual(launchRequests.length, 1);
   assert.strictEqual(launchRequests[0].target, "D:/CN/AzurPromilia_Game");
-  // 启动后自动切换为停止按钮并锁定下拉框，再次调用 launchGame 不会重复发请求
   assert.strictEqual(elements.btnLaunchGame.hidden, true);
   assert.strictEqual(elements.btnStopGame.hidden, false);
   assert.strictEqual(elements.btnStopGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, true);
+  assert.strictEqual(elements.calc.disabled, true);
+  assert.strictEqual(elements.run.disabled, true);
+  assert.strictEqual(elements.btnGameUpdate.disabled, true);
+  assert.strictEqual(elements.btnRepair.disabled, true);
+  assert.strictEqual(elements.btnRemove.disabled, true);
   await context.launchGame();
   assert.strictEqual(launchRequests.length, 1);
 
-  // 点击停止按钮后调用 /api/stop-game 并恢复为启动按钮
+  // 游戏运行期间计算计划、切服与写入操作均被拦截
+  launchStatusResp = { ok: true, running: true, games: ["AzurPromilia.exe"] };
+  const reqCountBeforeBlocked = requests.length;
+  elements.target.value = "jp";
+  vm.runInContext(`state.base = "cn"; state.planId = "blocked-plan"; state.lastPlan = {
+    target: { key: "global", dir: "D:/t" }, base: { game: "D:/s" },
+    stats: { link_files: 1, ready_files: 0, download_files: 0, download_bytes: 0 },
+  };`, context);
+  await context.calc();
+  await context.runJob();
+  await context.runMaint("repair", "修复", "", {});
+  assert.strictEqual(requests.length, reqCountBeforeBlocked);
+  // 只读预览仍允许执行
+  await context.runMaint("verify", "校验", "", { full: false });
+  assert.strictEqual(requests.length, reqCountBeforeBlocked + 1);
+
+  // 点击停止按钮后调用 /api/stop-game 并恢复启动与写入按钮
+  launchStatusResp = { ok: true, running: false, games: [] };
   await context.stopGame();
   assert.strictEqual(stopRequests, 1);
   assert.strictEqual(elements.btnLaunchGame.hidden, false);
   assert.strictEqual(elements.btnStopGame.hidden, true);
   assert.strictEqual(elements.btnLaunchGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, false);
+  assert.strictEqual(elements.btnGameUpdate.disabled, false);
   assert.strictEqual(elements.btnLaunchGame.textContent, "启动");
 
   console.log("UI runtime OK");

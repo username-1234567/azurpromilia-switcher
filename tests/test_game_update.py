@@ -425,17 +425,56 @@ class LaunchGameTest(unittest.TestCase):
         backend._LAUNCHED_PROC = fake_proc
         backend._LAUNCHED_NAME = "AzurPromilia.exe"
         with mock.patch.object(backend.preflight, "running_games", return_value=[]), \
-             mock.patch.object(backend, "_stop_game_processes", return_value=[]) as stopper:
+             mock.patch.object(backend, "_stop_game_processes", return_value=([], "")) as stopper:
             res = backend.stop_game()
         stopper.assert_called_once()
         self.assertEqual(res["stopped"], ["AzurPromilia.exe"])
         self.assertFalse(res["running"])
         self.assertIsNone(backend._LAUNCHED_PROC)
 
-        # 进程受保护无法结束时应明确报错
+        # 进程受保护无法结束时应明确报错并带回原因
         backend._LAUNCHED_PROC = fake_proc
         backend._LAUNCHED_NAME = "AzurPromilia.exe"
         with mock.patch.object(backend.preflight, "running_games", return_value=[]), \
-             mock.patch.object(backend, "_stop_game_processes", return_value=["AzurPromilia.exe"]):
-            with self.assertRaisesRegex(RuntimeError, "无法结束游戏进程"):
+             mock.patch.object(backend, "_stop_game_processes",
+                               return_value=(["AzurPromilia.exe"], "拒绝访问")):
+            with self.assertRaisesRegex(RuntimeError, "拒绝访问"):
                 backend.stop_game()
+
+        # 普通权限 taskkill 失败时零等待直接走 UAC 提权
+        with mock.patch.object(backend, "_taskkill_force", return_value=(1, "拒绝访问")), \
+             mock.patch.object(backend, "_taskkill_elevated", return_value=True) as elev, \
+             mock.patch.object(backend, "_remaining_targets", side_effect=[["AzurPromilia.exe"], []]), \
+             mock.patch.object(backend.time, "sleep", side_effect=AssertionError("失败后应零等待直接弹 UAC")):
+            still, detail = backend._stop_game_processes(["AzurPromilia.exe"], None, "")
+        elev.assert_called_once_with(["AzurPromilia.exe"])
+        self.assertEqual(still, [])
+        self.assertEqual(detail, "")
+
+    def test_running_game_blocks_switch_and_write_jobs_but_allows_readonly(self):
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        backend._LAUNCHED_PROC = fake_proc
+        backend._LAUNCHED_NAME = "AzurPromilia.exe"
+
+        # 计算计划、切服与写操作必须被后端拒绝
+        with mock.patch.object(backend.preflight, "running_games", return_value=[]):
+            for payload in (
+                {"action": "plan", "base": "cn", "target": "global"},
+                {"action": "switch", "plan_id": "p1"},
+                {"action": "channel-switch", "target": "D:/game", "from": "official", "to": "bilibili"},
+                {"action": "game-update", "target": "D:/game", "key": "cn", "dry": False},
+                {"action": "repair", "target": "D:/game", "key": "cn"},
+                {"action": "rollback", "target": "D:/game", "dry": False},
+                {"action": "remove", "target": "D:/game", "dry": False},
+            ):
+                with self.assertRaisesRegex(ValueError, "正在运行"):
+                    jobs.start(payload)
+
+        # 只读校验/预览任务判定应返回 False，计算计划/切服返回 True
+        self.assertTrue(jobs._is_blocked_while_game_running({"action": "plan", "base": "cn", "target": "global"}))
+        self.assertFalse(jobs._is_blocked_while_game_running({"action": "verify", "target": "D:/game"}))
+        self.assertFalse(jobs._is_blocked_while_game_running({"action": "game-update", "target": "D:/game", "dry": True}))
+        self.assertFalse(jobs._is_blocked_while_game_running({"action": "remove", "target": "D:/game", "dry": True}))
+        self.assertTrue(jobs._is_blocked_while_game_running({"action": "switch", "plan_id": "p1"}))
+        self.assertTrue(jobs._is_blocked_while_game_running({"action": "channel-switch", "target": "D:/game"}))

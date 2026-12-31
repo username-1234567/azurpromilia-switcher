@@ -475,15 +475,19 @@ def _running_game_exes() -> list[str]:
 def _active_game_names() -> list[str]:
     global _LAUNCHED_PROC, _LAUNCHED_NAME
     names: list[str] = []
+    seen: set[str] = set()
     if _LAUNCHED_PROC is not None:
         if _LAUNCHED_PROC.poll() is None:
-            names.append(_LAUNCHED_NAME or "game.exe")
+            name = _LAUNCHED_NAME or "game.exe"
+            names.append(name)
+            seen.add(name.lower())
         else:
             _LAUNCHED_PROC = None
             _LAUNCHED_NAME = ""
     for proc_name in _running_game_exes():
-        if proc_name not in names:
+        if proc_name.lower() not in seen:
             names.append(proc_name)
+            seen.add(proc_name.lower())
     if not names and time.monotonic() < _LAUNCH_COOLDOWN_UNTIL:
         names.append(_LAUNCHED_NAME or "game.exe")
     return names
@@ -495,58 +499,81 @@ def launch_status(payload: dict | None = None) -> dict:
     return {"running": bool(names), "games": names}
 
 
-def _taskkill(image_name: str, force: bool = False) -> None:
-    if os.name != "nt":
-        return
-    cmd = ["taskkill"]
-    if force:
-        cmd += ["/F", "/T"]
-    cmd += ["/IM", image_name]
+def _taskkill_force(image_names: list[str]) -> tuple[int, str]:
+    if os.name != "nt" or not image_names:
+        return 0, ""
+    cmd = ["taskkill", "/F", "/T"]
+    for name in image_names:
+        cmd += ["/IM", name]
     try:
-        subprocess.run(
+        proc = subprocess.run(
             cmd,
             capture_output=True,
             timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
+        err = (proc.stderr or proc.stdout or b"").decode("mbcs", errors="replace").strip()
+        return int(proc.returncode), err
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+
+
+def _taskkill_elevated(image_names: list[str]) -> bool:
+    """当普通权限 taskkill 被拒绝时，立即走系统标准 UAC 提权执行 taskkill。"""
+    if os.name != "nt" or not image_names:
+        return False
+    import ctypes
+
+    args = ["/F", "/T"]
+    for name in image_names:
+        args += ["/IM", name]
+    params = subprocess.list2cmdline(args)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "taskkill.exe", params, None, 0)
+    return rc > 32
 
 
 def _remaining_targets(proc: subprocess.Popen | None, launched_name: str) -> list[str]:
     still: list[str] = []
+    seen: set[str] = set()
     if proc is not None and proc.poll() is None:
-        still.append(launched_name or "game.exe")
+        name = launched_name or "game.exe"
+        still.append(name)
+        seen.add(name.lower())
     for name in _running_game_exes():
-        if name not in still:
+        if name.lower() not in seen:
             still.append(name)
+            seen.add(name.lower())
     return still
 
 
 def _stop_game_processes(targets: list[str], proc: subprocess.Popen | None,
-                         launched_name: str) -> list[str]:
-    # 先发送正常关闭信号（WM_CLOSE），给游戏留出退出机会
-    for name in targets:
-        _taskkill(name, force=False)
-    for _ in range(6):
-        if not _remaining_targets(proc, launched_name):
-            return []
-        time.sleep(0.2)
-
-    # 仍在运行时再尝试强制终止
+                         launched_name: str) -> tuple[list[str], str]:
+    # 1) 直接尝试普通权限强制结束；成功则无需弹 UAC
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
         except OSError:
             pass
-    for name in _remaining_targets(proc, launched_name):
-        _taskkill(name, force=True)
-    for _ in range(5):
+    code, err = _taskkill_force(targets)
+    if code == 0:
+        for _ in range(5):
+            still = _remaining_targets(proc, launched_name)
+            if not still:
+                return [], ""
+            time.sleep(0.1)
+
+    # 2) 普通权限失败（如游戏为管理员权限）时零等待直接弹 UAC 提权结束
+    still = _remaining_targets(proc, launched_name)
+    if not still:
+        return [], ""
+    if not _taskkill_elevated(still):
+        return still, "已取消 UAC 授权或权限不足"
+    for _ in range(15):
         still = _remaining_targets(proc, launched_name)
         if not still:
-            return []
-        time.sleep(0.2)
-    return _remaining_targets(proc, launched_name)
+            return [], ""
+        time.sleep(0.15)
+    return _remaining_targets(proc, launched_name), err
 
 
 def stop_game(payload: dict | None = None) -> dict:
@@ -561,10 +588,11 @@ def stop_game(payload: dict | None = None) -> dict:
             _LAUNCHED_NAME = ""
             _LAUNCH_COOLDOWN_UNTIL = 0.0
             return {"stopped": [], "running": False}
-        still = _stop_game_processes(targets, _LAUNCHED_PROC, _LAUNCHED_NAME)
+        still, detail = _stop_game_processes(targets, _LAUNCHED_PROC, _LAUNCHED_NAME)
         if still:
+            reason = f"（{detail}）" if detail else ""
             raise RuntimeError(
-                f"无法结束游戏进程（{', '.join(still)}），可能权限不足或受系统保护，请在游戏内退出"
+                f"无法结束游戏进程（{', '.join(still)}）{reason}，可能受反作弊/系统保护，请在游戏内退出"
             )
         _LAUNCHED_PROC = None
         _LAUNCHED_NAME = ""

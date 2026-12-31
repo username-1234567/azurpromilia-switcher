@@ -548,7 +548,7 @@ function renderCards() {
       : "";
     const currentChannel = state.channel ? state.channel.current : null;
     const variants = (item.variants || []).map((v) => (
-      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}">${escapeHtml(v.label)}</button>`
+      `<button class="seg${currentChannel === v.server ? " on" : ""}" data-key="${escapeHtml(v.key)}" data-server="${escapeHtml(v.server)}"${state.gameRunning || state.launching || state.stopping ? " disabled" : ""}>${escapeHtml(v.label)}</button>`
     )).join("");
     let channelHint = "";
     if (item.variants && item.variants.length && state.channel) {
@@ -609,6 +609,7 @@ async function loadChannelInfo() {
 }
 
 async function switchChannel(to) {
+  if (!await ensureGameNotRunning()) return;
   const info = state.channel;
   if (!info || !info.current) {
     log("未识别到当前渠道，无法切换。");
@@ -662,6 +663,15 @@ function renderTargets() {
   };
 }
 
+function canCalc() {
+  const locked = Boolean(state.gameRunning || state.launching || state.stopping);
+  const busy = Boolean($("route").dataset.busy);
+  if (locked || busy) return false;
+  if (!state.installs.length) return true;
+  const item = state.installs.find((x) => x.key === state.target);
+  return Boolean(item && item.root);
+}
+
 function updateTargetHint() {
   const dir = state.defaults[state.target] || "";
   const item = state.installs.find((x) => x.key === state.target);
@@ -674,7 +684,7 @@ function updateTargetHint() {
     $("calc").disabled = true;
     return;
   }
-  $("calc").disabled = false;
+  $("calc").disabled = !canCalc();
   $("targetHint").textContent = item.installed
     ? `目标区已有客户端：${item.game}。已有且大小一致的文件不会重新下载。`
     : "启动器已安装，尚未安装游戏；将创建目录并复用源区文件。";
@@ -782,7 +792,7 @@ function invalidatePlan() {
 }
 
 function resetCalc() {
-  $("calc").disabled = false;
+  $("calc").disabled = !canCalc();
   $("calc").textContent = "计算计划";
 }
 
@@ -831,6 +841,7 @@ function showPlan(data) {
 }
 
 async function calc() {
+  if (!await ensureGameNotRunning()) return;
   const target = $("target").value;
   if (!state.base || !target) {
     log("先选择一个源区和一个目标区。");
@@ -877,6 +888,7 @@ async function calc() {
 }
 
 async function runJob() {
+  if (!await ensureGameNotRunning()) return;
   const p = state.lastPlan;
   const planId = state.planId;
   if (!p || !planId) {
@@ -937,6 +949,7 @@ async function pollJob() {
      "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
      "btnJournalClean", "btnManifests", "btnChannelExtract"]
       .forEach((id) => { $(id).disabled = false; });
+    syncLaunchState();
     if (state.jobKind === "maint") {
       loadChannelInfo().then(() => { renderCards(); renderLaunchOptions(); });
     }
@@ -1046,6 +1059,19 @@ async function openInstaller(path) {
   }
 }
 
+const WRITE_MAINT_BUTTONS = [
+  "btnGameUpdate", "btnRepair", "btnRepairFull",
+  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract",
+];
+
+function isWriteMaintAction(action, extra) {
+  if (action === "verify" || action === "manifests" || action === "journal-clean") return false;
+  if ((action === "game-update" || action === "rollback" || action === "remove") && extra && extra.dry) {
+    return false;
+  }
+  return true;
+}
+
 function syncLaunchState() {
   const select = $("launchDir");
   const btn = $("btnLaunchGame");
@@ -1061,6 +1087,17 @@ function syncLaunchState() {
   stopBtn.hidden = !running;
   stopBtn.disabled = Boolean(state.stopping);
   stopBtn.textContent = state.stopping ? "停止中…" : "停止";
+
+  // 游戏运行时禁止计算计划、切服、切换渠道与维护写入操作
+  $("calc").disabled = !canCalc();
+  $("run").disabled = !state.planId || locked || busy;
+  if (!busy) {
+    WRITE_MAINT_BUTTONS.forEach((id) => { $(id).disabled = locked; });
+  }
+  const cards = $("cards");
+  if (cards && typeof cards.querySelectorAll === "function") {
+    cards.querySelectorAll(".seg").forEach((el) => { el.disabled = locked || busy; });
+  }
 }
 
 function scheduleLaunchPoll() {
@@ -1084,6 +1121,21 @@ async function refreshLaunchStatus() {
   }
   syncLaunchState();
   scheduleLaunchPoll();
+}
+
+async function ensureGameNotRunning() {
+  if (state.launching || state.stopping) {
+    toast("正在启动或停止游戏，请稍候", "fail");
+    return false;
+  }
+  await refreshLaunchStatus();
+  if (state.gameRunning) {
+    const msg = "游戏正在运行，请先停止游戏后再执行切换或写入操作。";
+    log(msg);
+    toast(msg, "fail");
+    return false;
+  }
+  return true;
 }
 
 function renderLaunchOptions() {
@@ -1150,8 +1202,6 @@ async function launchGame() {
 
 async function stopGame() {
   if (state.stopping || !state.gameRunning) return;
-  if (!await ask("将结束当前运行中的游戏进程，未保存的进度可能丢失。",
-    { title: "停止游戏", danger: true, okText: "确认停止" })) return;
   state.stopping = true;
   syncLaunchState();
   try {
@@ -1339,6 +1389,7 @@ async function runJournalClean() {
 }
 
 async function runMaint(action, title, warning, extra) {
+  if (isWriteMaintAction(action, extra) && !await ensureGameNotRunning()) return;
   const context = maintContext();
   const dir = context.dir;
   if (!dir) {
