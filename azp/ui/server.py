@@ -14,8 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, update
-from . import backend, jobs
+from .. import __version__, detect, journal, paths, update
+from . import backend, channels_swap, jobs
 
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN = secrets.token_urlsafe(24)
@@ -38,6 +38,8 @@ ROUTES = {
     "/api/plan": backend.plan_preview,
 
     "/api/open": backend.open_path,
+    "/api/open-data-dir": backend.open_data_dir,
+    "/api/migrate-out": backend.migrate_out,
     "/api/open-url": backend.open_url,
     "/api/open-installer": backend.open_installer,
     "/api/launch-game": backend.launch_game,
@@ -59,12 +61,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # 浏览器刷新、切页或关闭时提前断开连接属于正常现象，不打印冗余堆栈
+            pass
 
     def _json(self, code: int, data: dict) -> None:
         self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"))
@@ -131,13 +137,20 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, data)
 
 
-def serve(out: str = "out", port: int = 0, open_browser: bool = True) -> int:
+def serve(out: str | None = None, port: int = 0, open_browser: bool = True) -> int:
+    data_dir = Path(out) if out else paths.default_data_dir()
+    detect.MANUAL_FILE = data_dir / "launchers.json"
+    journal.JOURNAL_DIR = data_dir / "journal"
+    journal.BACKUP_DIR = data_dir / "backup"
+    channels_swap.SOURCE_DIR = data_dir / "cn_sources"
+    channels_swap.BACKUP_DIR = data_dir / "backup" / "channel"
+
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    httpd.default_out = str(Path(out))  # type: ignore[attr-defined]
+    httpd.default_out = str(data_dir)  # type: ignore[attr-defined]
     update.start_auto()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/?token={TOKEN}"
     print(f"界面地址：{url}", flush=True)
-    print(f"清单与计划输出目录：{Path(out).resolve()}", flush=True)
+    print(f"数据目录：{data_dir.resolve()}", flush=True)
     print("关闭浏览器不会结束服务；在本窗口按 Ctrl+C 停止。", flush=True)
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

@@ -27,6 +27,7 @@ const pickDirRequests = [];
 const launchRequests = [];
 let statusRequests = 0;
 let stopRequests = 0;
+let migrateRequests = 0;
 let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
   if (path === "/api/run") {
@@ -44,6 +45,13 @@ const fetch = (path, options) => {
   if (path === "/api/stop-game") {
     stopRequests += 1;
     return Promise.resolve({ json: async () => ({ ok: true, stopped: ["AzurPromilia.exe"], running: false }) });
+  }
+  if (path === "/api/migrate-out") {
+    migrateRequests += 1;
+    return Promise.resolve({ json: async () => ({ ok: true, moved: 4, skipped: 0, errors: [], dest: "C:/AppData/azp" }) });
+  }
+  if (path === "/api/detect") {
+    return Promise.resolve({ json: async () => ({ ok: true, installs: [], defaults: {}, legacy_out: "", data_dir: "C:/AppData/azp" }) });
   }
   if (path === "/api/launch-game") {
     const body = JSON.parse(options.body);
@@ -352,6 +360,20 @@ async function main() {
   assert.strictEqual(elements.launchDir.disabled, false);
   assert.strictEqual(elements.btnGameUpdate.disabled, false);
   assert.strictEqual(elements.btnLaunchGame.textContent, "启动");
+
+  // 旧版 out 目录迁移弹窗：取消后记录跳过，确认后调用 /api/migrate-out
+  vm.runInContext(`state.migratePrompted = false;`, context);
+  context.confirm = () => false;
+  await context.promptLegacyMigration("D:/Old/out", "C:/AppData/azp");
+  assert.strictEqual(migrateRequests, 0);
+  assert.strictEqual(storeMap.get("azp-skip-migrate"), "D:/Old/out");
+  vm.runInContext(`state.migratePrompted = false;`, context);
+  context.confirm = () => true;
+  await context.promptLegacyMigration("D:/Old/out", "C:/AppData/azp");
+  assert.strictEqual(migrateRequests, 0); // 已跳过不再重复弹窗
+  storeMap.delete("azp-skip-migrate");
+  await context.promptLegacyMigration("D:/Old/out", "C:/AppData/azp");
+  assert.strictEqual(migrateRequests, 1);
 
   console.log("UI runtime OK");
 }

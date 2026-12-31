@@ -65,6 +65,7 @@ function renderUpdate(result) {
 }
 
 const UPDATE_SKIP_KEY = "azp-skip-update";
+const MIGRATE_SKIP_KEY = "azp-skip-migrate";
 const WORKERS_KEY = "azp-workers";
 const LIMIT_MBPS_KEY = "azp-limit-mbps";
 
@@ -698,6 +699,7 @@ async function detect() {
     const data = await call("/api/detect");
     if (data.version) state.version = data.version;
     if (data.user_home) state.userHome = data.user_home;
+    if (data.data_dir) state.dataDir = data.data_dir;
     state.installs = data.installs || [];
     state.defaults = data.defaults || {};
     if (!state.base) {
@@ -715,6 +717,9 @@ async function detect() {
     $("conn").textContent = `已找到 ${launchers.length} 个启动器`;
     $("conn").className = "badge ok";
     log(`检测完成：${launchers.map((x) => x.label).join("、") || "无"}`);
+    if (data.legacy_out) {
+      promptLegacyMigration(data.legacy_out, data.data_dir || "");
+    }
   } catch (err) {
     $("conn").textContent = "检测失败";
     $("conn").className = "badge fail";
@@ -722,6 +727,50 @@ async function detect() {
     log(`检测失败：${err.message}`);
   } finally {
     $("refresh").disabled = false;
+  }
+}
+
+async function promptLegacyMigration(legacyOut, dataDir) {
+  if (!legacyOut || state.migratePrompted) return;
+  const store = storage();
+  if (store && store.getItem(MIGRATE_SKIP_KEY) === legacyOut) return;
+  state.migratePrompted = true;
+  const lines = [
+    `检测到程序旁存在旧版 out 目录：\n${legacyOut}`,
+    `是否将其中的清单、账本、备份、渠道源和启动器记录迁移到新的默认数据目录？\n${dataDir}`,
+  ];
+  const ok = await ask(lines.join("\n\n"), { title: "迁移旧版数据目录", okText: "立即迁移" });
+  if (!ok) {
+    if (store) store.setItem(MIGRATE_SKIP_KEY, legacyOut);
+    return;
+  }
+  log("正在迁移旧版数据目录，请勿关闭页面…");
+  toast("正在迁移旧版数据目录…");
+  try {
+    const r = await call("/api/migrate-out");
+    const extra = r.skipped ? `，跳过已存在 ${r.skipped} 个` : "";
+    const msg = `旧版数据迁移完成：已移动 ${r.moved} 个文件${extra} → ${r.dest}`;
+    log(msg);
+    if (r.errors && r.errors.length) {
+      log(`迁移时有 ${r.errors.length} 个文件失败：${r.errors.slice(0, 3).join("；")}`);
+      toast(`迁移完成但有 ${r.errors.length} 个文件失败`, "fail");
+    } else {
+      toast(`已迁移 ${r.moved} 个旧版数据文件`, "ok");
+    }
+    await detect();
+  } catch (err) {
+    log(`迁移旧版数据失败：${err.message}`);
+    toast(`迁移失败：${err.message}`, "fail");
+  }
+}
+
+async function openDataDir() {
+  try {
+    const r = await call("/api/open-data-dir");
+    log(`已打开数据目录：${r.path}`);
+  } catch (err) {
+    log(`打开数据目录失败：${err.message}`);
+    toast(`打开失败：${err.message}`, "fail");
   }
 }
 
@@ -875,7 +924,6 @@ async function calc() {
       base: state.base,
       target,
       target_dir: $("targetDir").value.trim(),
-      out: "out",
       ...dlOpts,
     });
     state.jobId = r.id;
@@ -1184,7 +1232,7 @@ async function launchGame() {
   state.launching = true;
   syncLaunchState();
   try {
-    const r = await call("/api/launch-game", { target: dir, out: "out" });
+    const r = await call("/api/launch-game", { target: dir });
     const argsText = (r.args || []).length ? ` ${(r.args || []).join(" ")}` : "";
     state.gameRunning = true;
     log(`已启动 ${label}：${r.exe}${argsText}`);
@@ -1360,7 +1408,7 @@ async function runManifests() {
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "[重抓清单] 正在启动…";
   try {
-    const r = await call("/api/run", { action: "manifests", keys: [base, target], out: "out" });
+    const r = await call("/api/run", { action: "manifests", keys: [base, target] });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
@@ -1379,7 +1427,7 @@ async function runJournalClean() {
   $("bar").style.width = "0%";
   $("jobMsg").textContent = "[清理账本] 正在启动…";
   try {
-    const r = await call("/api/run", { action: "journal-clean", out: "out" });
+    const r = await call("/api/run", { action: "journal-clean" });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
@@ -1431,7 +1479,6 @@ async function runMaint(action, title, warning, extra) {
     const r = await call("/api/run", {
       action,
       target: dir,
-      out: "out",
       base: context.base,
       key: context.key,
       ...dlOpts,
@@ -1466,6 +1513,7 @@ $("fbExport").addEventListener("click", () => {
   const ok = downloadDiagnosticFile(buildDiagnosticReport());
   toast(ok ? "已导出脱敏诊断报告 azp-diagnostic.txt" : "当前环境不支持导出文件", ok ? "ok" : "fail");
 });
+$("openDataDir").addEventListener("click", openDataDir);
 $("updateCheck").addEventListener("click", checkUpdate);
 $("calc").addEventListener("click", calc);
 $("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute(); });

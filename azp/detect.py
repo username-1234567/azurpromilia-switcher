@@ -12,6 +12,8 @@ import string
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import paths
+
 try:
     import winreg  # type: ignore
 except ImportError:  # 非 Windows 平台仅支持手动 --launcher 指定
@@ -21,7 +23,7 @@ UNINSTALL_ROOTS = (
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
 )
-MANUAL_FILE = Path("out") / "launchers.json"
+MANUAL_FILE = paths.default_data_dir() / "launchers.json"
 
 
 @dataclass

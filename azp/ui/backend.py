@@ -14,7 +14,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .. import __version__, channels, detect, fetch, journal, manifest, plan, preflight, regions, yostar
+from .. import __version__, channels, detect, fetch, journal, manifest, paths, plan, preflight, regions, yostar
 from ..api import Api
 from . import channels_swap, plans
 
@@ -211,9 +211,13 @@ def detect_all(payload: dict | None = None) -> dict:
                 "game": "", "installed": False, "kind": region.kind,
                 "homepage": region.homepage,
             }))
+    out = Path((payload or {}).get("out") or paths.default_data_dir())
+    legacy = paths.find_legacy_out(out)
     return {
         "version": __version__,
         "user_home": str(Path.home()),
+        "data_dir": str(out.resolve()),
+        "legacy_out": str(legacy) if legacy else "",
         "installs": rows,
         "defaults": defaults,
         "installers": installers,
@@ -239,7 +243,7 @@ def prepare(payload: dict) -> dict:
     if base_dir is None:
         raise ValueError("源区还没有装好的游戏目录")
 
-    out = Path(payload.get("out") or "out")
+    out = Path(payload.get("out") or paths.default_data_dir())
     force = bool(payload.get("force"))
     target_dir = Path(payload["target_dir"]) if payload.get("target_dir") else None
     if target_dir is None:
@@ -432,6 +436,33 @@ def open_path(payload: dict) -> dict:
         raise ValueError(f"只能打开目录：{target}")
     os.startfile(str(target))  # type: ignore[attr-defined]
     return {"path": str(target)}
+
+
+def open_data_dir(payload: dict | None = None) -> dict:
+    out = Path((payload or {}).get("out") or paths.default_data_dir())
+    out.mkdir(parents=True, exist_ok=True)
+    os.startfile(str(out))  # type: ignore[attr-defined]
+    return {"path": str(out.resolve())}
+
+
+def migrate_out(payload: dict | None = None) -> dict:
+    """将程序旁检测到的旧版 out/ 目录迁移到新的默认数据目录。"""
+    from . import jobs
+
+    if jobs.is_running():
+        raise ValueError("当前有任务正在运行，请等待完成后再迁移数据目录")
+    out = Path((payload or {}).get("out") or paths.default_data_dir())
+    legacy = paths.find_legacy_out(out)
+    if legacy is None:
+        return {
+            "source": "",
+            "dest": str(out.resolve()),
+            "moved": 0,
+            "skipped": 0,
+            "errors": [],
+            "removed_source": False,
+        }
+    return paths.migrate_legacy_out(legacy, out)
 
 OFFICIAL_HOSTS = (
     "azurpromilia.manjuu.com",
@@ -709,7 +740,7 @@ def launch_game(payload: dict) -> dict:
         if running:
             raise ValueError(f"检测到游戏正在运行（{', '.join(running)}），不能同时启动多个区")
 
-        out = Path(payload.get("out") or "out")
+        out = Path(payload.get("out") or paths.default_data_dir())
         exe, args = _resolve_launch_command(matched, target, out)
         pid, proc = _spawn_detached(exe, args, target)
         _LAUNCHED_PROC = proc

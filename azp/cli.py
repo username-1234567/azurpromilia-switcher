@@ -22,6 +22,7 @@ from . import (
     link,
     manifest,
     native,
+    paths,
 
     plan,
     preflight,
@@ -32,7 +33,7 @@ from . import (
 )
 from .api import Api
 
-DEFAULT_OUT = Path("out")
+DEFAULT_OUT = paths.default_data_dir()
 PREFS_NAME = "quickstart.json"
 
 
@@ -517,7 +518,7 @@ def cmd_repair(args) -> int:
         sample=args.sample,
         full=args.full,
         dry=args.dry_run,
-        cache=Path("out") / "cache" / "crc64.json",
+        cache=paths.default_data_dir() / "cache" / "crc64.json",
         journal=entry,
     )
     return 0 if not stats["failed"] else 2
@@ -971,7 +972,7 @@ def cmd_verify(args) -> int:
     data = json.loads(Path(args.manifest).read_text("utf-8"))
     root = Path(args.dir)
     print(f"清单 {len(data['files'])} 个 / {fmt_gib(data['total_size'])}")
-    return 0 if _verify_dir(data, root, args.sample, Path("out") / "cache" / "crc64.json") else 2
+    return 0 if _verify_dir(data, root, args.sample, paths.default_data_dir() / "cache" / "crc64.json") else 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1010,8 +1011,9 @@ def build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--yes", action="store_true", help="跳过确认")
     rb.set_defaults(func=cmd_rollback)
 
+    default_out = str(paths.default_data_dir())
     q = sub.add_parser("quickstart", help="交互式向导：一条命令走完全流程")
-    q.add_argument("--out", default=str(DEFAULT_OUT))
+    q.add_argument("--out", default=default_out)
     q.add_argument("--jobs", type=int, default=16, help="下载并发数")
     q.add_argument("--sample", type=int, default=20, help="校验时抽样校验值的文件数")
     q.add_argument("--force", action="store_true", help="强制重抓清单")
@@ -1026,13 +1028,13 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_quickstart)
 
     gu = sub.add_parser("gui", help="启动图形界面（本地网页窗口）")
-    gu.add_argument("--out", default=str(DEFAULT_OUT))
+    gu.add_argument("--out", default=default_out)
     gu.add_argument("--port", type=int, default=0, help="监听端口，默认随机")
     gu.add_argument("--no-browser", action="store_true", help="只启动服务，不自动打开浏览器")
     gu.set_defaults(func=cmd_gui)
 
     m = sub.add_parser("manifests", help="抓取各区逐文件清单")
-    m.add_argument("--out", default=str(DEFAULT_OUT))
+    m.add_argument("--out", default=default_out)
     m.add_argument("--region", action="append", help="只抓指定区（cn/bili/global/jp，见 azp regions）")
     m.add_argument("--force", action="store_true")
     m.set_defaults(func=cmd_manifests)
@@ -1040,7 +1042,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plan", help="生成硬链接 + 增量下载计划")
     pl.add_argument("--base", required=True)
     pl.add_argument("--target", required=True)
-    pl.add_argument("--out", default=str(DEFAULT_OUT))
+    pl.add_argument("--out", default=default_out)
     pl.add_argument("--local", help="额外扫描的本地离线目录（可选；默认不扫描源区清单外及热更新文件）")
     pl.add_argument("--base-dir", help="基区客户端目录；两区校验方式不同时用它逐个核对内容")
     pl.add_argument("--trust-names", action="store_true",
@@ -1107,7 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--no-share", action="store_true", help="不与其他已装区共享硬链接")
     ug.add_argument("--no-clean", action="store_true", help="保留旧版本启动器清单里的废弃文件")
     ug.add_argument("--workers", type=int, default=16, help="下载并发数")
-    ug.add_argument("--out", default=str(DEFAULT_OUT))
+    ug.add_argument("--out", default=default_out)
     ug.add_argument("--dry-run", action="store_true", help="仅预览更新与硬链接去重计划，不改动文件")
     ug.set_defaults(func=cmd_update_game)
 

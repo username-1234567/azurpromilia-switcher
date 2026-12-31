@@ -109,18 +109,18 @@ python -m azp check --base "C:/AzurPromilia/AzurPromilia_Game" --target "C:/Azur
 
 ## 输出、回滚与数据安全
 
-默认输出目录为当前工作目录下的 `out/`：
+默认数据目录位于 `%LOCALAPPDATA%\azurpromilia-switcher`（可用环境变量 `AZP_DATA_DIR` 或 `--out` 自定义；顶栏点「数据目录」可一键打开）。若程序旁存在旧版 `out/` 目录，GUI 启动后会弹窗提示一键迁移：
 
-| 内容         | 位置                                         |
+| 内容         | 位置（相对数据目录）                                         |
 | ---------- | ------------------------------------------ |
-| 清单与索引中间文件  | `out/<区服>/`                                |
-| 计划表        | `out/plan_<源区>_to_<目标区>.csv`               |
-| 写入账本       | `out/journal/`                             |
-| 覆盖备份       | `out/backup/`                              |
-| 渠道源        | `out/cn_sources/`                          |
-| 向导与手动启动器记录 | `out/quickstart.json`、`out/launchers.json` |
+| 清单与索引中间文件  | `<区服>/`                                |
+| 计划表        | `plan_<源区>_to_<目标区>.csv`               |
+| 写入账本       | `journal/`                             |
+| 覆盖备份       | `backup/`                              |
+| 渠道源        | `cn_sources/`                          |
+| 向导与手动启动器记录 | `quickstart.json`、`launchers.json` |
 
-不要随意清理 `out/`；其中的清单、计划、账本和备份是后续修复与回滚的依据。硬链接不是额外副本，共享文件损坏会同时影响多个区。操作前不要移动、改名或删除源区。
+不要随意清理数据目录；其中的清单、计划、账本和备份是后续修复与回滚的依据。硬链接不是额外副本，共享文件损坏会同时影响多个区。操作前不要移动、改名或删除源区。
 
 ## 常见问题
 

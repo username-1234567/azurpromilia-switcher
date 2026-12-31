@@ -296,19 +296,19 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ## 12. 输出与账本
 
-默认均相对当前工作目录的 `out/`：
+默认数据目录位于 `%LOCALAPPDATA%\azurpromilia-switcher`（可通过 `AZP_DATA_DIR` 或 `--out` 覆盖）。若程序旁检测到旧版 `out/` 目录，GUI 会弹窗提示一键迁移并自动修正历史账本中的备份路径。以下路径均相对数据目录：
 
 | 内容 | 位置 |
 |---|---|
-| Manjuu 清单与索引中间文件 | `out/<区服>/manifest.json`、`packageconfig.json`、`index.raw`、`index.csv` |
-| 日服清单 | `out/jp/manifest.json`、`manifest.raw.json` |
-| 计划表 | `out/plan_<源区>_to_<目标区>.csv` |
-| CRC64 缓存 | `out/cache/crc64.json` |
-| 写入账本 | `out/journal/*.json` |
-| 覆盖备份 | `out/backup/<时间>/` |
-| 渠道源与备份 | `out/cn_sources/`、`out/backup/channel/` |
-| 向导记录 | `out/quickstart.json` |
-| 手动启动器记录 | `out/launchers.json` |
+| Manjuu 清单与索引中间文件 | `<区服>/manifest.json`、`packageconfig.json`、`index.raw`、`index.csv` |
+| 日服清单 | `jp/manifest.json`、`manifest.raw.json` |
+| 计划表 | `plan_<源区>_to_<目标区>.csv` |
+| CRC64 缓存 | `cache/crc64.json` |
+| 写入账本 | `journal/*.json` |
+| 覆盖备份 | `backup/<时间>/` |
+| 渠道源与备份 | `cn_sources/`、`backup/channel/` |
+| 向导记录 | `quickstart.json` |
+| 手动启动器记录 | `launchers.json` |
 
 `link`、`fetch`、`finalize`、`repair`、向导、GUI 主任务和 GUI 渠道切换会按实际写入生成账本或备份。不要清理后续修复和回滚仍需使用的 `out/` 内容。
 

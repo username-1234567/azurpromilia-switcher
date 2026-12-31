@@ -13,7 +13,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from .. import fetch, game_update, indexfile, journal, link, manifest as manifest_mod, preflight, remove, repair, yostar
+from .. import fetch, game_update, indexfile, journal, link, manifest as manifest_mod, paths, preflight, remove, repair, yostar
 from . import backend, channels_swap, plans
 
 
@@ -352,7 +352,7 @@ def _execute(job: Job, payload: dict) -> None:
 
 def _execute_maintenance(job: Job, payload: dict) -> None:
     action = str(payload.get("action") or "")
-    out = Path(payload.get("out") or "out")
+    out = Path(payload.get("out") or paths.default_data_dir())
     out.mkdir(parents=True, exist_ok=True)
     journal.JOURNAL_DIR = out / "journal"
     journal.BACKUP_DIR = out / "backup"

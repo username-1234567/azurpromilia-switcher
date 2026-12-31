@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from azp import cli, fetch, game_update, hashes, indexfile, journal, yostar
+from azp import cli, fetch, game_update, hashes, indexfile, journal, paths, yostar
 from azp.ui import backend, jobs
 
 
@@ -478,3 +478,109 @@ class LaunchGameTest(unittest.TestCase):
         self.assertFalse(jobs._is_blocked_while_game_running({"action": "remove", "target": "D:/game", "dry": True}))
         self.assertTrue(jobs._is_blocked_while_game_running({"action": "switch", "plan_id": "p1"}))
         self.assertTrue(jobs._is_blocked_while_game_running({"action": "channel-switch", "target": "D:/game"}))
+
+
+class DataDirAndMigrationTest(unittest.TestCase):
+    def test_default_data_dir_env_and_localappdata(self):
+        with mock.patch.dict(os.environ, {"AZP_DATA_DIR": "D:/CustomAzp"}, clear=False):
+            self.assertEqual(paths.default_data_dir(), Path("D:/CustomAzp"))
+        env = dict(os.environ)
+        env.pop("AZP_DATA_DIR", None)
+        env["LOCALAPPDATA"] = "C:/Users/Test/AppData/Local"
+        with mock.patch.dict(os.environ, env, clear=True):
+            if os.name == "nt":
+                self.assertEqual(
+                    paths.default_data_dir(),
+                    Path("C:/Users/Test/AppData/Local") / paths.APP_DIR_NAME,
+                )
+
+    def test_find_legacy_out_checks_azp_markers_and_avoids_same_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "out"
+            dest = root / "appdata" / paths.APP_DIR_NAME
+            legacy.mkdir()
+            with mock.patch.object(paths, "legacy_out_dir", return_value=legacy):
+                # 空目录或无关文件不算旧版数据目录
+                self.assertIsNone(paths.find_legacy_out(dest))
+                (legacy / "unrelated.txt").write_text("hi", "utf-8")
+                self.assertIsNone(paths.find_legacy_out(dest))
+
+                # 含有效 azp 标记时识别为旧版目录
+                (legacy / "launchers.json").write_text("[]", "utf-8")
+                self.assertEqual(paths.find_legacy_out(dest), legacy.resolve())
+
+                # 与目标目录相同时不提示迁移
+                self.assertIsNone(paths.find_legacy_out(legacy))
+
+    def test_migrate_legacy_out_moves_skips_existing_and_rewrites_journal_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "out"
+            dest = root / "appdata" / paths.APP_DIR_NAME
+            (legacy / "backup" / "20261230").mkdir(parents=True)
+            (legacy / "journal").mkdir(parents=True)
+            (legacy / "cn").mkdir(parents=True)
+            (dest / "cn").mkdir(parents=True)
+
+            saved_bak = (legacy / "backup" / "20261230" / "version").resolve()
+            saved_bak.write_text('{"version":"100"}', "utf-8")
+            (legacy / "launchers.json").write_text('["D:/L"]', "utf-8")
+            (legacy / "cn" / "manifest.json").write_text('{"ver":"old"}', "utf-8")
+            (dest / "cn" / "manifest.json").write_text('{"ver":"new"}', "utf-8")
+            (legacy / "journal" / "20261230-gui.json").write_text(json.dumps({
+                "cmd": "gui",
+                "target": "D:/game",
+                "time": 123,
+                "created": [],
+                "backups": [{"orig": "D:/game/_index/version", "saved": str(saved_bak)}],
+            }), "utf-8")
+
+            res = paths.migrate_legacy_out(legacy, dest)
+            self.assertEqual(res["moved"], 3)
+            self.assertEqual(res["skipped"], 1)
+            self.assertEqual(res["errors"], [])
+            # 已存在文件不被覆盖
+            self.assertEqual((dest / "cn" / "manifest.json").read_text("utf-8"), '{"ver":"new"}')
+            # 迁移后的 launchers.json 与备份存在
+            self.assertEqual((dest / "launchers.json").read_text("utf-8"), '["D:/L"]')
+            new_bak = (dest / "backup" / "20261230" / "version").resolve()
+            self.assertTrue(new_bak.is_file())
+            # 账本里的备份路径已重写到新数据目录
+            jdata = json.loads((dest / "journal" / "20261230-gui.json").read_text("utf-8"))
+            self.assertEqual(Path(jdata["backups"][0]["saved"]).resolve(), new_bak)
+
+    def test_backend_detect_all_reports_legacy_out_and_migrates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "out"
+            dest = root / "appdata" / paths.APP_DIR_NAME
+            legacy.mkdir()
+            (legacy / "launchers.json").write_text("[]", "utf-8")
+
+            with mock.patch.object(paths, "legacy_out_dir", return_value=legacy), \
+                 mock.patch.object(backend, "_install_rows", return_value=[]), \
+                 mock.patch.object(backend, "find_installers", return_value={}), \
+                 mock.patch.object(jobs, "is_running", return_value=False):
+                info = backend.detect_all({"out": str(dest)})
+                self.assertEqual(Path(info["data_dir"]).resolve(), dest.resolve())
+                self.assertEqual(Path(info["legacy_out"]).resolve(), legacy.resolve())
+
+                res = backend.migrate_out({"out": str(dest)})
+                self.assertEqual(res["moved"], 1)
+                self.assertTrue(res["removed_source"])
+
+                after = backend.detect_all({"out": str(dest)})
+                self.assertEqual(after["legacy_out"], "")
+
+    def test_server_send_ignores_client_disconnect(self):
+        from azp.ui import server
+
+        handler = server.Handler.__new__(server.Handler)
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler.wfile = mock.Mock()
+        handler.wfile.write.side_effect = ConnectionAbortedError(10053, "aborted")
+        # 客户端提前断开连接时不应抛出异常或刷屏堆栈
+        handler._send(200, b'{"ok":true}')

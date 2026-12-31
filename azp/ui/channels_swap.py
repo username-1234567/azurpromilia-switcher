@@ -16,12 +16,12 @@ import shutil
 import time
 from pathlib import Path
 
-from .. import preflight
+from .. import paths, preflight
 
 SERVERS = ("official", "bilibili")
 LABELS = {"official": "官服", "bilibili": "哔哩哔哩服"}
-SOURCE_DIR = Path("out") / "cn_sources"
-BACKUP_DIR = Path("out") / "backup" / "channel"
+SOURCE_DIR = paths.default_data_dir() / "cn_sources"
+BACKUP_DIR = paths.default_data_dir() / "backup" / "channel"
 
 
 class ChannelError(RuntimeError):
