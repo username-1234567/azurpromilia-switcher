@@ -87,33 +87,50 @@ def find_legacy_out(target_dir: Path | None = None) -> Path | None:
     return legacy_res
 
 
-def _rewrite_journal_backups(journal_file: Path, src_root: Path, dst_root: Path) -> None:
-    """迁移账本后修正 backups[].saved 中指向旧 out/ 的路径，保证历史回滚继续可用。"""
+def _norm_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _rewrite_journal_backups(
+    journal_file: Path,
+    moved_map: dict[str, Path],
+) -> tuple[str | None, list[tuple[Path, Path]]]:
+    """仅修正实际已迁移的备份路径；写回失败时返回错误信息与关联的已迁移备份列表。"""
     try:
         data = json.loads(journal_file.read_text("utf-8"))
-    except (OSError, ValueError):
-        return
+    except (OSError, ValueError) as exc:
+        return f"读取账本失败：{exc}", []
     backups = data.get("backups")
     if not isinstance(backups, list) or not backups:
-        return
+        return None, []
     changed = False
+    referenced_moves: list[tuple[Path, Path]] = []
     for item in backups:
         if not isinstance(item, dict) or not item.get("saved"):
             continue
         try:
-            saved = Path(str(item["saved"])).resolve()
-            rel = saved.relative_to(src_root)
-        except (OSError, ValueError):
+            old_saved = Path(str(item["saved"])).resolve()
+        except OSError:
             continue
-        item["saved"] = str((dst_root / rel).resolve())
+        new_saved = moved_map.get(_norm_path_key(old_saved))
+        if new_saved is None:
+            continue
+        referenced_moves.append((old_saved, new_saved))
+        item["saved"] = str(new_saved)
         changed = True
-    if changed:
+    if not changed:
+        return None, []
+    tmp = journal_file.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        os.replace(tmp, journal_file)
+    except OSError as exc:
         try:
-            tmp = journal_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
-            os.replace(tmp, journal_file)
+            tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        return f"更新账本备份路径失败：{exc}", referenced_moves
+    return None, referenced_moves
 
 
 def migrate_legacy_out(src: Path, dst: Path) -> dict:
@@ -129,7 +146,8 @@ def migrate_legacy_out(src: Path, dst: Path) -> dict:
     moved = 0
     skipped = 0
     errors: list[str] = []
-    migrated_journals: list[Path] = []
+    moved_map: dict[str, Path] = {}
+    migrated_journals: list[tuple[Path, Path, Path]] = []
 
     for dirpath, _dirs, names in os.walk(src_root):
         for name in names:
@@ -138,29 +156,50 @@ def migrate_legacy_out(src: Path, dst: Path) -> dict:
                 rel = file_path.relative_to(src_root)
             except ValueError:
                 continue
-            target = dst_root / rel
+            target = (dst_root / rel).resolve()
             if target.exists():
                 skipped += 1
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
+                src_resolved = file_path.resolve()
                 shutil.move(str(file_path), str(target))
                 moved += 1
+                moved_map[_norm_path_key(src_resolved)] = target
                 if len(rel.parts) == 2 and rel.parts[0].lower() == "journal" and target.suffix.lower() == ".json":
-                    migrated_journals.append(target)
+                    migrated_journals.append((rel, src_resolved, target))
             except OSError as exc:
                 errors.append(f"{rel.as_posix()}: {exc}")
 
-    for jfile in migrated_journals:
-        _rewrite_journal_backups(jfile, src_root, dst_root)
+    for rel, orig_jfile, new_jfile in migrated_journals:
+        err, referenced_moves = _rewrite_journal_backups(new_jfile, moved_map)
+        if err:
+            errors.append(f"{rel.as_posix()}: {err}")
+            # 尽力把该账本及其关联备份迁回旧目录，保持可重试与历史回滚可用
+            for old_bak, new_bak in referenced_moves:
+                if new_bak.exists() and not old_bak.exists():
+                    try:
+                        old_bak.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(new_bak), str(old_bak))
+                        moved = max(0, moved - 1)
+                    except OSError:
+                        pass
+            if new_jfile.exists() and not orig_jfile.exists():
+                try:
+                    orig_jfile.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(new_jfile), str(orig_jfile))
+                    moved = max(0, moved - 1)
+                except OSError:
+                    pass
 
-    # 自底向上清理已搬空的旧目录
-    for dirpath, _dirs, _names in os.walk(src_root, topdown=False):
-        folder = Path(dirpath)
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
+    # 仅在没有迁移或账本更新错误时清理已搬空的旧目录
+    if not errors:
+        for dirpath, _dirs, _names in os.walk(src_root, topdown=False):
+            folder = Path(dirpath)
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
 
     return {
         "source": str(src_root),

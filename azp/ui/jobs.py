@@ -85,6 +85,24 @@ class Job:
 _JOBS: dict[str, Job] = {}
 _LOCK = threading.Lock()
 _CURRENT: str | None = None
+_MIGRATING = False
+
+
+@contextlib.contextmanager
+def migration_guard():
+    """在数据目录迁移期间互斥阻塞后台任务，防止并发读写同一数据目录。"""
+    global _MIGRATING
+    with _LOCK:
+        if _MIGRATING:
+            raise ValueError("正在迁移数据目录，请勿重复操作")
+        if _CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running":
+            raise ValueError("当前有任务正在运行，请等待完成后再迁移数据目录")
+        _MIGRATING = True
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _MIGRATING = False
 
 
 def _on_link(job: Job, stats: link.LinkStats) -> None:
@@ -171,6 +189,8 @@ def start(payload: dict) -> dict:
                 f"检测到游戏正在运行（{', '.join(running)}），请先停止游戏后再执行该操作"
             )
     with _LOCK:
+        if _MIGRATING:
+            raise ValueError("正在迁移数据目录，请等待完成后再启动任务")
         if _CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running":
             raise ValueError("已有任务在运行")
         job = Job()
@@ -625,8 +645,9 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         )
         if _stop_if_cancelled(job):
             return
-        if not dry and res.failed:
-            raise RuntimeError(f"{len(res.failed)} 个文件解除硬链接失败")
+        if res.failed:
+            prefix = "扫描不完整，" if dry else ""
+            raise RuntimeError(f"{prefix}{len(res.failed)} 个目录或文件处理失败")
         job.result = {"detach": res.to_dict()}
         code = 0
     elif action == "remove":

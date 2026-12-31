@@ -152,9 +152,9 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 ## 6. 分步执行：国服到台服
 
-以下示例使用 cmd 语法。先按实际路径设置变量（`OUT` 与默认数据目录一致，也可通过 `--out` 自定义）：
+以下示例使用 cmd 语法。先按实际路径设置变量（优先沿用 `AZP_DATA_DIR`，未设置时使用默认数据目录）：
 
-    set "OUT=%LOCALAPPDATA%\azurpromilia-switcher"
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "TGT=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
 
@@ -167,13 +167,13 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 ### 6.2 获取清单
 
-    python -m azp manifests --region cn --region global --force
+    python -m azp manifests --out "%OUT%" --region cn --region global --force
 
 清单位于 `%OUT%\cn\` 和 `%OUT%\global\`。接口失败时先检查 `regions` 配置、启动器识别和网络。
 
 ### 6.3 生成计划
 
-    python -m azp plan --base cn --target global
+    python -m azp plan --out "%OUT%" --base cn --target global
 
 默认生成 `%OUT%\plan_cn_to_global.csv`。可通过 `--csv` 指定其他计划文件。独立 `plan` 的 `--dry-run` 不会改变其只写计划、不写客户端目录的行为。
 
@@ -209,12 +209,12 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 分步示例：
 
-    set "OUT=%LOCALAPPDATA%\azurpromilia-switcher"
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "JP=C:/AZUPRO_JP"
 
-    python -m azp manifests --region jp
-    python -m azp plan --base cn --target jp --base-dir "%BASE%"
+    python -m azp manifests --out "%OUT%" --region jp
+    python -m azp plan --out "%OUT%" --base cn --target jp --base-dir "%BASE%"
     python -m azp link --plan "%OUT%/plan_cn_to_jp.csv" --base "%BASE%" --target "%JP%"
     python -m azp fetch --plan "%OUT%/plan_cn_to_jp.csv" --target "%JP%"
     python -m azp finalize --target "%JP%" --manifest "%OUT%/jp/manifest.json"
@@ -236,11 +236,11 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 例如以台服为源添加日服：
 
-    set "OUT=%LOCALAPPDATA%\azurpromilia-switcher"
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "GL=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
     set "JP=C:/AZUPRO_JP"
 
-    python -m azp plan --base global --target jp --base-dir "%GL%"
+    python -m azp plan --out "%OUT%" --base global --target jp --base-dir "%GL%"
     python -m azp link --plan "%OUT%/plan_global_to_jp.csv" --base "%GL%" --target "%JP%"
     python -m azp fetch --plan "%OUT%/plan_global_to_jp.csv" --target "%JP%"
     python -m azp finalize --target "%JP%" --manifest "%OUT%/jp/manifest.json"
@@ -300,6 +300,9 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 11.1 增量导出
 
+发送端先初始化数据目录变量 `OUT`：
+
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     python -m azp export --plan "%OUT%/plan_cn_to_global.csv" --source "C:/AzurPromilia/AzurPromilia_Game" --dest "D:/handoff"
 
 同分区暂存可加 `--hardlink`，减少额外占用。导出目录中的 `_handoff.csv` 用于记录交接信息。
@@ -312,6 +315,9 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 11.3 导入
 
+接收端先初始化数据目录变量 `OUT`（或直接指向实际计划 CSV 路径）：
+
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     python -m azp import --plan "%OUT%/plan_cn_to_global.csv" --source "//HOST/share/handoff" --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
 
 确认无误后去掉 `--dry-run`。导入只处理计划中需要下载的部分，之后仍可使用相同计划执行 `fetch` 补齐其他文件。
@@ -337,6 +343,8 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 ## 13. 回滚、删除与硬链接管理
 
 ### 13.1 回滚
+
+若 GUI 或 `quickstart` 使用了自定义 `--out` 目录，运行命令行 `rollback`（含预览和正式执行）前请先将 `AZP_DATA_DIR` 设为同一目录，例如 `set "AZP_DATA_DIR=D:/azp-data"`。
 
 先预览：
 

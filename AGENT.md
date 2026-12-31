@@ -58,9 +58,9 @@
 
 ## 5. 标准分步流程
 
-以下以国服到台服为例（cmd 语法）：
+以下以国服到台服为例（cmd 语法，优先沿用已设置的 `AZP_DATA_DIR`）：
 
-    set "OUT=%LOCALAPPDATA%\azurpromilia-switcher"
+    if defined AZP_DATA_DIR (set "OUT=%AZP_DATA_DIR%") else (set "OUT=%LOCALAPPDATA%\azurpromilia-switcher")
     set "BASE=C:/AzurPromilia/AzurPromilia_Game"
     set "TGT=C:/AzurPromiliaGlobal/AzurPromilia_TC_game"
 
@@ -69,8 +69,8 @@
 | 步骤 | 命令 | 通过标准 |
 |---|---|---|
 | 1 | `azp.exe check --base "%BASE%" --target "%TGT%"` | 无致命检查项 |
-| 2 | `azp.exe manifests --region cn --region global --force` | 两区清单均成功生成 |
-| 3 | `azp.exe plan --base cn --target global` | 链接、下载和新增占用合理 |
+| 2 | `azp.exe manifests --out "%OUT%" --region cn --region global --force` | 两区清单均成功生成 |
+| 3 | `azp.exe plan --out "%OUT%" --base cn --target global` | 链接、下载和新增占用合理 |
 | 4 | `azp.exe link --plan "%OUT%/plan_cn_to_global.csv" --base "%BASE%" --target "%TGT%"` | 失败数为 0 |
 | 5 | `azp.exe fetch --plan "%OUT%/plan_cn_to_global.csv" --target "%TGT%" --workers 16` | 失败数为 0 |
 | 6 | `azp.exe finalize --target "%TGT%" --manifest "%OUT%/global/manifest.json" --index-csv "%OUT%/global/index.csv" --paths-from "%BASE%"` | 索引写入成功 |

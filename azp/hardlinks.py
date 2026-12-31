@@ -21,10 +21,11 @@ from . import preflight
 
 def _is_reparse_point(path: Path) -> bool:
     try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        return stat.S_ISLNK(st.st_mode) or bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
     except OSError:
         return False
-    return path.is_symlink() or bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 @dataclass
@@ -97,6 +98,26 @@ class DetachResult:
         }
 
 
+def _dedupe_non_overlapping_roots(roots: list[Path | str]) -> list[Path]:
+    """去重并折叠互相包含的目录，保证结果与传入顺序无关且不会虚增节省空间。"""
+    resolved: list[Path] = []
+    for raw in roots:
+        try:
+            cand = Path(raw).resolve()
+        except OSError:
+            continue
+        if cand.is_dir():
+            resolved.append(cand)
+    # 按路径层级从浅到深排序，父目录优先保留，子目录自动跳过
+    resolved.sort(key=lambda p: (len(p.parts), str(p).lower()))
+    selected: list[Path] = []
+    for cand in resolved:
+        if cand in selected or any(parent in cand.parents for parent in selected):
+            continue
+        selected.append(cand)
+    return selected
+
+
 def audit(
     roots: list[Path | str],
     *,
@@ -104,20 +125,12 @@ def audit(
 ) -> AuditResult:
     """只读统计多个客户端目录的硬链接共享与磁盘节省情况。"""
     result = AuditResult()
-    seen_roots: set[Path] = set()
     seen_inodes: set[tuple] = set()
+    clean_roots = _dedupe_non_overlapping_roots(roots)
 
-    for raw in roots:
+    for root in clean_roots:
         if cancel_event is not None and cancel_event.is_set():
             break
-        try:
-            root = Path(raw).resolve()
-        except OSError:
-            continue
-        if root in seen_roots or not root.is_dir():
-            continue
-        seen_roots.add(root)
-
         dstat = AuditDirStat(path=str(root))
         for dirpath, dirs, names in os.walk(root):
             if cancel_event is not None and cancel_event.is_set():
@@ -153,24 +166,142 @@ def audit(
     return result
 
 
+def _safe_unlink_temp(tmp: Path) -> None:
+    try:
+        if tmp.exists():
+            try:
+                tmp.chmod(0o666)
+            except OSError:
+                pass
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _replace_preserving_shared_inode(tmp: Path, path: Path, orig_mode: int) -> None:
+    """替换只读目标硬链接时，确保共享原 inode 的权限/属性在成功与失败时均被完整还原。"""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class _FILE_BASIC_INFO(ctypes.Structure):
+            _fields_ = [
+                ("CreationTime", wintypes.LARGE_INTEGER),
+                ("LastAccessTime", wintypes.LARGE_INTEGER),
+                ("LastWriteTime", wintypes.LARGE_INTEGER),
+                ("ChangeTime", wintypes.LARGE_INTEGER),
+                ("FileAttributes", wintypes.DWORD),
+            ]
+
+        FILE_READ_ATTRIBUTES = 0x0080
+        FILE_WRITE_ATTRIBUTES = 0x0100
+        FILE_SHARE_ALL = 0x00000007
+        OPEN_EXISTING = 3
+        FILE_BASIC_INFO_CLASS = 0
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        kernel32 = ctypes.windll.kernel32
+
+        handle = kernel32.CreateFileW(
+            str(path),
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            0,
+            None,
+        )
+        if handle == INVALID_HANDLE_VALUE:
+            # 无法持有原 inode 句柄，绝不盲改共享 inode 权限
+            raise PermissionError(f"无法替换只读共享文件：{path}")
+        orig_info = _FILE_BASIC_INFO()
+        got_info = bool(kernel32.GetFileInformationByHandleEx(
+            handle, FILE_BASIC_INFO_CLASS, ctypes.byref(orig_info), ctypes.sizeof(orig_info),
+        ))
+        FILE_ATTRIBUTE_READONLY = 0x0001
+        orig_ref = path.with_name(f".{path.name}.azporig.{uuid.uuid4().hex[:8]}")
+        renamed_orig = False
+        try:
+            if not got_info:
+                raise PermissionError(f"无法读取原文件属性：{path}")
+            writable_attrs = (orig_info.FileAttributes & ~FILE_ATTRIBUTE_READONLY) or 0x0080
+            writable_info = _FILE_BASIC_INFO(
+                CreationTime=0,
+                LastAccessTime=0,
+                LastWriteTime=0,
+                ChangeTime=0,
+                FileAttributes=writable_attrs,
+            )
+            if not kernel32.SetFileInformationByHandle(
+                handle, FILE_BASIC_INFO_CLASS, ctypes.byref(writable_info), ctypes.sizeof(writable_info),
+            ):
+                raise PermissionError(f"无法临时解除只读属性：{path}")
+            os.replace(path, orig_ref)
+            renamed_orig = True
+            try:
+                os.replace(tmp, path)
+            except Exception:
+                # 替换失败时立即把原硬链接移回原位
+                try:
+                    os.replace(orig_ref, path)
+                    renamed_orig = False
+                except OSError:
+                    pass
+                raise
+            # 此时原共享 inode 仍处于可写状态，先删除临时目录项，再恢复原 inode 的只读属性
+            orig_ref.unlink()
+            renamed_orig = False
+        finally:
+            try:
+                if got_info:
+                    restore_info = _FILE_BASIC_INFO(
+                        CreationTime=0,
+                        LastAccessTime=0,
+                        LastWriteTime=0,
+                        ChangeTime=0,
+                        FileAttributes=orig_info.FileAttributes,
+                    )
+                    kernel32.SetFileInformationByHandle(
+                        handle, FILE_BASIC_INFO_CLASS, ctypes.byref(restore_info), ctypes.sizeof(restore_info),
+                    )
+            finally:
+                kernel32.CloseHandle(handle)
+                if renamed_orig and orig_ref.exists() and not path.exists():
+                    try:
+                        os.replace(orig_ref, path)
+                    except OSError:
+                        pass
+        return
+
+    # POSIX：用已打开的 fd 锚定原共享 inode，替换后按原权限恢复原 inode
+    orig_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fchmod(orig_fd, orig_mode | stat.S_IWUSR)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.fchmod(orig_fd, orig_mode)
+        except OSError:
+            pass
+        os.close(orig_fd)
+
+
 def _atomic_detach_file(path: Path) -> bool:
     """把单个硬链接文件原地原子复制为独立副本；若已独立则返回 False。"""
     st = path.stat()
     if st.st_nlink <= 1:
         return False
+    orig_mode = stat.S_IMODE(st.st_mode)
     tmp = path.with_name(f".{path.name}.azpdetach.{uuid.uuid4().hex[:8]}")
     try:
         shutil.copy2(path, tmp)
         try:
             os.replace(tmp, path)
         except PermissionError:
-            path.chmod(0o666)
-            os.replace(tmp, path)
+            if orig_mode & stat.S_IWUSR:
+                raise
+            _replace_preserving_shared_inode(tmp, path, orig_mode)
     except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _safe_unlink_temp(tmp)
         raise
     return True
 
@@ -197,21 +328,53 @@ def detach(
             )
 
     linked_entries: list[tuple[Path, int]] = []
-    for dirpath, dirs, names in os.walk(root):
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        dirs[:] = [d for d in dirs if not _is_reparse_point(Path(dirpath) / d)]
-        base = Path(dirpath)
-        for name in names:
-            fp = base / name
-            if _is_reparse_point(fp):
-                continue
-            try:
-                st = fp.stat()
-            except OSError:
-                continue
-            if st.st_nlink > 1:
-                linked_entries.append((fp, st.st_size))
+    scan_errors: list[tuple[str, str]] = []
+    walk_cancelled = False
+
+    def _on_walk_error(exc: OSError) -> None:
+        raw_path = getattr(exc, "filename", None) or str(root)
+        try:
+            rel = Path(raw_path).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            rel = str(raw_path)
+        scan_errors.append((rel, str(exc)))
+
+    if cancel_event is not None and cancel_event.is_set():
+        walk_cancelled = True
+    else:
+        for dirpath, dirs, names in os.walk(root, onerror=_on_walk_error):
+            if cancel_event is not None and cancel_event.is_set():
+                walk_cancelled = True
+                break
+            dirs[:] = [d for d in dirs if not _is_reparse_point(Path(dirpath) / d)]
+            base = Path(dirpath)
+            for name in names:
+                if cancel_event is not None and cancel_event.is_set():
+                    walk_cancelled = True
+                    break
+                fp = base / name
+                if _is_reparse_point(fp):
+                    continue
+                try:
+                    st = fp.stat()
+                except OSError as exc:
+                    rel = fp.relative_to(root).as_posix()
+                    scan_errors.append((rel, str(exc)))
+                    continue
+                if st.st_nlink > 1:
+                    linked_entries.append((fp, st.st_size))
+            if walk_cancelled:
+                break
+
+    if walk_cancelled:
+        res = DetachResult(
+            target=str(root),
+            failed=list(scan_errors),
+            dry=dry,
+            cancelled=True,
+        )
+        print("已取消解除硬链接扫描。")
+        return res
 
     need_bytes = sum(sz for _, sz in linked_entries)
     free_bytes = shutil.disk_usage(root).free
@@ -223,6 +386,7 @@ def detach(
         need_bytes=need_bytes,
         free_bytes=free_bytes,
         enough_space=enough_space,
+        failed=list(scan_errors),
         dry=dry,
     )
 
@@ -230,6 +394,10 @@ def detach(
         f"目标 {root}：发现 {res.linked_files:,} 个硬链接文件，"
         f"解绑需新增占用 {need_bytes / 2**30:.2f} GiB（当前可用 {free_bytes / 2**30:.2f} GiB）"
     )
+    if scan_errors:
+        print(f"  [!] 扫描时有 {len(scan_errors):,} 个目录或文件无法读取，扫描不完整")
+        for rel, err in scan_errors[:10]:
+            print(f"    ! {rel}: {err}")
     if not enough_space:
         msg = (
             f"目标盘剩余空间不足：解除硬链接需要 {need_bytes / 2**30:.2f} GiB，"

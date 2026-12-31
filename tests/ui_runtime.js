@@ -487,6 +487,29 @@ async function main() {
   assert.strictEqual(storeMap.get("azp-lang"), "zh-TW");
   assert.strictEqual(context.regionLabel("cn", "国服"), "國服");
   assert.strictEqual(elements.btnLaunchGame.textContent, "啟動");
+
+  // 切换语言时必须保留已选中的 target，避免与已计算计划不一致
+  vm.runInContext(`
+    state.base = "cn";
+    state.target = "jp";
+    state.planId = "jp-plan";
+    state.lastPlan = {
+      base: { game: "D:/cn" },
+      target: { key: "jp", label: "日服", dir: "D:/AZUPRO_JP" },
+      stats: { link_files: 1, ready_files: 0, download_files: 0, download_bytes: 0, total_bytes: 10 },
+      env_ok: true,
+    };
+    state.installs = [
+      { key: "cn", label: "国服", root: "D:/cn", game: "D:/cn", installed: true, kind: "manjuu" },
+      { key: "global", label: "台服", root: "D:/gl", game: "", installed: false, kind: "manjuu" },
+      { key: "jp", label: "日服", root: "D:/jp", game: "", installed: false, kind: "yostar" },
+    ];
+  `, context);
+  context.setLang("ja", false);
+  assert.strictEqual(vm.runInContext("state.target", context), "jp");
+  assert.strictEqual(elements.target.value, "jp");
+  assert.strictEqual(vm.runInContext("state.planId", context), "jp-plan");
+
   context.setLang("zh-CN", false);
 
   console.log("UI runtime OK");

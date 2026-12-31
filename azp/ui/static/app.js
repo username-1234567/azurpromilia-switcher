@@ -817,8 +817,10 @@ async function switchChannel(to) {
 
 function renderTargets() {
   const select = $("target");
+  const prevTarget = state.target || select.value || "";
   select.innerHTML = "";
   const baseGroup = state.base === "bili" ? "cn" : state.base;
+  const available = [];
   for (const item of state.installs) {
     if (!item.key || item.key === "bili"
         || item.key === baseGroup || item.kind === "unknown") continue;
@@ -829,6 +831,7 @@ function renderTargets() {
       ? t("opt_installed", { label })
       : item.root ? t("opt_launcher_only", { label }) : t("opt_need_launcher", { label });
     select.appendChild(option);
+    available.push(item.key);
   }
   if (!select.options.length) {
     const option = document.createElement("option");
@@ -836,7 +839,15 @@ function renderTargets() {
     option.textContent = t("no_other_region");
     select.appendChild(option);
   }
-  state.target = select.value;
+  if (prevTarget && available.includes(prevTarget)) {
+    select.value = prevTarget;
+    state.target = prevTarget;
+  } else {
+    state.target = select.value;
+    if (available.length && prevTarget && prevTarget !== state.target) {
+      invalidatePlan();
+    }
+  }
   updateTargetHint();
   select.onchange = () => {
     invalidatePlan();
@@ -1501,6 +1512,8 @@ function profileRegion() {
 async function refreshProfiles() {
   const select = $("profileList");
   if (!select) return;
+  const gen = (state.profileReqGen || 0) + 1;
+  state.profileReqGen = gen;
   const item = selectedLaunchItem();
   if (!item) {
     select.innerHTML = `<option value="">${escapeHtml(t("profile_no_client"))}</option>`;
@@ -1508,9 +1521,11 @@ async function refreshProfiles() {
     syncLaunchState();
     return;
   }
+  const reqDir = item.game;
   const region = profileRegion();
   try {
     const r = await call("/api/profiles", { region });
+    if (gen !== state.profileReqGen || $("launchDir").value !== reqDir) return;
     const list = r.profiles || [];
     const prev = select.value;
     select.innerHTML = "";
@@ -1531,6 +1546,7 @@ async function refreshProfiles() {
       if ($("profileHint")) $("profileHint").textContent = t("profile_count", { count: list.length });
     }
   } catch (err) {
+    if (gen !== state.profileReqGen || $("launchDir").value !== reqDir) return;
     if ($("profileHint")) $("profileHint").textContent = err.message;
   }
   syncLaunchState();

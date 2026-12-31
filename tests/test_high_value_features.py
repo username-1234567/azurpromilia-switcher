@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from azp import cli, detect, hardlinks, profiles
+from azp import cli, detect, hardlinks, paths, profiles
 from azp.ui import backend, channels_swap, jobs, server
 
 
@@ -130,6 +132,73 @@ class ChannelSwapEnhancedTest(unittest.TestCase):
             self.assertTrue(repaired["consistent"])
             self.assertFalse(repaired["has_bl_platform"])
 
+    def test_cefview_detects_same_size_change_in_non_libcef_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "cn_sources"
+            bak_dir = base / "backup"
+            off_client = base / "off"
+            bili_client = base / "bili"
+            big_cef = b"X" * (4 * 1024 * 1024 + 16)
+            _make_cn_client(off_client, cfg=b"OFF", has_bl=False, cef=big_cef)
+            _make_cn_client(bili_client, cfg=b"BILI", has_bl=True, cef=big_cef)
+            (off_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "CefView" / "resources.pak").write_bytes(b"OLD")
+            (bili_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "CefView" / "resources.pak").write_bytes(b"NEW")
+            channels_swap.extract(off_client, "official", source_dir=src_dir)
+            channels_swap.extract(bili_client, "bilibili", source_dir=src_dir)
+
+            details: dict = {}
+            with mock.patch("azp.preflight.running_games", return_value=[]):
+                channels_swap.switch(
+                    off_client, "official", "bilibili",
+                    source_dir=src_dir, backup_dir=bak_dir, details=details,
+                )
+            self.assertFalse(details["incremental"])
+            res_bytes = (off_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "CefView" / "resources.pak").read_bytes()
+            self.assertEqual(res_bytes, b"NEW")
+
+    def test_failed_switch_rolls_back_and_never_pollutes_cached_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "cn_sources"
+            bak_dir = base / "backup"
+            off_client = base / "off"
+            bili_client = base / "bili"
+            _make_cn_client(off_client, cfg=b"OFF", has_bl=False, sdk_tag=b"OFF-DLL")
+            _make_cn_client(bili_client, cfg=b"BILI", has_bl=True, sdk_tag=b"BILI-DLL")
+            channels_swap.extract(off_client, "official", source_dir=src_dir)
+            channels_swap.extract(bili_client, "bilibili", source_dir=src_dir)
+
+            real_copy2 = shutil.copy2
+
+            def fail_on_dll(src, dst, *args, **kwargs):
+                if Path(src).name == "union_pcsdk.dll" and str(off_client) in str(dst):
+                    raise OSError("disk full")
+                return real_copy2(src, dst, *args, **kwargs)
+
+            with mock.patch("azp.preflight.running_games", return_value=[]), \
+                 mock.patch("shutil.copy2", side_effect=fail_on_dll):
+                with self.assertRaises(OSError):
+                    channels_swap.switch(
+                        off_client, "official", "bilibili",
+                        source_dir=src_dir, backup_dir=bak_dir,
+                    )
+
+            # 模拟残缺目录（例如回滚亦未完成留下缺少核心 DLL 的 B 服目录）
+            (off_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "union_pcsdk.dll").unlink(missing_ok=True)
+            (off_client / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "BLPlatform64").mkdir(exist_ok=True)
+            (off_client / "mj_sdk" / "res" / "app_config.dat").write_bytes(b"BILI")
+
+            # 切回官服时绝不能把缺少核心 DLL 的残缺 B 服 SDK 覆盖进已有的完好 B 服源
+            details: dict = {}
+            with mock.patch("azp.preflight.running_games", return_value=[]):
+                channels_swap.switch(
+                    off_client, "bilibili", "official",
+                    source_dir=src_dir, backup_dir=bak_dir, details=details,
+                )
+            self.assertFalse(details["refreshed_source"])
+            self.assertTrue((src_dir / "bilibili" / "Plugins_mj_sdk" / "union_pcsdk.dll").is_file())
+
 
 class HardlinksAuditAndDetachTest(unittest.TestCase):
     def test_audit_and_detach_preserve_source_and_check_space(self):
@@ -225,6 +294,132 @@ class HardlinksAuditAndDetachTest(unittest.TestCase):
             self.assertEqual(snap2["status"], "done", snap2["error"])
             self.assertEqual(snap2["result"]["detach"]["detached_files"], 1)
 
+    def test_audit_overlapping_roots_and_detach_edge_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "Parent"
+            child = parent / "Child"
+            child.mkdir(parents=True)
+            f = child / "data.bin"
+            f.write_bytes(b"1234")
+
+            # 父子目录同时传入不应虚增节省空间，且与顺序无关
+            res_pc = hardlinks.audit([parent, child])
+            res_cp = hardlinks.audit([child, parent])
+            self.assertEqual(res_pc.saved_bytes, 0)
+            self.assertEqual(res_cp.saved_bytes, 0)
+            self.assertEqual(res_pc.logical_bytes, 4)
+            self.assertEqual(res_cp.logical_bytes, 4)
+
+            # 扫描阶段已取消应返回 cancelled=True
+            ev = threading.Event()
+            ev.set()
+            cancelled_res = hardlinks.detach(parent, dry=True, cancel_event=ev)
+            self.assertTrue(cancelled_res.cancelled)
+
+            # 只读共享硬链接解绑后应保留源 inode 的只读属性
+            src_dir = root / "SRC"
+            tgt_dir = root / "TGT"
+            src_dir.mkdir()
+            tgt_dir.mkdir()
+            sfile = src_dir / "ro.pak"
+            tfile = tgt_dir / "ro.pak"
+            sfile.write_bytes(b"READONLY")
+            os.link(sfile, tfile)
+            sfile.chmod(0o444)
+            try:
+                with mock.patch("azp.preflight.running_games", return_value=[]):
+                    done = hardlinks.detach(tgt_dir, dry=False)
+                self.assertEqual(done.detached_files, 1)
+                self.assertEqual(done.failed, [])
+                self.assertEqual(sfile.stat().st_nlink, 1)
+                self.assertEqual(tfile.stat().st_nlink, 1)
+                self.assertFalse(bool(sfile.stat().st_mode & stat.S_IWUSR))
+            finally:
+                for p in (sfile, tfile):
+                    if p.exists():
+                        p.chmod(0o666)
+
+            # 发现阶段 stat 报错必须记入 failed，不能静默报告成功
+            t2 = tgt_dir / "a.bin"
+            t2.write_bytes(b"abc")
+            real_stat = Path.stat
+
+            def deny_stat(self_p, *args, **kwargs):
+                if self_p.name == "a.bin":
+                    raise PermissionError("access denied")
+                return real_stat(self_p, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", deny_stat):
+                bad_preview = hardlinks.detach(tgt_dir, dry=True)
+            self.assertEqual(len(bad_preview.failed), 1)
+            self.assertEqual(bad_preview.failed[0][0], "a.bin")
+
+
+class MigrationAndBackendSafetyTest(unittest.TestCase):
+    def test_migration_preserves_unmoved_backup_ref_and_reports_rewrite_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy = root / "legacy"
+            dest = root / "dest"
+            (legacy / "journal").mkdir(parents=True)
+            (legacy / "backup" / "2026").mkdir(parents=True)
+            (dest / "backup" / "2026").mkdir(parents=True)
+
+            old_bak = legacy / "backup" / "2026" / "idx"
+            old_bak.write_bytes(b"original")
+            colliding = dest / "backup" / "2026" / "idx"
+            colliding.write_bytes(b"unrelated")
+
+            jfile = legacy / "journal" / "j1.json"
+            jfile.write_text(json.dumps({
+                "cmd": "gui",
+                "target": str(root / "game"),
+                "backups": [{"target": str(root / "game" / "idx"), "saved": str(old_bak)}],
+            }), encoding="utf-8")
+
+            res = paths.migrate_legacy_out(legacy, dest)
+            self.assertEqual(res["errors"], [])
+            self.assertEqual(res["skipped"], 1)
+            migrated_j = json.loads((dest / "journal" / "j1.json").read_text("utf-8"))
+            # 冲突未搬迁的备份不能被改写成指向无关文件
+            self.assertEqual(Path(migrated_j["backups"][0]["saved"]).resolve(), old_bak.resolve())
+
+            # 模拟账本写回 os.replace 失败：必须记录错误、保留旧目录并回滚账本位置以便重试
+            legacy2 = root / "legacy2"
+            dest2 = root / "dest2"
+            (legacy2 / "journal").mkdir(parents=True)
+            (legacy2 / "backup" / "2026").mkdir(parents=True)
+            b2 = legacy2 / "backup" / "2026" / "idx"
+            b2.write_bytes(b"orig2")
+            j2 = legacy2 / "journal" / "j2.json"
+            j2.write_text(json.dumps({
+                "cmd": "gui",
+                "target": str(root / "game"),
+                "backups": [{"target": str(root / "game" / "idx"), "saved": str(b2)}],
+            }), encoding="utf-8")
+
+            with mock.patch("os.replace", side_effect=PermissionError("locked")):
+                res2 = paths.migrate_legacy_out(legacy2, dest2)
+            self.assertTrue(res2["errors"])
+            self.assertFalse(res2["removed_source"])
+            self.assertTrue(j2.is_file())
+            self.assertTrue(b2.is_file())
+
+    def test_running_game_exes_ignores_installers_and_migration_blocks_jobs(self):
+        with mock.patch.object(backend, "_install_rows", return_value=[]), \
+             mock.patch.object(backend.preflight, "running_games", return_value=[
+                 "AzurPromilia_setup.exe",
+                 "AzurPromilia_manjuu_installer_1.0.exe",
+                 "azupro_jp_gamelauncher.exe",
+                 "AzurPromilia.exe",
+             ]):
+            self.assertEqual(backend._running_game_exes(), ["AzurPromilia.exe"])
+
+        with jobs.migration_guard():
+            with self.assertRaisesRegex(ValueError, "迁移"):
+                jobs.start({"action": "audit"})
+
 
 class DetectQuickDirsVersionAndLaunchOptsTest(unittest.TestCase):
     def test_root_from_process_exe(self):
@@ -310,13 +505,14 @@ class ProfilesTest(unittest.TestCase):
             pdir = Path(tmp) / "profiles"
 
             def fake_run(cmd, **kwargs):
-                # 模拟 reg.exe export 写入文件，import 直接成功
+                if cmd[1] == "query":
+                    return mock.Mock(returncode=0, stdout="", stderr="")
                 if cmd[1] == "export":
                     Path(cmd[3]).write_text("Windows Registry Editor Version 5.00\n", encoding="utf-8")
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
-            with mock.patch("azp.profiles.os.name", "nt"), \
-                 mock.patch("subprocess.run", side_effect=fake_run), \
+            with mock.patch("azp.profiles._require_windows"), \
+                 mock.patch("subprocess.run", side_effect=fake_run) as run_mock, \
                  mock.patch("azp.preflight.running_games", return_value=[]):
                 saved = profiles.save_profile("cn", "account_1", pdir)
                 self.assertTrue(saved.is_file())
@@ -324,9 +520,40 @@ class ProfilesTest(unittest.TestCase):
                 self.assertEqual([x["name"] for x in listed], ["account_1"])
 
                 profiles.apply_profile("cn", "account_1", pdir)
+                # 应依次执行 query -> export(备份) -> delete(清旧键) -> import(导入)
+                ops = [c.args[0][1] for c in run_mock.call_args_list[-4:]]
+                self.assertEqual(ops, ["query", "export", "delete", "import"])
                 # 自动备份文件存在，但 list_profiles 不展示内部备份
                 self.assertTrue((pdir / "cn" / "_before_apply.reg").is_file())
                 self.assertEqual([x["name"] for x in profiles.list_profiles("cn", pdir)], ["account_1"])
+
+                # 备份失败时必须在 delete/import 前中止
+                def fail_backup(cmd, **kwargs):
+                    if cmd[1] == "query":
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    if cmd[1] == "export":
+                        return mock.Mock(returncode=1, stdout="", stderr="disk full")
+                    raise AssertionError(f"备份失败后不应执行 {cmd}")
+
+                with mock.patch("subprocess.run", side_effect=fail_backup):
+                    with self.assertRaisesRegex(RuntimeError, "备份当前注册表配置失败"):
+                        profiles.apply_profile("cn", "account_1", pdir)
+
+                # 导入失败时应从 _before_apply.reg 自动还原
+                called_ops: list[tuple[str, str]] = []
+
+                def fail_import_then_recover(cmd, **kwargs):
+                    called_ops.append((cmd[1], cmd[2] if len(cmd) > 2 else ""))
+                    if cmd[1] == "export":
+                        Path(cmd[3]).write_text("Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                    if cmd[1] == "import" and cmd[2].endswith("account_1.reg"):
+                        return mock.Mock(returncode=1, stdout="", stderr="bad reg")
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with mock.patch("subprocess.run", side_effect=fail_import_then_recover):
+                    with self.assertRaisesRegex(RuntimeError, "已自动还原"):
+                        profiles.apply_profile("cn", "account_1", pdir)
+                self.assertTrue(any(op == "import" and arg.endswith("_before_apply.reg") for op, arg in called_ops))
 
                 profiles.delete_profile("cn", "account_1", pdir)
                 self.assertEqual(profiles.list_profiles("cn", pdir), [])

@@ -573,20 +573,19 @@ def migrate_out(payload: dict | None = None) -> dict:
     """将程序旁检测到的旧版 out/ 目录迁移到新的默认数据目录。"""
     from . import jobs
 
-    if jobs.is_running():
-        raise ValueError("当前有任务正在运行，请等待完成后再迁移数据目录")
-    out = Path((payload or {}).get("out") or paths.default_data_dir())
-    legacy = paths.find_legacy_out(out)
-    if legacy is None:
-        return {
-            "source": "",
-            "dest": str(out.resolve()),
-            "moved": 0,
-            "skipped": 0,
-            "errors": [],
-            "removed_source": False,
-        }
-    return paths.migrate_legacy_out(legacy, out)
+    with jobs.migration_guard():
+        out = Path((payload or {}).get("out") or paths.default_data_dir())
+        legacy = paths.find_legacy_out(out)
+        if legacy is None:
+            return {
+                "source": "",
+                "dest": str(out.resolve()),
+                "moved": 0,
+                "skipped": 0,
+                "errors": [],
+                "removed_source": False,
+            }
+        return paths.migrate_legacy_out(legacy, out)
 
 OFFICIAL_HOSTS = (
     "azurpromilia.manjuu.com",
@@ -620,10 +619,52 @@ _LAUNCHED_NAME = ""
 _LAUNCH_COOLDOWN_UNTIL = 0.0
 
 
+_KNOWN_GAME_EXES = {"azurpromilia.exe", "azurpromiliajp.exe"}
+
+
+def _detected_game_exes() -> set[str]:
+    names = set(_KNOWN_GAME_EXES)
+    if _LAUNCHED_NAME:
+        names.add(_LAUNCHED_NAME.lower())
+    try:
+        for row in _install_rows():
+            if not row.get("installed") or not row.get("game"):
+                continue
+            gdir = Path(row["game"])
+            if not gdir.is_dir():
+                continue
+            for cand in ("AzurPromilia.exe", "AzurPromiliaJP.exe"):
+                if (gdir / cand).is_file():
+                    names.add(cand.lower())
+            cfg_path = gdir / "game-launcher-config.json"
+            if cfg_path.is_file():
+                try:
+                    entry = str(json.loads(cfg_path.read_text("utf-8")).get("name") or "").strip()
+                    if entry:
+                        if not entry.lower().endswith(".exe"):
+                            entry += ".exe"
+                        names.add(entry.lower())
+                except (OSError, ValueError):
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+    return names
+
+
+def _is_game_exe_name(name: str, known: set[str]) -> bool:
+    low = str(name or "").strip().lower()
+    if not low.endswith(".exe"):
+        return False
+    if any(tok in low for tok in ("launcher", "installer", "setup")):
+        return False
+    return low in known
+
+
 def _running_game_exes() -> list[str]:
+    known = _detected_game_exes()
     return [
         name for name in preflight.running_games()
-        if "launcher" not in name.lower()
+        if _is_game_exe_name(name, known)
     ]
 
 

@@ -592,6 +592,8 @@ def cmd_quickstart(args) -> int:
     print("需要：至少一个区已装好当源；目标区可以是空目录，也可以已装好客户端")
     print("      目标区已有的同大小文件不重新下载，只补差异")
     out = Path(args.out)
+    journal.JOURNAL_DIR = out / "journal"
+    journal.BACKUP_DIR = out / "backup"
     yostar.configure(launcher=args.launcher, roots=args.root or [])
     prefs = _load_prefs(out)
     if prefs.get("base") and prefs.get("target"):
@@ -1003,8 +1005,13 @@ def cmd_detach(args) -> int:
     target = Path(args.target)
     if args.dry_run:
         res = hardlinks.detach(target, dry=True)
+        if res.failed:
+            return 2
         return 0 if res.enough_space else 1
     preview = hardlinks.detach(target, dry=True)
+    if preview.failed:
+        print("扫描不完整，请解决上述读取错误后再解除硬链接。")
+        return 2
     if not preview.enough_space:
         return 1
     if preview.linked_files == 0:

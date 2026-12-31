@@ -109,6 +109,11 @@ def save_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR) -> P
     return target
 
 
+def _reg_key_exists(key: str) -> bool:
+    proc = _run_reg(["query", key])
+    return proc.returncode == 0
+
+
 def apply_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR) -> Path:
     if preflight.running_games():
         raise RuntimeError("检测到游戏正在运行，请先完全退出后再切换配置快照")
@@ -116,18 +121,44 @@ def apply_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR) -> 
     if not target.is_file():
         raise FileNotFoundError(f"找不到配置快照：{name}")
 
-    # 覆盖前先尽力备份当前注册表状态，方便手动恢复
     key = reg_key_for(normalize_region(region))
     bak = target.parent / f"{_INTERNAL_BACKUP_NAME}.reg"
-    try:
-        _run_reg(["export", key, str(bak), "/y"])
-    except Exception:  # noqa: BLE001
-        pass
+    had_existing = _reg_key_exists(key)
 
-    proc = _run_reg(["import", str(target)])
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"应用配置快照失败：{detail or proc.returncode}")
+    if had_existing:
+        try:
+            bak_proc = _run_reg(["export", key, str(bak), "/y"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"备份当前注册表配置失败，已中止切换：{exc}") from None
+        if bak_proc.returncode != 0 or not bak.is_file():
+            detail = (bak_proc.stderr or bak_proc.stdout or "").strip()
+            raise RuntimeError(f"备份当前注册表配置失败，已中止切换：{detail or bak_proc.returncode}")
+
+        # 清理当前键下残留值与子键，保证应用后仅保留目标快照内容
+        del_proc = _run_reg(["delete", key, "/f"])
+        if del_proc.returncode != 0:
+            detail = (del_proc.stderr or del_proc.stdout or "").strip()
+            raise RuntimeError(f"清理旧注册表配置失败，已中止切换：{detail or del_proc.returncode}")
+
+    try:
+        proc = _run_reg(["import", str(target)])
+        import_ok = proc.returncode == 0
+        import_detail = (proc.stderr or proc.stdout or "").strip() or str(proc.returncode)
+    except (OSError, subprocess.SubprocessError) as exc:
+        import_ok = False
+        import_detail = str(exc)
+
+    if not import_ok:
+        recovered = False
+        if had_existing and bak.is_file():
+            try:
+                _run_reg(["delete", key, "/f"])
+                rec = _run_reg(["import", str(bak)])
+                recovered = rec.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                recovered = False
+        note = "，已自动还原切换前配置" if recovered else (f"，原配置备份位于 {bak}" if had_existing else "")
+        raise RuntimeError(f"应用配置快照失败：{import_detail}{note}")
     return target
 
 
