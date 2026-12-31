@@ -25,6 +25,7 @@ const requests = [];
 let pickDirResponse = { ok: true, cancelled: false, path: "D:/Picked/AzurPromilia_TC_game" };
 const pickDirRequests = [];
 const launchRequests = [];
+let stopRequests = 0;
 let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
   if (path === "/api/run") {
@@ -37,6 +38,10 @@ const fetch = (path, options) => {
   }
   if (path === "/api/launch-status") {
     return Promise.resolve({ json: async () => launchStatusResp });
+  }
+  if (path === "/api/stop-game") {
+    stopRequests += 1;
+    return Promise.resolve({ json: async () => ({ ok: true, stopped: ["AzurPromilia.exe"], running: false }) });
   }
   if (path === "/api/launch-game") {
     const body = JSON.parse(options.body);
@@ -306,16 +311,19 @@ async function main() {
   await context.launchGame();
   assert.strictEqual(launchRequests.length, 1);
   assert.strictEqual(launchRequests[0].target, "D:/CN/AzurPromilia_Game");
-  // 启动后自动锁定按钮与下拉框，再次调用不会重复发请求
-  assert.strictEqual(elements.btnLaunchGame.disabled, true);
+  // 启动后自动切换为停止按钮并锁定下拉框，再次调用 launchGame 不会重复发请求
+  assert.strictEqual(elements.btnLaunchGame.hidden, true);
+  assert.strictEqual(elements.btnStopGame.hidden, false);
+  assert.strictEqual(elements.btnStopGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, true);
-  assert.strictEqual(elements.btnLaunchGame.textContent, "运行中");
   await context.launchGame();
   assert.strictEqual(launchRequests.length, 1);
 
-  // 游戏退出后状态轮询解锁
-  launchStatusResp = { ok: true, running: false, games: [] };
-  await context.refreshLaunchStatus();
+  // 点击停止按钮后调用 /api/stop-game 并恢复为启动按钮
+  await context.stopGame();
+  assert.strictEqual(stopRequests, 1);
+  assert.strictEqual(elements.btnLaunchGame.hidden, false);
+  assert.strictEqual(elements.btnStopGame.hidden, true);
   assert.strictEqual(elements.btnLaunchGame.disabled, false);
   assert.strictEqual(elements.launchDir.disabled, false);
   assert.strictEqual(elements.btnLaunchGame.textContent, "启动");

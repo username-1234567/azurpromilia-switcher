@@ -410,3 +410,32 @@ class LaunchGameTest(unittest.TestCase):
                 res = backend.launch_game({"target": str(jp_dir), "out": str(root / "out")})
             self.assertEqual(res["args"], ["-from", "yostar"])
             spawn.assert_called_once_with(exe.resolve(), ["-from", "yostar"], jp_dir.resolve())
+
+    def test_stop_game_stops_running_and_ignores_launcher_exe(self):
+        # 启动器进程不应被当成运行中的游戏本体
+        with mock.patch.object(backend.preflight, "running_games",
+                               return_value=["azupro_jp_gamelauncher.exe"]):
+            self.assertFalse(backend.launch_status()["running"])
+            res = backend.stop_game()
+            self.assertEqual(res, {"stopped": [], "running": False})
+
+        # 正常结束运行中的游戏进程
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        backend._LAUNCHED_PROC = fake_proc
+        backend._LAUNCHED_NAME = "AzurPromilia.exe"
+        with mock.patch.object(backend.preflight, "running_games", return_value=[]), \
+             mock.patch.object(backend, "_stop_game_processes", return_value=[]) as stopper:
+            res = backend.stop_game()
+        stopper.assert_called_once()
+        self.assertEqual(res["stopped"], ["AzurPromilia.exe"])
+        self.assertFalse(res["running"])
+        self.assertIsNone(backend._LAUNCHED_PROC)
+
+        # 进程受保护无法结束时应明确报错
+        backend._LAUNCHED_PROC = fake_proc
+        backend._LAUNCHED_NAME = "AzurPromilia.exe"
+        with mock.patch.object(backend.preflight, "running_games", return_value=[]), \
+             mock.patch.object(backend, "_stop_game_processes", return_value=["AzurPromilia.exe"]):
+            with self.assertRaisesRegex(RuntimeError, "无法结束游戏进程"):
+                backend.stop_game()

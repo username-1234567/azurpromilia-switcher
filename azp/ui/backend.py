@@ -465,6 +465,13 @@ _LAUNCHED_NAME = ""
 _LAUNCH_COOLDOWN_UNTIL = 0.0
 
 
+def _running_game_exes() -> list[str]:
+    return [
+        name for name in preflight.running_games()
+        if "launcher" not in name.lower()
+    ]
+
+
 def _active_game_names() -> list[str]:
     global _LAUNCHED_PROC, _LAUNCHED_NAME
     names: list[str] = []
@@ -474,7 +481,7 @@ def _active_game_names() -> list[str]:
         else:
             _LAUNCHED_PROC = None
             _LAUNCHED_NAME = ""
-    for proc_name in preflight.running_games():
+    for proc_name in _running_game_exes():
         if proc_name not in names:
             names.append(proc_name)
     if not names and time.monotonic() < _LAUNCH_COOLDOWN_UNTIL:
@@ -486,6 +493,85 @@ def launch_status(payload: dict | None = None) -> dict:
     """查询当前是否已有游戏进程在运行，用于前端逻辑禁用重复/多区启动。"""
     names = _active_game_names()
     return {"running": bool(names), "games": names}
+
+
+def _taskkill(image_name: str, force: bool = False) -> None:
+    if os.name != "nt":
+        return
+    cmd = ["taskkill"]
+    if force:
+        cmd += ["/F", "/T"]
+    cmd += ["/IM", image_name]
+    try:
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _remaining_targets(proc: subprocess.Popen | None, launched_name: str) -> list[str]:
+    still: list[str] = []
+    if proc is not None and proc.poll() is None:
+        still.append(launched_name or "game.exe")
+    for name in _running_game_exes():
+        if name not in still:
+            still.append(name)
+    return still
+
+
+def _stop_game_processes(targets: list[str], proc: subprocess.Popen | None,
+                         launched_name: str) -> list[str]:
+    # 先发送正常关闭信号（WM_CLOSE），给游戏留出退出机会
+    for name in targets:
+        _taskkill(name, force=False)
+    for _ in range(6):
+        if not _remaining_targets(proc, launched_name):
+            return []
+        time.sleep(0.2)
+
+    # 仍在运行时再尝试强制终止
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    for name in _remaining_targets(proc, launched_name):
+        _taskkill(name, force=True)
+    for _ in range(5):
+        still = _remaining_targets(proc, launched_name)
+        if not still:
+            return []
+        time.sleep(0.2)
+    return _remaining_targets(proc, launched_name)
+
+
+def stop_game(payload: dict | None = None) -> dict:
+    """结束当前运行中的游戏进程（仅针对已识别的游戏本体进程，不碰其他程序）。"""
+    global _LAUNCHED_PROC, _LAUNCHED_NAME, _LAUNCH_COOLDOWN_UNTIL
+    if not _LAUNCH_LOCK.acquire(blocking=False):
+        raise ValueError("正在启动或停止游戏，请稍候")
+    try:
+        targets = _remaining_targets(_LAUNCHED_PROC, _LAUNCHED_NAME)
+        if not targets:
+            _LAUNCHED_PROC = None
+            _LAUNCHED_NAME = ""
+            _LAUNCH_COOLDOWN_UNTIL = 0.0
+            return {"stopped": [], "running": False}
+        still = _stop_game_processes(targets, _LAUNCHED_PROC, _LAUNCHED_NAME)
+        if still:
+            raise RuntimeError(
+                f"无法结束游戏进程（{', '.join(still)}），可能权限不足或受系统保护，请在游戏内退出"
+            )
+        _LAUNCHED_PROC = None
+        _LAUNCHED_NAME = ""
+        _LAUNCH_COOLDOWN_UNTIL = 0.0
+        return {"stopped": targets, "running": False}
+    finally:
+        _LAUNCH_LOCK.release()
 
 
 def _safe_exe_in(game_dir: Path, name: str) -> Path | None:

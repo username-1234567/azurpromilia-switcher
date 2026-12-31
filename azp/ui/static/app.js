@@ -1049,18 +1049,18 @@ async function openInstaller(path) {
 function syncLaunchState() {
   const select = $("launchDir");
   const btn = $("btnLaunchGame");
+  const stopBtn = $("btnStopGame");
   const busy = Boolean($("route").dataset.busy);
   const hasDir = Boolean(select.value);
-  const locked = Boolean(state.gameRunning || state.launching);
+  const running = Boolean(state.gameRunning);
+  const locked = Boolean(running || state.launching || state.stopping);
   select.disabled = locked || busy || !hasDir;
+  btn.hidden = running;
   btn.disabled = locked || busy || !hasDir;
-  if (state.launching) {
-    btn.textContent = "启动中…";
-  } else if (state.gameRunning) {
-    btn.textContent = "运行中";
-  } else {
-    btn.textContent = "启动";
-  }
+  btn.textContent = state.launching ? "启动中…" : "启动";
+  stopBtn.hidden = !running;
+  stopBtn.disabled = Boolean(state.stopping);
+  stopBtn.textContent = state.stopping ? "停止中…" : "停止";
 }
 
 function scheduleLaunchPoll() {
@@ -1120,7 +1120,7 @@ function renderLaunchOptions() {
 }
 
 async function launchGame() {
-  if (state.launching || state.gameRunning) return;
+  if (state.launching || state.stopping || state.gameRunning) return;
   const select = $("launchDir");
   const dir = select.value;
   if (!dir) {
@@ -1144,6 +1144,28 @@ async function launchGame() {
     refreshLaunchStatus();
   } finally {
     state.launching = false;
+    syncLaunchState();
+  }
+}
+
+async function stopGame() {
+  if (state.stopping || !state.gameRunning) return;
+  if (!await ask("将结束当前运行中的游戏进程，未保存的进度可能丢失。",
+    { title: "停止游戏", danger: true, okText: "确认停止" })) return;
+  state.stopping = true;
+  syncLaunchState();
+  try {
+    await call("/api/stop-game");
+    state.gameRunning = false;
+    scheduleLaunchPoll();
+    log("已停止运行中的游戏。");
+    toast("已停止游戏", "ok");
+  } catch (err) {
+    log(`停止游戏失败：${err.message}`);
+    toast(`停止失败：${err.message}`, "fail");
+    refreshLaunchStatus();
+  } finally {
+    state.stopping = false;
     syncLaunchState();
   }
 }
@@ -1453,6 +1475,7 @@ $("btnChannelExtract").addEventListener("click", () => {
 });
 $("clear").addEventListener("click", () => { $("log").textContent = ""; });
 $("btnLaunchGame").addEventListener("click", launchGame);
+$("btnStopGame").addEventListener("click", stopGame);
 $("launchDir").addEventListener("change", () => {
   try { localStorage.setItem("azp-launch-dir", $("launchDir").value || ""); } catch (e) {}
   syncLaunchState();

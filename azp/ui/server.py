@@ -42,6 +42,7 @@ ROUTES = {
     "/api/open-installer": backend.open_installer,
     "/api/launch-game": backend.launch_game,
     "/api/launch-status": backend.launch_status,
+    "/api/stop-game": backend.stop_game,
     "/api/channel-info": backend.channel_info,
     "/api/journals": backend.journal_list,
     "/api/regions": backend.regions_info,
