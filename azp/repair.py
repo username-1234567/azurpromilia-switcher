@@ -9,10 +9,11 @@ from __future__ import annotations
 import os
 import random
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import fetch, hashes, native, plan
+from . import fetch, hardlinks, hashes, native, plan
 from .journal import Entry
 
 
@@ -242,6 +243,7 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
     linked = 0
     link_failed: list[tuple[str, str]] = []
     link_save_every = max(100, len(to_link) // 10) if to_link else 100
+    pool = fetch.Connections()
     try:
         for idx, (path, src) in enumerate(to_link, 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -251,8 +253,19 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if journal is not None:
                     journal.backup(dst)
-                dst.unlink(missing_ok=True)
-                os.link(src, dst)
+                if dst.exists():
+                    tmp = dst.with_name(f".{dst.name}.azprepair.{uuid.uuid4().hex[:8]}")
+                    os.link(src, tmp)
+                    try:
+                        hardlinks.replace_file(tmp, dst)
+                    except Exception:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+                else:
+                    os.link(src, dst)
                 linked += 1
                 if journal is not None:
                     journal.add_created(dst, files[path]["size"])
@@ -261,7 +274,6 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
             except OSError as exc:
                 link_failed.append((path, str(exc)))
 
-        pool = fetch.Connections()
         limiter = fetch.RateLimiter(max_bps) if max_bps and max_bps > 0 else None
         done = 0
         counter = threading.Lock()
@@ -298,6 +310,8 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
             with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
                 list(executor.map(one, to_fetch))
     finally:
+        if hasattr(pool, "close_all"):
+            pool.close_all()
         if journal is not None and (journal.created or journal.backups):
             journal.save()
 

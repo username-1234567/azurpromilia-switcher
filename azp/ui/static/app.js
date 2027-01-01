@@ -23,6 +23,7 @@ const state = {
   versionChanges: [],
   jobId: "",
   jobKind: "",
+  jobLogCount: 0,
   timer: null,
 };
 
@@ -161,7 +162,7 @@ async function call(path, payload) {
     body: JSON.stringify(payload || {}),
   });
   const data = await res.json();
-  if (!data.ok) throw new Error(data.error || `请求失败：${res.status}`);
+  if (!data.ok) throw new Error(data.error || t("req_failed", { status: res.status }));
   return data;
 }
 
@@ -261,7 +262,7 @@ function readLaunchOptions() {
     const height = Number(($("optHeight") && $("optHeight").value) || 0);
     if (!Number.isInteger(width) || !Number.isInteger(height)
         || width < 640 || width > 7680 || height < 480 || height > 4320) {
-      throw new Error("分辨率需在 640×480 到 7680×4320 之间的整数");
+      throw new Error(t("err_res_range"));
     }
     opts.width = width;
     opts.height = height;
@@ -297,7 +298,7 @@ function readDownloadOptions() {
   if (workersRaw !== "") {
     const workers = Number(workersRaw);
     if (!Number.isInteger(workers) || workers < 1 || workers > 64) {
-      throw new Error("并发数需为 1 到 64 之间的整数");
+      throw new Error(t("err_workers_range"));
     }
     opts.workers = workers;
   }
@@ -305,7 +306,7 @@ function readDownloadOptions() {
   if (limitRaw !== "") {
     const limit = Number(limitRaw);
     if (!Number.isFinite(limit) || limit < 0 || limit > 10000) {
-      throw new Error("下载限速需在 0 到 10000 MB/s 之间（0 表示不限速）");
+      throw new Error(t("err_limit_range"));
     }
     opts.limit_mbps = limit;
   }
@@ -479,7 +480,7 @@ async function submitFeedback() {
 
   if (built.diagCopiedNeeded) {
     await copyDiagnosticReport();
-    toast("诊断信息较长，已复制到剪贴板，请在页面中粘贴", "ok");
+    toast(t("fb_diag_copied_toast"), "ok");
   }
   if (typeof window !== "undefined" && typeof window.open === "function") {
     window.open(built.url, "_blank", "noopener");
@@ -515,8 +516,8 @@ async function copyDiagnosticReport() {
       && typeof navigator.clipboard.writeText === "function") {
     try {
       await navigator.clipboard.writeText(report);
-      toast("已复制诊断信息（已隐藏用户名）", "ok");
-      log("已复制诊断信息到剪贴板（用户名已替换为 <USER>）。");
+      toast(t("diag_copied_toast"), "ok");
+      log(t("diag_copied_log"));
       return "clipboard";
     } catch (err) {
     }
@@ -534,20 +535,20 @@ async function copyDiagnosticReport() {
       const copied = document.execCommand("copy");
       if (typeof ta.remove === "function") ta.remove();
       if (copied) {
-        toast("已复制诊断信息（已隐藏用户名）", "ok");
-        log("已复制诊断信息到剪贴板（用户名已替换为 <USER>）。");
+        toast(t("diag_copied_toast"), "ok");
+        log(t("diag_copied_log"));
         return "execCommand";
       }
     }
   } catch (err) {
   }
   if (downloadDiagnosticFile(report)) {
-    toast("剪贴板不可用，已导出 azp-diagnostic.txt", "ok");
-    log("已导出诊断文件 azp-diagnostic.txt（用户名已替换为 <USER>）。");
+    toast(t("diag_download_toast"), "ok");
+    log(t("diag_download_log"));
     return "download";
   }
-  toast("复制失败，请手动复制日志", "fail");
-  log("复制诊断信息失败：当前环境不支持剪贴板或文件导出。");
+  toast(t("diag_copy_fail_toast"), "fail");
+  log(t("diag_copy_fail_log"));
   return "failed";
 }
 
@@ -557,14 +558,14 @@ async function pickDir(inputId, btnId, opts = {}) {
   const initial = (input.value || "").trim() || opts.fallbackInitial || "";
   if (btn) btn.disabled = true;
   try {
-    const r = await call("/api/pick-dir", { initial, title: opts.title || "选择文件夹" });
+    const r = await call("/api/pick-dir", { initial, title: opts.title || t("pick_folder_title") });
     if (r.cancelled || !r.path) return;
     input.value = r.path;
     if (typeof opts.onPicked === "function") opts.onPicked(r.path);
-    log(`已选择目录：${r.path}`);
+    log(t("pick_done_log", { path: r.path }));
   } catch (err) {
-    log(`选择目录失败：${err.message}`);
-    toast(`选择目录失败：${err.message}`, "fail");
+    log(t("pick_fail", { error: err.message }));
+    toast(t("pick_fail", { error: err.message }), "fail");
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -588,7 +589,7 @@ function promptUpdate(result) {
       window.open(result.url, "_blank", "noopener");
     } else if (dlg.returnValue === "skip" && store) {
       store.setItem(UPDATE_SKIP_KEY, result.latest);
-      log(`已跳过版本 ${result.latest} 的更新提示。`);
+      log(t("upd_skipped_log", { ver: result.latest }));
     }
   }, { once: true });
   dlg.showModal();
@@ -627,10 +628,10 @@ function ask(message, opts = {}) {
   if (!dlg || typeof dlg.showModal !== "function") {
     return Promise.resolve(confirm(opts.title ? `${opts.title}\n\n${message}` : message));
   }
-  $("confirmTitle").textContent = opts.title || "请确认";
+  $("confirmTitle").textContent = opts.title || t("dlg_confirm_title");
   $("confirmBody").textContent = message;
   const ok = $("confirmOk");
-  ok.textContent = opts.okText || "继续";
+  ok.textContent = opts.okText || t("dlg_ok");
   ok.className = opts.danger ? "danger" : "primary";
   return new Promise((resolve) => {
     dlg.returnValue = "";
@@ -753,7 +754,7 @@ function renderCards() {
       state.base = item.key;
       renderCards();
       renderTargets();
-      log(`源区：${label}`);
+      log(t("source_selected_log", { label }));
     });
     const actionBtn = card.querySelectorAll(".card-foot button")[1];
     if (actionBtn) {
@@ -782,37 +783,44 @@ async function loadChannelInfo() {
     state.channel = await call("/api/channel-info", { target: item.game });
   } catch (err) {
     state.channel = null;
-    log(`读取渠道状态失败：${err.message}`);
+    log(t("channel_load_fail", { error: err.message }));
   }
+}
+
+function cnSourcesDirLabel() {
+  return state.dataDir ? `${state.dataDir}\\cn_sources` : "cn_sources";
 }
 
 async function switchChannel(to) {
   if (!await ensureGameNotRunning()) return;
   const info = state.channel;
   if (!info || !info.current) {
-    log("未识别到当前渠道，无法切换。");
+    log(t("channel_unknown_log"));
     return;
   }
   if (info.current === to && info.consistent !== false) return;
   const labels = info.labels || {};
+  const fromLabel = channelLabel(info.current, labels[info.current] || info.current);
+  const toLabel = channelLabel(to, labels[to] || to);
   if (!info.sources || !info.sources[to]) {
     if (to === "bilibili") {
-      $("maintHint").innerHTML =
-        '缺少 B 服渠道源。请先'
-        + '<a href="https://www.biligame.com/detail/?id=111392" target="_blank" rel="noopener">'
-        + '下载 B 服启动器</a>，安装后点「提取当前渠道源」。';
-      log("缺少 B 服渠道源：先安装 B 服启动器，再提取渠道源。");
+      $("maintHint").innerHTML = t("channel_missing_bili_html");
+      log(t("channel_missing_bili_log"));
     } else {
-      log(`缺少${labels[to] || to}渠道源。先在同渠道客户端提取，或放到 out/cn_sources。`);
+      log(t("channel_missing_other_log", { label: toLabel, dir: cnSourcesDirLabel() }));
     }
     return;
   }
   const repairing = info.consistent === false;
   const text = repairing
-    ? `当前渠道文件不一致，将重新写入${labels[to] || to}渠道配置与登录组件并备份现状。`
-    : `将从${labels[info.current] || info.current}切换为${labels[to] || to}。\n\n`
-      + "会替换客户端里的渠道配置与登录组件，切换前自动刷新当前渠道源并备份原文件，请先关闭游戏。";
-  runMaint("channel-switch", repairing ? "修复渠道" : "切换渠道", text, { from: info.current, to });
+    ? t("channel_repair_warn", { to: toLabel })
+    : t("channel_switch_warn", { from: fromLabel, to: toLabel });
+  runMaint(
+    "channel-switch",
+    t(repairing ? "channel_repair_title" : "channel_switch_title"),
+    text,
+    { from: info.current, to },
+  );
 }
 
 function renderTargets() {
@@ -908,8 +916,13 @@ async function detect() {
     const launchers = state.installs.filter((x) => x.root);
     $("conn").textContent = t("conn_found", { count: launchers.length });
     $("conn").className = "badge ok";
-    log(`检测完成：${launchers.map((x) => x.label).join("、") || "无"}`);
+    log(t("detect_done_log", {
+      list: launchers.map((x) => regionLabel(x.key, x.label)).join("、") || t("detect_none"),
+    }));
     renderVersionChanges(data.version_changes || []);
+    if (data.active_job && data.active_job.id && !state.jobId) {
+      attachActiveJob(data.active_job);
+    }
     if (data.legacy_out) {
       promptLegacyMigration(data.legacy_out, data.data_dir || "");
     }
@@ -917,7 +930,7 @@ async function detect() {
     $("conn").textContent = t("conn_failed");
     $("conn").className = "badge fail";
     $("cards").innerHTML = `<p class="empty">${escapeHtml(t("detect_failed_empty", { error: err.message }))}</p>`;
-    log(`检测失败：${err.message}`);
+    log(t("detect_fail_log", { error: err.message }));
   } finally {
     $("refresh").disabled = false;
   }
@@ -928,42 +941,41 @@ async function promptLegacyMigration(legacyOut, dataDir) {
   const store = storage();
   if (store && store.getItem(MIGRATE_SKIP_KEY) === legacyOut) return;
   state.migratePrompted = true;
-  const lines = [
-    `检测到程序旁存在旧版 out 目录：\n${legacyOut}`,
-    `是否将其中的清单、账本、备份、渠道源和启动器记录迁移到新的默认数据目录？\n${dataDir}`,
-  ];
-  const ok = await ask(lines.join("\n\n"), { title: "迁移旧版数据目录", okText: "立即迁移" });
+  const ok = await ask(
+    t("migrate_body", { legacy: legacyOut, dest: dataDir }),
+    { title: t("migrate_title"), okText: t("migrate_ok") },
+  );
   if (!ok) {
     if (store) store.setItem(MIGRATE_SKIP_KEY, legacyOut);
     return;
   }
-  log("正在迁移旧版数据目录，请勿关闭页面…");
-  toast("正在迁移旧版数据目录…");
+  log(t("migrate_running_log"));
+  toast(t("migrate_running_toast"));
   try {
     const r = await call("/api/migrate-out");
-    const extra = r.skipped ? `，跳过已存在 ${r.skipped} 个` : "";
-    const msg = `旧版数据迁移完成：已移动 ${r.moved} 个文件${extra} → ${r.dest}`;
+    const extra = r.skipped ? t("migrate_skipped_part", { count: r.skipped }) : "";
+    const msg = t("migrate_done_log", { moved: r.moved, extra, dest: r.dest });
     log(msg);
     if (r.errors && r.errors.length) {
-      log(`迁移时有 ${r.errors.length} 个文件失败：${r.errors.slice(0, 3).join("；")}`);
-      toast(`迁移完成但有 ${r.errors.length} 个文件失败`, "fail");
+      log(t("migrate_err_log", { count: r.errors.length, errors: r.errors.slice(0, 3).join("；") }));
+      toast(t("migrate_err_toast", { count: r.errors.length }), "fail");
     } else {
-      toast(`已迁移 ${r.moved} 个旧版数据文件`, "ok");
+      toast(t("migrate_ok_toast", { moved: r.moved }), "ok");
     }
     await detect();
   } catch (err) {
-    log(`迁移旧版数据失败：${err.message}`);
-    toast(`迁移失败：${err.message}`, "fail");
+    log(t("migrate_fail_log", { error: err.message }));
+    toast(t("migrate_fail_toast", { error: err.message }), "fail");
   }
 }
 
 async function openDataDir() {
   try {
     const r = await call("/api/open-data-dir");
-    log(`已打开数据目录：${r.path}`);
+    log(t("open_data_dir_log", { path: r.path }));
   } catch (err) {
-    log(`打开数据目录失败：${err.message}`);
-    toast(`打开失败：${err.message}`, "fail");
+    log(t("open_data_dir_fail_log", { error: err.message }));
+    toast(t("open_fail_toast", { error: err.message }), "fail");
   }
 }
 
@@ -971,17 +983,17 @@ async function addLauncher() {
   const input = $("launcherPath");
   const path = input.value.trim();
   if (!path) {
-    log("请填写启动器 exe 或安装目录。");
+    log(t("launcher_path_empty"));
     return;
   }
   $("addLauncher").disabled = true;
   try {
     const r = await call("/api/add-launcher", { path });
     input.value = "";
-    log(`已保存启动器位置：${r.launcher}`);
+    log(t("launcher_added_log", { path: r.launcher }));
     await detect();
   } catch (err) {
-    log(`添加启动器失败：${err.message}`);
+    log(t("launcher_add_fail", { error: err.message }));
   } finally {
     $("addLauncher").disabled = false;
   }
@@ -1079,38 +1091,42 @@ function showPlan(data) {
   }
   toast(t(data.env_ok ? "plan_ready_toast" : "plan_env_fail_toast"),
     data.env_ok ? "ok" : "fail");
-  log(`计划完成：需下载 ${gib(data.stats.download_bytes)}，新增占用 ${gib(data.need_bytes)}`);
+  log(t("plan_done_log", {
+    download: gib(data.stats.download_bytes),
+    need: gib(data.need_bytes),
+  }));
 }
 
 async function calc() {
   if (!await ensureGameNotRunning()) return;
   const target = $("target").value;
   if (!state.base || !target) {
-    log("先选择一个源区和一个目标区。");
+    log(t("plan_need_regions"));
     return;
   }
   let dlOpts = {};
   try {
     dlOpts = readDownloadOptions();
   } catch (err) {
-    log(`下载设置无效：${err.message}`);
+    log(t("err_dl_invalid", { error: err.message }));
     toast(err.message, "fail");
     return;
   }
   state.lastPlan = null;
   state.planId = "";
   state.jobKind = "plan";
+  state.jobLogCount = 0;
   $("calc").disabled = true;
-  $("calc").textContent = "计算中…";
+  $("calc").textContent = t("calc_running");
   $("planPanel").hidden = false;
   $("envPanel").hidden = true;
   $("progressBox").hidden = false;
-  $("planBadge").textContent = "正在获取清单";
+  $("planBadge").textContent = t("plan_fetching");
   $("planBadge").className = "badge";
   $("notes").innerHTML = "";
   $("run").disabled = true;
   $("bar").style.width = "0%";
-  $("jobMsg").textContent = "[获取清单] 正在查询远端版本…";
+  $("jobMsg").textContent = t("plan_fetching_msg");
   try {
     const r = await call("/api/run", {
       action: "plan",
@@ -1120,11 +1136,11 @@ async function calc() {
       ...dlOpts,
     });
     state.jobId = r.id;
-    log("已启动计划计算。日服首次核对可能需要几分钟。");
+    log(t("plan_started_log"));
     pollJob();
   } catch (err) {
     showPlanError(err.message);
-    log(`计算失败：${err.message}`);
+    log(t("plan_calc_fail_log", { error: err.message }));
   }
 }
 
@@ -1133,64 +1149,119 @@ async function runJob() {
   const p = state.lastPlan;
   const planId = state.planId;
   if (!p || !planId) {
-    log("计划已失效，请重新计算。");
+    log(t("plan_expired_log"));
     return;
   }
   let dlOpts = {};
   try {
     dlOpts = readDownloadOptions();
   } catch (err) {
-    log(`下载设置无效：${err.message}`);
+    log(t("err_dl_invalid", { error: err.message }));
     toast(err.message, "fail");
     return;
   }
-  const lines = [
-    `目标目录：${p.target.dir}`,
-    `硬链接 ${p.stats.link_files.toLocaleString()} 个`,
-    `已就绪 ${p.stats.ready_files.toLocaleString()} 个`,
-    `下载 ${p.stats.download_files.toLocaleString()} 个 / ${gib(p.stats.download_bytes)}`,
-  ];
-  if (!await ask(lines.join("\n"), { title: "向目标目录写入文件", okText: "开始执行" })) return;
+  const body = t("exec_confirm_body", {
+    dir: p.target.dir,
+    link: p.stats.link_files.toLocaleString(),
+    ready: p.stats.ready_files.toLocaleString(),
+    download: p.stats.download_files.toLocaleString(),
+    bytes: gib(p.stats.download_bytes),
+  });
+  if (!await ask(body, { title: t("exec_confirm_title"), okText: t("start_exec") })) return;
   state.jobKind = "switch";
+  state.jobLogCount = 0;
   $("run").disabled = true;
   $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
-  $("jobMsg").textContent = "正在启动…";
+  $("jobMsg").textContent = t("job_starting");
   try {
     const r = await call("/api/run", { plan_id: planId, ...dlOpts });
     state.planId = "";
     state.jobId = r.id;
-    log(`任务已启动：${r.id}`);
+    log(t("job_started_log", { id: r.id }));
     pollJob();
   } catch (err) {
-    log(`启动失败：${err.message}`);
+    log(t("job_start_fail", { error: err.message }));
     $("run").disabled = false;
     $("cancel").disabled = true;
   }
+}
+
+function calcProgressPct(s) {
+  const totalBytes = Number(s.total_bytes || 0);
+  const doneBytes = Number(s.done_bytes || 0);
+  if (totalBytes > 0) {
+    return Math.max(0, Math.min(100, (doneBytes / totalBytes) * 100));
+  }
+  const totalFiles = Number(s.total_files || 0);
+  const doneFiles = Number(s.done_files || 0);
+  if (totalFiles > 0) {
+    return Math.max(0, Math.min(100, (doneFiles / totalFiles) * 100));
+  }
+  return 0;
+}
+
+function formatSpeedEta(s) {
+  const bps = Number(s.speed_bps || 0);
+  if (!(bps > 0)) return "";
+  const speed = `${(bps / 2 ** 20).toFixed(2)} MiB/s`;
+  const eta = Number(s.eta_sec || 0);
+  if (!(eta > 0)) return ` · ${speed}`;
+  if (eta < 60) return ` · ${speed} · ${t("eta_under_min")}`;
+  const mins = Math.ceil(eta / 60);
+  if (mins < 60) return ` · ${speed} · ${t("eta_mins", { mins })}`;
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return ` · ${speed} · ${t("eta_hours", { hours, mins: rem })}`;
+}
+
+function appendJobLogs(logs) {
+  if (!Array.isArray(logs) || !logs.length) return;
+  const start = logs.length >= state.jobLogCount ? state.jobLogCount : 0;
+  const fresh = logs.slice(start);
+  state.jobLogCount = logs.length;
+  if (!fresh.length) return;
+  const el = $("log");
+  const chunk = fresh.join("\n");
+  el.textContent = el.textContent ? `${el.textContent}\n${chunk}` : chunk;
+  el.scrollTop = el.scrollHeight;
+}
+
+function attachActiveJob(active) {
+  if (!active || !active.id) return;
+  state.jobId = active.id;
+  state.jobKind = active.kind || "maint";
+  state.jobLogCount = 0;
+  setBusy(true);
+  setMaintDisabled(true);
+  $("calc").disabled = true;
+  $("run").disabled = true;
+  $("cancel").disabled = false;
+  $("progressBox").hidden = false;
+  $("jobMsg").textContent = t("job_starting");
+  log(t("job_reattached_log", { id: active.id }));
+  pollJob();
 }
 
 async function pollJob() {
   if (!state.jobId) return;
   try {
     const s = await call("/api/job", { id: state.jobId });
+    if (!state.jobKind && s.kind) state.jobKind = s.kind;
     setBusy(s.status === "running");
-    const pct = s.total_files ? Math.min(100, (s.done_files / s.total_files) * 100) : 0;
+    const pct = calcProgressPct(s);
     $("bar").style.width = `${pct.toFixed(1)}%`;
-    $("jobMsg").textContent = `[${s.phase}] ${s.message || ""}`;
-    $("log").textContent = s.logs.join("\n");
-    $("log").scrollTop = $("log").scrollHeight;
+    const rateText = s.status === "running" ? formatSpeedEta(s) : "";
+    $("jobMsg").textContent = `[${s.phase}] ${s.message || ""}${rateText}`;
+    appendJobLogs(s.logs || []);
     if (s.status === "running") {
       state.timer = setTimeout(pollJob, 600);
       return;
     }
     $("run").disabled = !state.planId;
     $("cancel").disabled = true;
-    ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
-     "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
-     "btnJournalClean", "btnManifests", "btnChannelExtract",
-     "btnAudit", "btnDetachPreview", "btnDetach"]
-      .forEach((id) => { $(id).disabled = false; });
+    setMaintDisabled(false);
     syncLaunchState();
     if (state.jobKind === "maint") {
       loadChannelInfo().then(() => { renderCards(); renderLaunchOptions(); });
@@ -1200,50 +1271,68 @@ async function pollJob() {
         showPlan(s.result.plan);
       } else if (state.jobKind === "maint" && s.result && s.result.rollback) {
         const r = s.result.rollback;
-        const verb = r.dry ? "预览" : "回滚";
-        $("journalHint").textContent =
-          `${verb}：删除 ${r.deleted}，还原 ${r.restored}，保留 ${r.kept}`;
-        log(`${verb}完成：删除 ${r.deleted}，还原 ${r.restored}，保留 ${r.kept}`);
+        const verb = t(r.dry ? "rb_preview_verb" : "rb_run_verb");
+        $("journalHint").textContent = t("rb_summary", {
+          verb, deleted: r.deleted, restored: r.restored, kept: r.kept,
+        });
+        log(t("rb_done_log", {
+          verb, deleted: r.deleted, restored: r.restored, kept: r.kept,
+        }));
         if (!r.dry) refreshJournals();
       } else if (state.jobKind === "maint" && s.result && s.result.verify) {
         const v = s.result.verify;
-        const tag = v.full ? "全量校验" : "抽检";
-        $("maintHint").textContent =
-          `${tag}：缺失 ${v.missing}，大小不符 ${v.wrong}，校验不符 ${v.bad}，已核对 ${v.checked}`;
-        log(`${tag}完成：缺失 ${v.missing}，大小不符 ${v.wrong}，校验不符 ${v.bad}`);
+        const tag = t(v.full ? "verify_full_tag" : "verify_sample_tag");
+        $("maintHint").textContent = t("verify_summary", {
+          tag, missing: v.missing, wrong: v.wrong, bad: v.bad, checked: v.checked,
+        });
+        log(t("verify_done_log", {
+          tag, missing: v.missing, wrong: v.wrong, bad: v.bad,
+        }));
       } else if (state.jobKind === "maint" && s.result && s.result.game_update) {
         const u = s.result.game_update;
         const ver = u.old_version && u.new_version && u.old_version !== u.new_version
           ? `（${u.old_version} → ${u.new_version}）`
           : (u.new_version ? `（${u.new_version}）` : "");
-        const tag = u.dry ? "更新预览" : "游戏更新完成";
+        const tag = t(u.dry ? "update_preview_tag" : "update_done_tag");
         const parts = [
-          `硬链接更新 ${u.linked_update}`,
-          `硬链接去重 ${u.linked_dedup}${u.dedup_freed_bytes ? `（释放 ${gib(u.dedup_freed_bytes)}）` : ""}`,
-          `下载 ${u.downloaded}${u.download_bytes ? `（${gib(u.download_bytes)}）` : ""}`,
+          t("update_part_link", { count: u.linked_update }),
+          t("update_part_dedup", {
+            count: u.linked_dedup,
+            freed: u.dedup_freed_bytes ? t("update_part_freed", { size: gib(u.dedup_freed_bytes) }) : "",
+          }),
+          t("update_part_dl", {
+            count: u.downloaded,
+            size: u.download_bytes ? `（${gib(u.download_bytes)}）` : "",
+          }),
         ];
-        if (u.obsolete_count) parts.push(`废弃包 ${u.obsolete_count}`);
-        const summary = `${tag}${ver}：${parts.join("，")}`;
+        if (u.obsolete_count) parts.push(t("update_part_obsolete", { count: u.obsolete_count }));
+        const spaceWarn = u.enough_space === false
+          ? t("update_space_short", { free: gib(u.free_bytes) }) : "";
+        const summary = `${tag}${ver}：${parts.join("，")}${spaceWarn}`;
         $("maintHint").textContent = summary;
         log(summary);
         if (!u.dry) refreshJournals();
       } else if (state.jobKind === "maint" && s.result && s.result.repair) {
         const r = s.result.repair;
-        $("maintHint").textContent =
-          `修复：重建链接 ${r.linked}，下载 ${r.downloaded}，失败 ${r.failed}`;
-        log(`修复完成：重建链接 ${r.linked}，下载 ${r.downloaded}，失败 ${r.failed}`);
+        $("maintHint").textContent = t("repair_summary", {
+          linked: r.linked, downloaded: r.downloaded, failed: r.failed,
+        });
+        log(t("repair_done_log", {
+          linked: r.linked, downloaded: r.downloaded, failed: r.failed,
+        }));
       } else if (state.jobKind === "maint" && s.result && s.result.journal_clean) {
         const c = s.result.journal_clean;
-        $("journalHint").textContent = `${c.dry ? "将删除" : "已删除"} ${c.removed} 条失效账本`;
-        log(`失效账本：${c.dry ? "将删除" : "已删除"} ${c.removed} 条`);
+        const verb = t(c.dry ? "jclean_will" : "jclean_done");
+        $("journalHint").textContent = t("jclean_summary", { verb, count: c.removed });
+        log(t("jclean_log", { verb, count: c.removed }));
         if (!c.dry) refreshJournals();
       } else if (state.jobKind === "maint" && s.result && s.result.remove) {
         const r = s.result.remove;
-        $("maintHint").textContent = r.dry ? "删除预览完成，未改动文件。" : "已移入回收站。";
-        log(r.dry ? "删除预览完成。" : "已移入回收站。");
+        $("maintHint").textContent = t(r.dry ? "remove_preview_done" : "remove_done");
+        log(t(r.dry ? "remove_preview_log" : "remove_done"));
       } else if (state.jobKind === "maint" && s.result && s.result.manifests) {
-        $("maintHint").textContent = "清单已重抓，建议重新计算计划。";
-        log("清单已重抓，建议重新计算计划。");
+        $("maintHint").textContent = t("manifests_done");
+        log(t("manifests_done"));
       } else if (state.jobKind === "maint" && s.result && s.result.audit) {
         const a = s.result.audit;
         const summary = t("audit_summary", {
@@ -1254,7 +1343,7 @@ async function pollJob() {
           total: Number(a.total_files || 0).toLocaleString(),
         });
         $("auditHint").textContent = summary;
-        log(`硬链接体检：${summary}`);
+        log(t("audit_log", { summary }));
       } else if (state.jobKind === "maint" && s.result && s.result.detach) {
         const d = s.result.detach;
         const summary = d.dry
@@ -1269,12 +1358,12 @@ async function pollJob() {
             bytes: gib(d.detached_bytes),
           });
         $("auditHint").textContent = summary;
-        log(`解除硬链接：${summary}`);
+        log(t("detach_log", { summary }));
       } else {
-        $("jobMsg").textContent = "完成";
-        log("执行完成。");
+        $("jobMsg").textContent = t("job_done");
+        log(t("job_done_log"));
       }
-      if (state.jobKind !== "plan") toast(state.lastLog || "任务完成。", "ok");
+      if (state.jobKind !== "plan") toast(state.lastLog || t("job_done_toast"), "ok");
     } else {
       const message = s.error || s.message || s.phase;
       if (state.jobKind === "plan") {
@@ -1282,18 +1371,22 @@ async function pollJob() {
       } else {
         $("jobMsg").textContent = message;
       }
-      log(`任务失败：${message}`);
-      toast(`任务失败：${message}`, "fail");
+      log(t("job_fail_log", { error: message }));
+      toast(t("job_fail_toast", { error: message }), "fail");
     }
     state.jobKind = "";
     state.jobId = "";
+    state.jobLogCount = 0;
   } catch (err) {
     setBusy(false);
-    const message = `读取任务进度失败：${err.message}`;
+    setMaintDisabled(false);
+    syncLaunchState();
+    const message = t("job_poll_fail", { error: err.message });
     if (state.jobKind === "plan") showPlanError(message);
     log(message);
     state.jobId = "";
     state.jobKind = "";
+    state.jobLogCount = 0;
   }
 }
 
@@ -1301,9 +1394,9 @@ async function cancelJob() {
   if (!state.jobId) return;
   try {
     await call("/api/cancel", { id: state.jobId });
-    log("已请求取消，当前阶段结束后停止。");
+    log(t("job_cancel_req_log"));
   } catch (err) {
-    log(`取消失败：${err.message}`);
+    log(t("job_cancel_fail", { error: err.message }));
   }
 }
 
@@ -1311,9 +1404,9 @@ async function openHomepage(url) {
   if (!url) return;
   try {
     await call("/api/open-url", { url });
-    log(`已打开官网：${url}`);
+    log(t("open_home_log", { url }));
   } catch (err) {
-    log(`打开官网失败：${err.message}`);
+    log(t("open_home_fail", { error: err.message }));
   }
 }
 
@@ -1321,9 +1414,9 @@ async function openInstaller(path) {
   if (!path) return;
   try {
     await call("/api/open-installer", { path });
-    log("已启动安装包，装完点「重新检测」。");
+    log(t("open_installer_log"));
   } catch (err) {
-    log(`打开安装包失败：${err.message}`);
+    log(t("open_installer_fail", { error: err.message }));
   }
 }
 
@@ -1411,12 +1504,12 @@ async function refreshLaunchStatus() {
 
 async function ensureGameNotRunning() {
   if (state.launching || state.stopping) {
-    toast("正在启动或停止游戏，请稍候", "fail");
+    toast(t("launch_busy_toast"), "fail");
     return false;
   }
   await refreshLaunchStatus();
   if (state.gameRunning) {
-    const msg = "游戏正在运行，请先停止游戏后再执行切换或写入操作。";
+    const msg = t("game_running_block");
     log(msg);
     toast(msg, "fail");
     return false;
@@ -1493,11 +1586,12 @@ function renderQuickDirs() {
 
 async function openQuickDir(path, label) {
   if (!path) return;
+  const dirLabel = label || t("dir_fallback");
   try {
     await call("/api/open", { path });
-    log(`已打开${label || "目录"}：${path}`);
+    log(t("open_dir_log", { label: dirLabel, path }));
   } catch (err) {
-    const msg = `无法打开${label || "目录"}：${err.message}`;
+    const msg = t("open_dir_fail", { label: dirLabel, error: err.message });
     log(msg);
     toast(msg, "fail");
   }
@@ -1524,7 +1618,7 @@ async function refreshProfiles() {
   const reqDir = item.game;
   const region = profileRegion();
   try {
-    const r = await call("/api/profiles", { region });
+    const r = await call("/api/profiles", { region, target: reqDir });
     if (gen !== state.profileReqGen || $("launchDir").value !== reqDir) return;
     const list = r.profiles || [];
     const prev = select.value;
@@ -1554,23 +1648,24 @@ async function refreshProfiles() {
 
 async function saveProfile() {
   const input = $("profileName");
+  const item = selectedLaunchItem();
   const region = profileRegion();
   const name = ((input && input.value) || "").trim();
   if (!name) {
-    toast("请输入快照名称", "fail");
+    toast(t("profile_name_required"), "fail");
     return;
   }
   try {
-    const r = await call("/api/profile-save", { region, name });
+    const r = await call("/api/profile-save", { region, name, target: item ? item.game : "" });
     if (input) input.value = "";
-    log(`已保存配置快照：${r.name}`);
-    toast(`已保存快照 ${r.name}`, "ok");
+    log(t("profile_saved_log", { name: r.name }));
+    toast(t("profile_saved_toast", { name: r.name }), "ok");
     await refreshProfiles();
     if ($("profileList")) $("profileList").value = r.name;
     syncLaunchState();
   } catch (err) {
-    log(`保存配置快照失败：${err.message}`);
-    toast(`保存失败：${err.message}`, "fail");
+    log(t("profile_save_fail_log", { error: err.message }));
+    toast(t("profile_save_fail_toast", { error: err.message }), "fail");
   }
 }
 
@@ -1578,19 +1673,20 @@ async function applyProfile() {
   if (!await ensureGameNotRunning()) return;
   const name = $("profileList").value;
   if (!name) return;
+  const item = selectedLaunchItem();
   const region = profileRegion();
   const ok = await ask(
-    `将把本地注册表配置切换为快照「${name}」，切换前会自动备份当前配置。`,
-    { title: "应用配置快照", okText: "应用" },
+    t("profile_apply_body", { name }),
+    { title: t("profile_apply_title"), okText: t("btn_profile_apply") },
   );
   if (!ok) return;
   try {
-    await call("/api/profile-apply", { region, name });
-    log(`已应用配置快照：${name}`);
-    toast(`已切换到快照 ${name}`, "ok");
+    await call("/api/profile-apply", { region, name, target: item ? item.game : "" });
+    log(t("profile_applied_log", { name }));
+    toast(t("profile_applied_toast", { name }), "ok");
   } catch (err) {
-    log(`应用配置快照失败：${err.message}`);
-    toast(`应用失败：${err.message}`, "fail");
+    log(t("profile_apply_fail_log", { error: err.message }));
+    toast(t("profile_apply_fail_toast", { error: err.message }), "fail");
   }
 }
 
@@ -1598,18 +1694,18 @@ async function deleteProfile() {
   const name = $("profileList").value;
   if (!name) return;
   const region = profileRegion();
-  const ok = await ask(`删除本地配置快照「${name}」，删除后无法恢复。`, {
-    title: "删除快照", danger: true, okText: "删除",
+  const ok = await ask(t("profile_delete_body", { name }), {
+    title: t("profile_delete_title"), danger: true, okText: t("btn_profile_delete"),
   });
   if (!ok) return;
   try {
     await call("/api/profile-delete", { region, name });
-    log(`已删除配置快照：${name}`);
-    toast(`已删除快照 ${name}`, "ok");
+    log(t("profile_deleted_log", { name }));
+    toast(t("profile_deleted_toast", { name }), "ok");
     await refreshProfiles();
   } catch (err) {
-    log(`删除配置快照失败：${err.message}`);
-    toast(`删除失败：${err.message}`, "fail");
+    log(t("profile_delete_fail_log", { error: err.message }));
+    toast(t("profile_delete_fail_toast", { error: err.message }), "fail");
   }
 }
 
@@ -1618,19 +1714,19 @@ async function launchGame() {
   const select = $("launchDir");
   const dir = select.value;
   if (!dir) {
-    log("没有可启动的已安装客户端。");
+    log(t("launch_no_client"));
     return;
   }
   let launchOpts = null;
   try {
     launchOpts = readLaunchOptions();
   } catch (err) {
-    log(`启动参数无效：${err.message}`);
+    log(t("err_launch_opts_invalid", { error: err.message }));
     toast(err.message, "fail");
     return;
   }
   const opt = select.selectedOptions[0];
-  const label = (opt && opt.dataset.label) || "游戏";
+  const label = (opt && opt.dataset.label) || t("game_fallback");
   state.launching = true;
   syncLaunchState();
   try {
@@ -1639,12 +1735,12 @@ async function launchGame() {
     const r = await call("/api/launch-game", req);
     const argsText = (r.args || []).length ? ` ${(r.args || []).join(" ")}` : "";
     state.gameRunning = true;
-    log(`已启动 ${label}：${r.exe}${argsText}`);
-    toast(`已启动 ${label}`, "ok");
+    log(t("launch_ok_log", { label, exe: r.exe, args: argsText }));
+    toast(t("launch_ok_toast", { label }), "ok");
     scheduleLaunchPoll();
   } catch (err) {
-    log(`启动失败：${err.message}`);
-    toast(`启动失败：${err.message}`, "fail");
+    log(t("launch_fail_log", { error: err.message }));
+    toast(t("launch_fail_toast", { error: err.message }), "fail");
     refreshLaunchStatus();
   } finally {
     state.launching = false;
@@ -1660,11 +1756,11 @@ async function stopGame() {
     await call("/api/stop-game");
     state.gameRunning = false;
     scheduleLaunchPoll();
-    log("已停止运行中的游戏。");
-    toast("已停止游戏", "ok");
+    log(t("stop_ok_log"));
+    toast(t("stop_ok_toast"), "ok");
   } catch (err) {
-    log(`停止游戏失败：${err.message}`);
-    toast(`停止失败：${err.message}`, "fail");
+    log(t("stop_fail_log", { error: err.message }));
+    toast(t("stop_fail_toast", { error: err.message }), "fail");
     refreshLaunchStatus();
   } finally {
     state.stopping = false;
@@ -1740,11 +1836,18 @@ function maintContext() {
 }
 
 
+const MAINT_BUTTONS = [
+  "btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
+  "btnRepair", "btnRepairFull", "btnRollback", "btnJournalPreview", "btnJournalRollback",
+  "btnRemovePreview", "btnRemove", "btnJournalClean", "btnManifests",
+  "btnChannelExtract", "btnAudit", "btnDetachPreview", "btnDetach",
+];
+
 function setMaintDisabled(disabled) {
-  ["btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
-   "btnRepair", "btnRepairFull", "btnRollback", "btnRemovePreview", "btnRemove",
-   "btnJournalClean", "btnManifests", "btnAudit", "btnDetachPreview", "btnDetach"]
-    .forEach((id) => { $(id).disabled = disabled; });
+  MAINT_BUTTONS.forEach((id) => {
+    const el = $(id);
+    if (el) el.disabled = disabled;
+  });
 }
 
 async function refreshRegions() {
@@ -1753,11 +1856,11 @@ async function refreshRegions() {
     const list = $("regionList");
     list.innerHTML = (data.regions || []).map((r) => `
       <li class="ok">
-        <span class="env-name">${escapeHtml(r.key)} · ${escapeHtml(r.label)}</span>
+        <span class="env-name">${escapeHtml(r.key)} · ${escapeHtml(regionLabel(r.key, r.label))}</span>
         <span class="env-detail">${escapeHtml(r.app_id || "—")} / ${escapeHtml(r.folder || "—")}</span>
       </li>`).join("");
   } catch (err) {
-    log(`读取区服表失败：${err.message}`);
+    log(t("regions_load_fail", { error: err.message }));
   }
 }
 
@@ -1802,7 +1905,7 @@ async function refreshJournals() {
     if (entries.some((x) => x.id === current)) select.value = current;
     $("journalHint").textContent = t("journal_count", { count: entries.length });
   } catch (err) {
-    $("journalHint").textContent = `读取账本失败：${err.message}`;
+    $("journalHint").textContent = t("journals_load_fail", { error: err.message });
   }
 }
 
@@ -1810,60 +1913,66 @@ async function runManifests() {
   const base = state.base;
   const target = $("target").value;
   if (!base || !target) {
-    log("先选择源区和目标区。");
+    log(t("plan_need_regions"));
     return;
   }
-  if (!await ask(`重新抓取 ${base} 与 ${target} 的清单，会重新查询版本并下载清单。`,
-    { title: "重抓清单" })) return;
+  if (!await ask(t("manifests_confirm_body", { base, target }),
+    { title: t("btn_manifests") })) return;
   state.jobKind = "maint";
+  state.jobLogCount = 0;
   setMaintDisabled(true);
   $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
-  $("jobMsg").textContent = "[重抓清单] 正在启动…";
+  $("jobMsg").textContent = t("manifests_starting_msg");
   try {
     const r = await call("/api/run", { action: "manifests", keys: [base, target] });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
-    log(`启动失败：${err.message}`);
+    log(t("job_start_fail", { error: err.message }));
     setMaintDisabled(false);
+    syncLaunchState();
   }
 }
 
 async function runAudit() {
   state.jobKind = "maint";
+  state.jobLogCount = 0;
   setMaintDisabled(true);
   $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
-  $("jobMsg").textContent = "[硬链接体检] 正在扫描各区客户端…";
+  $("jobMsg").textContent = t("audit_starting_msg");
   try {
     const r = await call("/api/run", { action: "audit" });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
-    log(`硬链接体检启动失败：${err.message}`);
+    log(t("audit_start_fail", { error: err.message }));
     setMaintDisabled(false);
+    syncLaunchState();
   }
 }
 
 async function runJournalClean() {
-  if (!await ask("清理目标目录已不存在的账本，有效账本不会动。",
-    { title: "清理失效账本", danger: true, okText: "确认清理" })) return;
+  if (!await ask(t("jclean_confirm_body"),
+    { title: t("btn_journal_clean"), danger: true, okText: t("jclean_confirm_ok") })) return;
   state.jobKind = "maint";
+  state.jobLogCount = 0;
   setMaintDisabled(true);
   $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
-  $("jobMsg").textContent = "[清理账本] 正在启动…";
+  $("jobMsg").textContent = t("jclean_starting_msg");
   try {
     const r = await call("/api/run", { action: "journal-clean" });
     state.jobId = r.id;
     pollJob();
   } catch (err) {
-    log(`启动失败：${err.message}`);
+    log(t("job_start_fail", { error: err.message }));
     setMaintDisabled(false);
+    syncLaunchState();
   }
 }
 
@@ -1872,12 +1981,12 @@ async function runMaint(action, title, warning, extra) {
   const context = maintContext();
   const dir = context.dir;
   if (!dir) {
-    log("先指定维护目录。");
+    log(t("maint_need_dir"));
     return;
   }
   if ((action === "repair" || action === "verify" || action === "game-update") && !context.key) {
-    $("maintHint").textContent = "无法识别该目录的区服，请重新计算计划后再维护。";
-    log("维护已阻止：目录与区服未绑定。");
+    $("maintHint").textContent = t("maint_no_region_hint");
+    log(t("maint_no_region_log"));
     return;
   }
 
@@ -1886,26 +1995,27 @@ async function runMaint(action, title, warning, extra) {
     try {
       dlOpts = readDownloadOptions();
     } catch (err) {
-      log(`下载设置无效：${err.message}`);
+      log(t("err_dl_invalid", { error: err.message }));
       toast(err.message, "fail");
       return;
     }
   }
 
-  const lines = [`目录：${dir}`];
+  const lines = [t("maint_dir_line", { dir })];
   if (warning) lines.push("", warning);
   const danger = (action === "remove" || action === "rollback") && !(extra && extra.dry);
   const okText = danger
-    ? (action === "remove" ? "移入回收站" : "确认回滚")
-    : (action === "game-update" && !(extra && extra.dry) ? "开始更新" : "继续");
+    ? t(action === "remove" ? "maint_ok_remove" : "maint_ok_rollback")
+    : t(action === "game-update" && !(extra && extra.dry) ? "maint_ok_update" : "dlg_ok");
   if (!await ask(lines.join("\n"), { title, danger, okText })) return;
 
   state.jobKind = "maint";
+  state.jobLogCount = 0;
   setMaintDisabled(true);
   $("cancel").disabled = false;
   $("progressBox").hidden = false;
   $("bar").style.width = "0%";
-  $("jobMsg").textContent = "正在启动…";
+  $("jobMsg").textContent = t("job_starting");
   try {
     const r = await call("/api/run", {
       action,
@@ -1916,21 +2026,22 @@ async function runMaint(action, title, warning, extra) {
       ...(extra || {}),
     });
     state.jobId = r.id;
-    log(`维护任务已启动：${r.id}`);
+    log(t("maint_started_log", { id: r.id }));
     pollJob();
   } catch (err) {
-    log(`启动失败：${err.message}`);
+    log(t("job_start_fail", { error: err.message }));
     setMaintDisabled(false);
+    syncLaunchState();
   }
 }
 
 $("refresh").addEventListener("click", detect);
 $("addLauncher").addEventListener("click", addLauncher);
 $("pickLauncher").addEventListener("click", () => pickDir(
-  "launcherPath", "pickLauncher", { title: "选择启动器安装目录" }));
+  "launcherPath", "pickLauncher", { title: t("pick_launcher_title") }));
 $("pickTargetDir").addEventListener("click", () => pickDir(
   "targetDir", "pickTargetDir", {
-    title: "选择目标目录",
+    title: t("pick_target_title"),
     fallbackInitial: state.defaults[state.target] || "",
     onPicked: () => { invalidatePlan(); renderRoute(); },
   }));
@@ -1942,7 +2053,7 @@ $("fbKind").addEventListener("change", syncFeedbackFields);
 $("fbSubmit").addEventListener("click", submitFeedback);
 $("fbExport").addEventListener("click", () => {
   const ok = downloadDiagnosticFile(buildDiagnosticReport());
-  toast(ok ? "已导出脱敏诊断报告 azp-diagnostic.txt" : "当前环境不支持导出文件", ok ? "ok" : "fail");
+  toast(t(ok ? "fb_export_ok" : "fb_export_fail"), ok ? "ok" : "fail");
 });
 $("openDataDir").addEventListener("click", openDataDir);
 $("updateCheck").addEventListener("click", checkUpdate);
@@ -1951,65 +2062,55 @@ $("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute()
 $("run").addEventListener("click", runJob);
 $("cancel").addEventListener("click", cancelJob);
 $("btnGameUpdatePreview").addEventListener("click", () => runMaint(
-  "game-update", "预览游戏更新",
-  "强制拉取最新官方启动器清单，统计需更新、可硬链接共享与旧版废弃文件，不会改动磁盘。",
-  { dry: true }));
+  "game-update", t("m_update_preview_title"), t("m_update_preview_warn"), { dry: true }));
 $("btnGameUpdate").addEventListener("click", () => runMaint(
-  "game-update", "游戏更新到最新版",
-  "按最新官方启动器清单原地更新旧文件，与同盘其他已装区共享硬链接并更新启动器索引；不触碰热更新文件。请先退出游戏和启动器。",
-  { dry: false }));
+  "game-update", t("m_update_run_title"), t("m_update_run_warn"), { dry: false }));
 $("btnRepair").addEventListener("click", () => runMaint(
-  "repair", "按清单修复", "会重新下载并覆盖校验不符的文件。"));
+  "repair", t("m_repair_title"), t("m_repair_warn")));
 $("btnRollback").addEventListener("click", () => runMaint(
-  "rollback", "回滚最近一次写入", "按账本删除新增文件，并还原被覆盖的备份。"));
+  "rollback", t("m_rollback_latest_title"), t("m_rollback_latest_warn")));
 $("btnJournalRefresh").addEventListener("click", refreshJournals);
 $("btnJournalPreview").addEventListener("click", () => {
   const id = journalSelected();
   if (!id) {
-    log("没有可回滚的账本。");
+    log(t("journal_none_selected"));
     return;
   }
-  runMaint("rollback", "预览回滚",
-    "只统计会删除与还原多少，不会改动文件。", { id, dry: true });
+  runMaint("rollback", t("m_rollback_preview_title"), t("m_rollback_preview_warn"), { id, dry: true });
 });
 $("btnJournalRollback").addEventListener("click", () => {
   const id = journalSelected();
   if (!id) {
-    log("没有可回滚的账本。");
+    log(t("journal_none_selected"));
     return;
   }
-  runMaint("rollback", "回滚选中账本",
-    "会删除本工具新建的文件，并还原被覆盖的备份。", { id });
+  runMaint("rollback", t("m_rollback_selected_title"), t("m_rollback_selected_warn"), { id });
 });
 $("btnRemove").addEventListener("click", () => runMaint(
-  "remove", "删除客户端目录", "整个目录会移入回收站，不是彻底删除。"));
+  "remove", t("m_remove_title"), t("m_remove_warn")));
 $("btnManifests").addEventListener("click", runManifests);
 $("btnVerify").addEventListener("click", () => runMaint(
-  "verify", "抽检目录", "按清单抽样核对 20 个文件，不改动文件。", { full: false }));
+  "verify", t("m_verify_title"), t("m_verify_warn"), { full: false }));
 $("btnVerifyFull").addEventListener("click", () => runMaint(
-  "verify", "全量校验", "逐个核对清单里的所有文件，耗时较长。", { full: true }));
+  "verify", t("m_verify_full_title"), t("m_verify_full_warn"), { full: true }));
 $("btnRepairFull").addEventListener("click", () => runMaint(
-  "repair", "全量修复", "重新下载所有与清单不符的文件。", { full: true }));
+  "repair", t("m_repair_full_title"), t("m_repair_full_warn"), { full: true }));
 $("btnRemovePreview").addEventListener("click", () => runMaint(
-  "remove", "预览删除", "只列出会删除的内容，不会真的删除。", { dry: true }));
+  "remove", t("m_remove_preview_title"), t("m_remove_preview_warn"), { dry: true }));
 $("btnJournalClean").addEventListener("click", runJournalClean);
 $("btnAudit").addEventListener("click", runAudit);
 $("btnDetachPreview").addEventListener("click", () => runMaint(
-  "detach", "预览解除硬链接",
-  "统计当前目录中需要解绑的硬链接文件数与所需磁盘空间，不会改动文件。",
-  { dry: true }));
+  "detach", t("m_detach_preview_title"), t("m_detach_preview_warn"), { dry: true }));
 $("btnDetach").addEventListener("click", () => runMaint(
-  "detach", "解除硬链接",
-  "将当前目录中的共享硬链接复制为独立副本（源区不受影响）。操作前会检查剩余磁盘空间；完成后可用官方启动器独立更新。",
-  { dry: false }));
+  "detach", t("m_detach_run_title"), t("m_detach_run_warn"), { dry: false }));
 $("btnChannelExtract").addEventListener("click", () => {
   const info = state.channel;
   if (!info || !info.current) {
-    log("没有识别到当前渠道。");
+    log(t("channel_unknown_extract"));
     return;
   }
-  runMaint("channel-extract", "提取当前渠道源",
-    "把当前客户端的渠道配置与登录组件缓存到 out/cn_sources，供之后切换使用。",
+  runMaint("channel-extract", t("channel_extract_title"),
+    t("channel_extract_warn", { dir: cnSourcesDirLabel() }),
     { server: info.current });
 });
 $("clear").addEventListener("click", () => { $("log").textContent = ""; });

@@ -258,10 +258,17 @@ def _fetch_with_retry(rows: list[dict], target: Path, workers: int,
     return stats
 
 
+def _journal_entry(cmd: str, target: Path, out: str | Path | None = None) -> journal.Entry:
+    if out:
+        base = Path(out)
+        return journal.Entry(cmd, target, journal_dir=base / "journal", backup_dir=base / "backup")
+    return journal.Entry(cmd, target)
+
+
 def cmd_fetch(args) -> int:
     rows = plan.read_csv(Path(args.plan))
     target = Path(args.target)
-    entry = journal.Entry("fetch", target)
+    entry = _journal_entry("fetch", target, getattr(args, "out", None))
     try:
         stats = _fetch_with_retry(rows, target, args.workers, entry)
     finally:
@@ -272,7 +279,7 @@ def cmd_fetch(args) -> int:
 def cmd_link(args) -> int:
     rows = plan.read_csv(Path(args.plan))
     target = Path(args.target)
-    entry = journal.Entry("link", target)
+    entry = _journal_entry("link", target, getattr(args, "out", None))
     try:
         stats = link.run(
             rows,
@@ -344,7 +351,7 @@ def cmd_finalize(args) -> int:
         print(f"目标目录不存在：{target}")
         return 1
     data = json.loads(Path(args.manifest).read_text("utf-8"))
-    entry = journal.Entry("finalize", target)
+    entry = _journal_entry("finalize", target, getattr(args, "out", None))
     if hashes.kind_of(data) == hashes.CRC64:
         for name in ("manifest.json", "game-launcher-config.json"):
             entry.backup(target / name)
@@ -415,7 +422,8 @@ def cmd_remove(args) -> int:
 
 
 def cmd_update_game(args) -> int:
-    out = Path(args.out)
+    out_arg = getattr(args, "out", None)
+    out = Path(out_arg) if out_arg else paths.default_data_dir()
     target = Path(args.target) if args.target else None
     key = (args.region or "").strip().lower()
     installs = detect.find_installs()
@@ -491,7 +499,7 @@ def cmd_update_game(args) -> int:
             share_dirs.append(dpath)
 
     workers = fetch.parse_workers(args.workers, default=fetch.DEFAULT_WORKERS)
-    entry = None if args.dry_run else journal.Entry("update-game", target)
+    entry = None if args.dry_run else _journal_entry("update-game", target, out_arg)
     stats = game_update.run(
         target,
         data,
@@ -509,8 +517,10 @@ def cmd_update_game(args) -> int:
 
 def cmd_repair(args) -> int:
     target = Path(args.target)
+    out_arg = getattr(args, "out", None)
+    out = Path(out_arg) if out_arg else paths.default_data_dir()
     data = json.loads(Path(args.manifest).read_text("utf-8"))
-    entry = None if args.dry_run else journal.Entry("repair", target)
+    entry = None if args.dry_run else _journal_entry("repair", target, out_arg)
     stats = repair.run(
         target,
         data,
@@ -519,7 +529,7 @@ def cmd_repair(args) -> int:
         sample=args.sample,
         full=args.full,
         dry=args.dry_run,
-        cache=paths.default_data_dir() / "cache" / "crc64.json",
+        cache=out / "cache" / "crc64.json",
         journal=entry,
     )
     return 0 if not stats["failed"] else 2
@@ -527,11 +537,13 @@ def cmd_repair(args) -> int:
 
 def cmd_rollback(args) -> int:
     target = Path(args.target) if args.target else None
-    path = journal.find(target, args.id)
+    out_arg = getattr(args, "out", None)
+    jdir = (Path(out_arg) / "journal") if out_arg else None
+    path = journal.find(target, args.id, journal_dir=jdir)
     if path is None:
-        rows = journal.available(target)
+        rows = journal.available(target, journal_dir=jdir)
         if not rows:
-            print("没有可回退的记录。账本写在 out/journal/，由 link、fetch、finalize、quickstart 产生。")
+            print("没有可回退的记录。账本写在数据目录的 journal/，由 link、fetch、finalize、quickstart 产生。")
             return 1
         print("可回退的记录：")
         for item in rows[-10:]:
@@ -974,8 +986,10 @@ def _ask_yes(prompt: str, default: bool = False) -> bool:
 def cmd_verify(args) -> int:
     data = json.loads(Path(args.manifest).read_text("utf-8"))
     root = Path(args.dir)
+    out_arg = getattr(args, "out", None)
+    out = Path(out_arg) if out_arg else paths.default_data_dir()
     print(f"清单 {len(data['files'])} 个 / {fmt_gib(data['total_size'])}")
-    return 0 if _verify_dir(data, root, args.sample, paths.default_data_dir() / "cache" / "crc64.json") else 2
+    return 0 if _verify_dir(data, root, args.sample, out / "cache" / "crc64.json") else 2
 
 
 def cmd_audit(args) -> int:
@@ -1057,9 +1071,10 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--trash", action="store_true", help="移入回收站而不是彻底删除")
     rm.set_defaults(func=cmd_remove)
 
-    rb = sub.add_parser("rollback", help="撤销上一次写入，按 out/journal 账本回退")
+    rb = sub.add_parser("rollback", help="撤销上一次写入，按账本回退")
     rb.add_argument("--target", help="只看这个目标目录的账本")
     rb.add_argument("--id", help="指定账本文件名")
+    rb.add_argument("--out", default=None, help="自定义数据目录（默认使用 AZP_DATA_DIR 或系统数据目录）")
     rb.add_argument("--dry-run", action="store_true", help="只算不删")
     rb.add_argument("--yes", action="store_true", help="跳过确认")
     rb.set_defaults(func=cmd_rollback)
@@ -1108,6 +1123,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--plan", required=True)
     f.add_argument("--target", required=True)
     f.add_argument("--workers", type=int, default=16)
+    f.add_argument("--out", default=None, help="自定义数据目录（用于账本与覆盖备份）")
     f.set_defaults(func=cmd_fetch)
 
     lk = sub.add_parser("link", help="按计划建立硬链接")
@@ -1116,6 +1132,7 @@ def build_parser() -> argparse.ArgumentParser:
     lk.add_argument("--local")
     lk.add_argument("--target", required=True)
     lk.add_argument("--workers", type=int, default=8)
+    lk.add_argument("--out", default=None, help="自定义数据目录（用于账本）")
     lk.add_argument("--dry-run", action="store_true")
     lk.set_defaults(func=cmd_link)
 
@@ -1144,6 +1161,7 @@ def build_parser() -> argparse.ArgumentParser:
     fi.add_argument("--manifest", required=True)
     fi.add_argument("--index-csv", help="清单解出来的 index.csv；日服不需要")
     fi.add_argument("--paths-from", help="从哪个已装客户端复制 _index/paths 模板")
+    fi.add_argument("--out", default=None, help="自定义数据目录（用于账本与覆盖备份）")
     fi.set_defaults(func=cmd_finalize)
 
 
@@ -1151,6 +1169,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--manifest", required=True)
     v.add_argument("--dir", required=True)
     v.add_argument("--sample", type=int, default=20, help="抽样做 MD5 的文件数，0 表示跳过")
+    v.add_argument("--out", default=None, help="自定义数据目录（用于 CRC64 缓存）")
     v.set_defaults(func=cmd_verify)
 
     ug = sub.add_parser("update-game", help="原地更新客户端到最新启动器版本，并与同卷其他区共享硬链接")
@@ -1162,7 +1181,7 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--no-share", action="store_true", help="不与其他已装区共享硬链接")
     ug.add_argument("--no-clean", action="store_true", help="保留旧版本启动器清单里的废弃文件")
     ug.add_argument("--workers", type=int, default=16, help="下载并发数")
-    ug.add_argument("--out", default=default_out)
+    ug.add_argument("--out", default=None, help="自定义数据目录")
     ug.add_argument("--dry-run", action="store_true", help="仅预览更新与硬链接去重计划，不改动文件")
     ug.set_defaults(func=cmd_update_game)
 
@@ -1173,6 +1192,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--sample", type=int, default=20, help="抽样做 MD5 的文件数，0 表示只比大小")
     rp.add_argument("--full", action="store_true", help="全量校验 MD5，95 GiB 要跑几分钟")
     rp.add_argument("--workers", type=int, default=16)
+    rp.add_argument("--out", default=None, help="自定义数据目录（用于账本与 CRC64 缓存）")
     rp.add_argument("--dry-run", action="store_true")
     rp.set_defaults(func=cmd_repair)
 

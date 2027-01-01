@@ -333,6 +333,8 @@ def detect_all(payload: dict | None = None) -> dict:
                 "game": "", "installed": False, "kind": region.kind,
                 "homepage": region.homepage,
             }))
+    from . import jobs
+
     out = Path((payload or {}).get("out") or paths.default_data_dir())
     legacy = paths.find_legacy_out(out)
     version_changes = _check_version_changes(rows, out)
@@ -341,6 +343,7 @@ def detect_all(payload: dict | None = None) -> dict:
         "user_home": str(Path.home()),
         "data_dir": str(out.resolve()),
         "legacy_out": str(legacy) if legacy else "",
+        "active_job": jobs.active_job(),
         "installs": rows,
         "defaults": defaults,
         "installers": installers,
@@ -987,12 +990,27 @@ def _profiles_dir(payload: dict | None) -> Path:
     return out / "profiles"
 
 
+def _profile_game_dir(region: str, payload: dict) -> Path | None:
+    raw = str(payload.get("target") or "").strip()
+    if raw:
+        cand = Path(raw)
+        if cand.is_dir():
+            return cand
+    found = _game_dir(region)
+    if found is not None:
+        return found
+    if region == "cn":
+        return _game_dir("bili")
+    return None
+
+
 def profiles_list(payload: dict) -> dict:
     region = profiles.normalize_region(str(payload.get("region") or "cn"))
+    game_dir = _profile_game_dir(region, payload)
     items = profiles.list_profiles(region, _profiles_dir(payload))
     return {
         "region": region,
-        "reg_key": profiles.reg_key_for(region),
+        "reg_key": profiles.reg_key_for(region, game_dir=game_dir),
         "profiles": items,
     }
 
@@ -1001,7 +1019,8 @@ def profile_save(payload: dict) -> dict:
     region = profiles.normalize_region(str(payload.get("region") or "cn"))
     name = str(payload.get("name") or "").strip()
     pdir = _profiles_dir(payload)
-    saved = profiles.save_profile(region, name, pdir)
+    game_dir = _profile_game_dir(region, payload)
+    saved = profiles.save_profile(region, name, pdir, game_dir=game_dir)
     return {
         "region": region,
         "name": saved.stem,
@@ -1023,7 +1042,8 @@ def profile_apply(payload: dict) -> dict:
         region = profiles.normalize_region(str(payload.get("region") or "cn"))
         name = str(payload.get("name") or "").strip()
         pdir = _profiles_dir(payload)
-        applied = profiles.apply_profile(region, name, pdir)
+        game_dir = _profile_game_dir(region, payload)
+        applied = profiles.apply_profile(region, name, pdir, game_dir=game_dir)
         return {
             "region": region,
             "name": applied.stem,

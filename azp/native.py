@@ -174,11 +174,16 @@ def crc64_for(base_dir: Path, rels: list[str], cache: Path | None = None,
                 got += _collect(base_dir, items, prefix, table, result, stored)
             print(f"    {parent or '.'}：{got}/{len(items)}")
         if cache is not None:
+            tmp = cache.with_suffix(".tmp")
             try:
                 cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_text(json.dumps(stored, separators=(",", ":")), "utf-8")
+                tmp.write_text(json.dumps(stored, separators=(",", ":")), "utf-8")
+                os.replace(tmp, cache)
             except OSError:
-                pass
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return result
 
 

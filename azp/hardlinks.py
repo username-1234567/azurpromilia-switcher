@@ -344,6 +344,26 @@ def _replace_preserving_shared_inode(tmp: Path, path: Path, orig_mode: int) -> N
             raise restore_err_posix
 
 
+def replace_file(tmp: Path, path: Path) -> None:
+    """用 tmp 原子替换 path；遇到只读目标时按是否共享硬链接采取安全替换策略。"""
+    try:
+        os.replace(tmp, path)
+        return
+    except PermissionError:
+        try:
+            st = path.stat()
+        except OSError:
+            raise
+        orig_mode = stat.S_IMODE(st.st_mode)
+        if orig_mode & stat.S_IWUSR:
+            raise
+        if st.st_nlink > 1:
+            _replace_preserving_shared_inode(tmp, path, orig_mode)
+        else:
+            path.chmod(orig_mode | stat.S_IWUSR)
+            os.replace(tmp, path)
+
+
 def _atomic_detach_file(path: Path) -> bool:
     """把单个硬链接文件原地原子复制为独立副本；若已独立则返回 False。"""
     st = path.stat()

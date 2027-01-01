@@ -510,6 +510,53 @@ async function main() {
   assert.strictEqual(elements.target.value, "jp");
   assert.strictEqual(vm.runInContext("state.planId", context), "jp-plan");
 
+  // i18n 三语词条完整度校验（zh-CN / zh-TW / ja 键集合完全一致且非空）
+  const cnKeys = Object.keys(i18n.MESSAGES["zh-CN"]).sort();
+  for (const locale of ["zh-TW", "ja"]) {
+    const locKeys = Object.keys(i18n.MESSAGES[locale]).sort();
+    assert.deepStrictEqual(locKeys, cnKeys, `locale ${locale} key mismatch`);
+    for (const k of cnKeys) {
+      assert.ok(String(i18n.MESSAGES[locale][k]).length > 0, `empty ${locale}.${k}`);
+    }
+  }
+
+  // 字节进度优先 + 速率与 ETA 格式化
+  assert.strictEqual(context.calcProgressPct({ done_bytes: 50, total_bytes: 200, done_files: 9, total_files: 10 }), 25);
+  assert.strictEqual(context.calcProgressPct({ done_bytes: 0, total_bytes: 0, done_files: 3, total_files: 10 }), 30);
+  const rateTextCn = context.formatSpeedEta({ speed_bps: 10 * 2 ** 20, eta_sec: 120 });
+  assert.match(rateTextCn, /10\.00 MiB\/s/);
+  assert.match(rateTextCn, /2/);
+
+  // 增量追加日志：不覆盖先前本地日志
+  elements.log.textContent = "[10:00:00] 已有本地日志";
+  vm.runInContext("state.jobLogCount = 0;", context);
+  context.appendJobLogs(["line1", "line2"]);
+  assert.strictEqual(elements.log.textContent, "[10:00:00] 已有本地日志\nline1\nline2");
+  context.appendJobLogs(["line1", "line2", "line3"]);
+  assert.strictEqual(elements.log.textContent, "[10:00:00] 已有本地日志\nline1\nline2\nline3");
+
+  // setMaintDisabled 必须覆盖提取渠道源与账本回滚按钮
+  context.setMaintDisabled(true);
+  assert.strictEqual(elements.btnChannelExtract.disabled, true);
+  assert.strictEqual(elements.btnJournalPreview.disabled, true);
+  assert.strictEqual(elements.btnJournalRollback.disabled, true);
+  context.setMaintDisabled(false);
+  assert.strictEqual(elements.btnChannelExtract.disabled, false);
+  assert.strictEqual(elements.btnJournalPreview.disabled, false);
+  assert.strictEqual(elements.btnJournalRollback.disabled, false);
+
+  // 页面刷新自动接管后台运行中任务
+  vm.runInContext(`state.jobId = ""; state.jobKind = "";`, context);
+  context.attachActiveJob({ id: "running-job-99", kind: "maint", action: "verify" });
+  assert.strictEqual(vm.runInContext("state.jobId", context), "running-job-99");
+  assert.strictEqual(vm.runInContext("state.jobKind", context), "maint");
+  assert.strictEqual(elements.cancel.disabled, false);
+  assert.strictEqual(elements.progressBox.hidden, false);
+
+  // 配置快照接口携带 target 目录，便于后端读取 app.info 识别真实注册表键
+  assert.ok(profileRequests.some((r) => r.path === "/api/profile-save" && r.body.target === "D:/CN/AzurPromilia_Game"));
+  assert.ok(profileRequests.some((r) => r.path === "/api/profile-apply" && r.body.target === "D:/CN/AzurPromilia_Game"));
+
   context.setLang("zh-CN", false);
 
   console.log("UI runtime OK");

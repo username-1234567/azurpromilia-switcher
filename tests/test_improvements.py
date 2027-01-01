@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import math
+import os
+import shutil
 import subprocess
+import sys
 import threading
 import tempfile
 import time
@@ -15,7 +20,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from azp import fetch, hashes, link, native, plan, repair
+from azp import cli, fetch, game_update, hardlinks, hashes, journal, link, native, plan, profiles, repair, yostar
 from azp.ui import backend, jobs, plans, server
 
 
@@ -424,6 +429,263 @@ class PickDirAndServerAuthTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=2)
+
+
+class StabilityAndResilienceTest(unittest.TestCase):
+    def test_cli_update_game_out_and_rollback_out_share_journal_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom_out = root / "custom_out"
+            default_jdir = root / "default_journal"
+            target = root / "AzurPromilia_Game"
+            target.mkdir()
+            payload = b"updated-data"
+            md5 = hashlib.md5(payload).hexdigest()
+            man_path = root / "manifest.json"
+            man_path.write_text(json.dumps({
+                "label": "国服",
+                "version_code": "201",
+                "version_name": "2.0.1",
+                "game_folder_name": "AzurPromilia_Game",
+                "cdn_host": "https://cdn.invalid",
+                "total_size": len(payload),
+                "files": {"new.bin": {"size": len(payload), "md5": md5, "url": "new.bin"}},
+            }), "utf-8")
+            (root / "index.csv").write_text(
+                f"1,1,0\n1,{len(payload)},{md5},new.bin,new.bin,\n", encoding="utf-8",
+            )
+
+            def fake_download(_pool, _url, dest, _size, _expect, _kind, **_kwargs):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                return True, "ok"
+
+            out_buf = io.StringIO()
+            with mock.patch.object(journal, "JOURNAL_DIR", default_jdir), \
+                 mock.patch.object(cli.detect, "find_installs", return_value=[]), \
+                 mock.patch.object(cli.preflight, "running_games", return_value=[]), \
+                 mock.patch.object(fetch, "download_one", side_effect=fake_download), \
+                 contextlib.redirect_stdout(out_buf):
+                code = cli.main([
+                    "update-game", "--target", str(target),
+                    "--manifest", str(man_path), "--out", str(custom_out),
+                ])
+            self.assertEqual(code, 0, out_buf.getvalue())
+            self.assertFalse(default_jdir.exists())
+            journals = list((custom_out / "journal").glob("*.json"))
+            self.assertEqual(len(journals), 1)
+
+            rb_buf = io.StringIO()
+            with mock.patch.object(journal, "JOURNAL_DIR", default_jdir), \
+                 contextlib.redirect_stdout(rb_buf):
+                rb_code = cli.main([
+                    "rollback", "--target", str(target),
+                    "--out", str(custom_out), "--dry-run",
+                ])
+            self.assertEqual(rb_code, 0, rb_buf.getvalue())
+            self.assertIn("试运行", rb_buf.getvalue())
+
+    def test_native_crc64_cache_writes_atomically_and_cleans_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            base.mkdir()
+            (base / "a.bin").write_bytes(b"hello")
+            cache = root / "cache" / "crc64.json"
+            with mock.patch.object(native, "crc64_dir", return_value={"a.bin": 12345}):
+                res = native.crc64_for(base, ["a.bin"], cache=cache, exe=Path("7za.exe"))
+            self.assertEqual(res, {"a.bin": 12345})
+            self.assertTrue(cache.is_file())
+            self.assertFalse(cache.with_suffix(".tmp").exists())
+
+            (base / "b.bin").write_bytes(b"world")
+            with mock.patch.object(native, "crc64_dir", return_value={"b.bin": 67890}), \
+                 mock.patch("os.replace", side_effect=PermissionError("locked")):
+                native.crc64_for(base, ["b.bin"], cache=cache, exe=Path("7za.exe"))
+            self.assertFalse(cache.with_suffix(".tmp").exists())
+
+    def test_yostar_retries_and_backup_cdn_and_size_limit(self):
+        salt = "0123456789abcdef0123456789abcdef"
+        ok_resp = mock.Mock()
+        ok_resp.read.return_value = json.dumps({"code": 200, "data": {"ok": 1}}).encode()
+        ok_resp.__enter__ = lambda s: s
+        ok_resp.__exit__ = lambda *a: False
+
+        calls = {"n": 0}
+
+        def flaky_urlopen(req, timeout=30):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("temporary reset")
+            return ok_resp
+
+        with mock.patch.dict(os.environ, {"AZP_YOSTAR_SALT": salt}), \
+             mock.patch.object(yostar, "_salt", None), \
+             mock.patch("urllib.request.urlopen", side_effect=flaky_urlopen), \
+             mock.patch("time.sleep"):
+            data = yostar._get("/ping")
+        self.assertEqual(data, {"ok": 1})
+        self.assertEqual(calls["n"], 2)
+
+        # 超大响应拦截
+        big_resp = mock.Mock()
+        big_resp.read.return_value = b"x" * 101
+        with self.assertRaisesRegex(yostar.YostarError, "上限"):
+            yostar._read_response(big_resp, limit=100)
+
+        # 主 CDN 失败时回退到备用 CDN
+        cfg = {
+            "version": "1.0.0", "basis": "/pkg/", "entry": "AzurPromiliaJP",
+            "params": [], "uninstall": "", "size_text": "80 GB",
+            "cdn": "https://primary.invalid", "cdn_backup": "https://backup.invalid",
+        }
+        raw = {"source": "/pkg/", "file": [{"path": "/AzurPromiliaJP_Data/a.bin", "size": 3, "hash": "123"}]}
+        seen_urls: list[str] = []
+
+        def backup_urlopen(req, timeout=120):
+            seen_urls.append(req.full_url)
+            if req.full_url.startswith("https://primary.invalid"):
+                raise OSError("primary down")
+            resp = mock.Mock()
+            resp.read.return_value = json.dumps(raw).encode()
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = lambda *a: False
+            return resp
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(yostar, "game_config", return_value=cfg), \
+             mock.patch.object(yostar, "manifest_url", return_value="https://primary.invalid/m.json"), \
+             mock.patch("urllib.request.urlopen", side_effect=backup_urlopen), \
+             mock.patch("time.sleep"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            man = yostar.fetch(Path(tmp), force=True)
+        self.assertEqual(man["cdn_host"], "https://backup.invalid")
+        self.assertTrue(any(u.startswith("https://backup.invalid/m.json") for u in seen_urls))
+        self.assertEqual(
+            man["files"]["AzurPromiliaJP_Data/a.bin"]["url"],
+            "https://backup.invalid/pkg/AzurPromiliaJP_Data/a.bin",
+        )
+
+    def test_game_update_checks_disk_space_before_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "AzurPromilia_Game"
+            target.mkdir()
+            man = {
+                "label": "国服",
+                "version_code": "200",
+                "game_folder_name": "AzurPromilia_Game",
+                "cdn_host": "https://cdn.invalid",
+                "files": {"big.pak": {"size": 1000, "md5": "0" * 32, "url": "big.pak"}},
+            }
+            tight = shutil._ntuple_diskusage(10_000, 9_500, 500)
+            with mock.patch("shutil.disk_usage", return_value=tight), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                prev = game_update.run(target, man, dry=True)
+                self.assertFalse(prev["enough_space"])
+                self.assertEqual(prev["free_bytes"], 500)
+                with self.assertRaisesRegex(RuntimeError, "剩余空间不足"):
+                    game_update.run(target, man, dry=False)
+
+    def test_repair_atomic_failure_keeps_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "game"
+            base = root / "base"
+            target.mkdir()
+            base.mkdir()
+
+            # repair 重建硬链接失败时必须保留原 target 文件不被先删掉
+            (base / "f.bin").write_bytes(b"GOOD")
+            (target / "f.bin").write_bytes(b"BAD!")
+            man = {
+                "cdn_host": "https://cdn.invalid",
+                "files": {"f.bin": {"size": 4, "md5": hashlib.md5(b"GOOD").hexdigest(), "url": "f.bin"}},
+            }
+            with mock.patch("os.link", side_effect=OSError("cross-device")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                res = repair.run(target, man, base=base, full=True)
+            self.assertEqual(len(res["failed"]), 1)
+            self.assertEqual((target / "f.bin").read_bytes(), b"BAD!")
+
+    def test_fetch_connections_close_all(self):
+        pool = fetch.Connections()
+        fake_conn = mock.Mock()
+        with mock.patch("http.client.HTTPSConnection", return_value=fake_conn):
+            conn, path = pool.get("https://cdn.invalid/a/b.pak")
+        self.assertIs(conn, fake_conn)
+        self.assertEqual(path, "/a/b.pak")
+        pool.close_all()
+        fake_conn.close.assert_called_once()
+
+    def test_gui_rollback_removes_clean_journal_and_stdout_proxy_isolates_http_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            game = root / "game"
+            game.mkdir()
+            created = game / "a.bin"
+            created.write_bytes(b"abc")
+            entry = journal.Entry("gui", game, journal_dir=out / "journal", backup_dir=out / "backup")
+            entry.add_created(created, 3)
+            jpath = entry.save()
+            self.assertIsNotNone(jpath)
+
+            job = jobs.Job(kind="maint", action="rollback")
+            jobs._run(job, {"action": "rollback", "target": str(game), "out": str(out), "dry": False})
+            snap = job.snapshot()
+            self.assertEqual(snap["status"], "done", snap["error"])
+            self.assertTrue(snap["result"]["rollback"]["removed_journal"])
+            self.assertFalse(jpath.exists())
+
+            # _JobStdoutProxy 不应把标记为 HTTP 线程的输出串入任务日志
+            buf = io.StringIO()
+            j2 = jobs.Job()
+            proxy = jobs._JobStdoutProxy(buf, j2)
+            cur = threading.current_thread()
+            prev_flag = getattr(cur, "_azp_http", False)
+            try:
+                cur._azp_http = True
+                proxy.write("http-noise\n")
+                cur._azp_http = False
+                proxy.write("job-line\n")
+            finally:
+                cur._azp_http = prev_flag
+            self.assertEqual(buf.getvalue(), "http-noise\n")
+            self.assertEqual(j2.logs, ["job-line"])
+
+    def test_profiles_detect_reg_key_from_unity_app_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tw_game = root / "AzurPromilia_TC_game"
+            app_info = tw_game / "AzurPromilia_Data" / "app.info"
+            app_info.parent.mkdir(parents=True)
+            app_info.write_text("JimiGames\nAzurPromilia_TC\n", encoding="utf-8")
+
+            self.assertEqual(
+                profiles.detect_reg_key(tw_game),
+                r"HKCU\Software\JimiGames\AzurPromilia_TC",
+            )
+            self.assertEqual(
+                profiles.reg_key_for("global", game_dir=tw_game),
+                r"HKCU\Software\JimiGames\AzurPromilia_TC",
+            )
+            # 无效字符自动拒绝并回退默认表
+            app_info.write_text("bad\\company\nprod\n", encoding="utf-8")
+            self.assertIsNone(profiles.detect_reg_key(tw_game))
+            self.assertEqual(
+                profiles.reg_key_for("global", game_dir=tw_game),
+                profiles.REGION_REG_KEYS["global"],
+            )
+
+            # backend.profiles_list 传入 target 时返回该目录真实检测到的 reg_key
+            app_info.write_text("JimiGames\nAzurPromilia_TC\n", encoding="utf-8")
+            listed = backend.profiles_list({
+                "region": "global",
+                "target": str(tw_game),
+                "out": str(root / "out"),
+            })
+            self.assertEqual(listed["reg_key"], r"HKCU\Software\JimiGames\AzurPromilia_TC")
 
 
 if __name__ == "__main__":

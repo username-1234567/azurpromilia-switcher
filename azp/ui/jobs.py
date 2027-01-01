@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import contextlib
 import io
+import sys
 import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
 
 from .. import fetch, game_update, hardlinks, indexfile, journal, link, manifest as manifest_mod, paths, preflight, remove, repair, yostar
 from . import backend, channels_swap, plans
+
+MAX_RETAINED_JOBS = 20
 
 
 class _LogWriter(io.TextIOBase):
@@ -30,9 +34,50 @@ class _LogWriter(io.TextIOBase):
         return len(text)
 
 
+class _JobStdoutProxy(io.TextIOBase):
+    """线程感知的 stdout 代理：隔离 HTTP/更新线程输出，避免串入后台任务日志。"""
+
+    def __init__(self, original, job: "Job"):
+        self._original = original
+        self._writer = _LogWriter(job)
+
+    def write(self, text: str) -> int:
+        cur = threading.current_thread()
+        if getattr(cur, "_azp_http", False) or cur.name == "azp-update-check":
+            return self._original.write(text)
+        return self._writer.write(text)
+
+    def flush(self) -> None:
+        cur = threading.current_thread()
+        if getattr(cur, "_azp_http", False) or cur.name == "azp-update-check":
+            try:
+                self._original.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_STDOUT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _capture_job_stdout(job: "Job"):
+    with _STDOUT_LOCK:
+        prev = sys.stdout
+        proxy = _JobStdoutProxy(prev, job)
+        sys.stdout = proxy
+    try:
+        yield
+    finally:
+        with _STDOUT_LOCK:
+            if sys.stdout is proxy:
+                sys.stdout = prev
+
+
 class Job:
-    def __init__(self) -> None:
+    def __init__(self, kind: str = "", action: str = "") -> None:
         self.id = uuid.uuid4().hex[:12]
+        self.kind = kind
+        self.action = action
         self.status = "running"
         self.phase = "准备"
         self.message = ""
@@ -42,6 +87,10 @@ class Job:
         self.total_bytes = 0
         self.link_done = 0
         self.link_bytes = 0
+        self.speed_bps = 0.0
+        self.eta_sec = 0.0
+        self._rate_time = 0.0
+        self._rate_bytes = 0
         self.logs: list[str] = []
         self.error = ""
         self.result: dict = {}
@@ -65,10 +114,35 @@ class Job:
             if len(self.logs) > 400:
                 self.logs = self.logs[-400:]
 
+    def update_rate(self, current_bytes: int, total_bytes: int) -> None:
+        now = time.monotonic()
+        if self._rate_time <= 0.0:
+            self._rate_time = now
+            self._rate_bytes = current_bytes
+            return
+        elapsed = now - self._rate_time
+        if elapsed < 0.5:
+            return
+        gained = max(current_bytes - self._rate_bytes, 0)
+        instant = gained / elapsed
+        self.speed_bps = instant if self.speed_bps <= 0 else (0.35 * instant + 0.65 * self.speed_bps)
+        remain = max(total_bytes - current_bytes, 0)
+        self.eta_sec = (remain / self.speed_bps) if self.speed_bps > 1.0 else 0.0
+        self._rate_time = now
+        self._rate_bytes = current_bytes
+
+    def reset_rate(self) -> None:
+        self.speed_bps = 0.0
+        self.eta_sec = 0.0
+        self._rate_time = 0.0
+        self._rate_bytes = 0
+
     def snapshot(self) -> dict:
         with self._lock:
             return {
                 "id": self.id,
+                "kind": self.kind,
+                "action": self.action,
                 "status": self.status,
                 "phase": self.phase,
                 "message": self.message,
@@ -76,6 +150,8 @@ class Job:
                 "total_files": self.total_files,
                 "done_bytes": self.done_bytes,
                 "total_bytes": self.total_bytes,
+                "speed_bps": round(self.speed_bps, 1),
+                "eta_sec": round(self.eta_sec, 1),
                 "logs": list(self.logs),
                 "error": self.error,
                 "result": dict(self.result),
@@ -118,6 +194,7 @@ def _on_fetch(job: Job, stats: fetch.Stats) -> None:
     with job._lock:
         job.done_files = job.link_done + stats.done_files
         job.done_bytes = job.link_bytes + stats.current_bytes
+        job.update_rate(stats.current_bytes, stats.total_bytes)
         job.message = f"下载 {stats.done_files:,}/{stats.total_files:,}"
 
 
@@ -125,6 +202,7 @@ def _stop_if_cancelled(job: Job) -> bool:
     if not job.cancel:
         return False
     with job._lock:
+        job.reset_rate()
         job.status = "cancelled"
         job.phase = "已取消"
     job.log("已取消；已写入的文件可用 rollback 撤销")
@@ -161,6 +239,19 @@ def _is_blocked_while_game_running(payload: dict) -> bool:
     return True
 
 
+def _prune_finished_jobs_locked() -> None:
+    finished = [jid for jid, item in _JOBS.items() if jid != _CURRENT and item.status != "running"]
+    excess = len(finished) - MAX_RETAINED_JOBS
+    for jid in finished[:max(0, excess)]:
+        _JOBS.pop(jid, None)
+
+
+def _kind_for_action(action: str) -> str:
+    if action in ("plan", "switch"):
+        return action
+    return "maint"
+
+
 def start(payload: dict) -> dict:
     global _CURRENT
     action = str(payload.get("action") or "switch")
@@ -193,16 +284,26 @@ def start(payload: dict) -> dict:
             raise ValueError("正在迁移数据目录，请等待完成后再启动任务")
         if _CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running":
             raise ValueError("已有任务在运行")
-        job = Job()
+        _prune_finished_jobs_locked()
+        job = Job(kind=_kind_for_action(action), action=action)
         _JOBS[job.id] = job
         _CURRENT = job.id
     threading.Thread(target=_run, args=(job, dict(payload)), daemon=True).start()
-    return {"id": job.id}
+    return {"id": job.id, "kind": job.kind, "action": job.action}
+
+
+def active_job() -> dict | None:
+    with _LOCK:
+        if _CURRENT is None:
+            return None
+        job = _JOBS.get(_CURRENT)
+        if job is None or job.status != "running":
+            return None
+        return {"id": job.id, "kind": job.kind, "action": job.action}
 
 
 def is_running() -> bool:
-    with _LOCK:
-        return bool(_CURRENT is not None and _JOBS.get(_CURRENT) and _JOBS[_CURRENT].status == "running")
+    return active_job() is not None
 
 
 def get(payload: dict) -> dict:
@@ -224,9 +325,13 @@ def cancel(payload: dict) -> dict:
 
 
 def _run(job: Job, payload: dict) -> None:
-    with contextlib.redirect_stdout(_LogWriter(job)):
+    action = str(payload.get("action") or "switch")
+    if not job.action:
+        job.action = action
+    if not job.kind:
+        job.kind = _kind_for_action(action)
+    with _capture_job_stdout(job):
         try:
-            action = str(payload.get("action") or "switch")
             if action == "switch":
                 _execute(job, payload)
             elif action == "plan":
@@ -234,10 +339,12 @@ def _run(job: Job, payload: dict) -> None:
             else:
                 _execute_maintenance(job, payload)
         except Exception as exc:  # noqa: BLE001
-            job.status = "error"
-            job.error = str(exc)
-            job.phase = "失败"
-            job.message = f"操作失败：{exc}"
+            with job._lock:
+                job.reset_rate()
+                job.status = "error"
+                job.error = str(exc)
+                job.phase = "失败"
+                job.message = f"操作失败：{exc}"
             job.log(f"失败：{exc}")
             job.log(traceback.format_exc(limit=3))
 
@@ -295,7 +402,7 @@ def _execute(job: Job, payload: dict) -> None:
                       trash=True, fallback=False) != 0:
             raise RuntimeError("清空目标目录失败")
 
-    entry = journal.Entry("gui", target_dir)
+    entry = journal.Entry("gui", target_dir, journal_dir=out / "journal", backup_dir=out / "backup")
 
     job.phase = "建立硬链接"
     link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=None,
@@ -307,6 +414,8 @@ def _execute(job: Job, payload: dict) -> None:
         return
 
     job.phase = "下载差异"
+    with job._lock:
+        job.reset_rate()
     workers, max_bps = _resolve_download_options(payload, data)
     limit_text = f"限速 {max_bps / 2**20:.2f} MB/s" if max_bps > 0 else "不限速"
     job.log(f"下载设置：并发 {workers}，{limit_text}")
@@ -330,6 +439,8 @@ def _execute(job: Job, payload: dict) -> None:
         raise RuntimeError(f"仍有 {len(result.failed)} 个文件下载失败，重跑可继续")
 
     job.phase = "写入索引"
+    with job._lock:
+        job.reset_rate()
     if data["target_key"] == "jp":
         for name in ("manifest.json", "game-launcher-config.json"):
             entry.backup(target_dir / name)
@@ -449,11 +560,15 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         def _on_update_progress(phase: str, done_f: int, total_f: int,
                                 done_b: int, total_b: int, msg: str) -> None:
             with job._lock:
+                if phase != job.phase:
+                    job.reset_rate()
                 job.phase = phase
                 job.done_files = done_f
                 job.total_files = total_f
                 job.done_bytes = done_b
                 job.total_bytes = total_b
+                if phase == "下载更新":
+                    job.update_rate(done_b, total_b)
                 job.message = msg
 
         res = game_update.run(
@@ -573,20 +688,30 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         code = 0
     elif action == "rollback":
         job.phase = "回滚账本"
-        path = journal.find(target, payload.get("id"))
+        dry = bool(payload.get("dry"))
+        path = journal.find(target, payload.get("id"), journal_dir=out / "journal")
         if path is None:
             raise ValueError("这个目录没有可用账本")
-        deleted, restored, kept, notes = journal.rollback(path, dry=bool(payload.get("dry")))
+        deleted, restored, kept, notes = journal.rollback(path, dry=dry)
         for line in notes:
             job.log(line)
         job.log(f"删除 {deleted}，还原 {restored}，保留 {kept}")
+        removed_journal = False
+        if not dry and kept == 0 and not notes:
+            try:
+                path.unlink(missing_ok=True)
+                removed_journal = True
+                job.log("账本已回滚干净并作废。")
+            except OSError as exc:
+                job.log(f"清理账本失败：{exc}")
         job.result = {"rollback": {
             "id": path.name,
             "deleted": deleted,
             "restored": restored,
             "kept": kept,
             "notes": notes,
-            "dry": bool(payload.get("dry")),
+            "dry": dry,
+            "removed_journal": removed_journal,
         }}
         code = 0
     elif action == "audit":
@@ -661,7 +786,9 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
 
     if code != 0:
         raise RuntimeError(f"操作返回 {code}")
-    job.status = "done"
-    job.phase = "完成"
-    job.message = "已完成"
+    with job._lock:
+        job.reset_rate()
+        job.status = "done"
+        job.phase = "完成"
+        job.message = "已完成"
     job.log("操作完成。")

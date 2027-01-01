@@ -139,6 +139,7 @@ class Handler(BaseHTTPRequestHandler):
         return secrets.compare_digest(token, TOKEN)
 
     def do_GET(self) -> None:  # noqa: N802
+        threading.current_thread()._azp_http = True  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         if parsed.path in ("/", "/index.html"):
@@ -166,6 +167,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        threading.current_thread()._azp_http = True  # type: ignore[attr-defined]
         if not self._token_ok({}):
             self._json(403, {"ok": False, "error": "forbidden"})
             return

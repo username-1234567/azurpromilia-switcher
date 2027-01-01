@@ -31,8 +31,16 @@ class Entry:
     target: Path
     created: list[dict] = field(default_factory=list)
     backups: list[dict] = field(default_factory=list)
+    journal_dir: Path | None = None
+    backup_dir: Path | None = None
     _path: Path | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def _journal_root(self) -> Path:
+        return JOURNAL_DIR if self.journal_dir is None else self.journal_dir
+
+    def _backup_root(self) -> Path:
+        return BACKUP_DIR if self.backup_dir is None else self.backup_dir
 
     def add_created(self, path: Path, size: int) -> None:
         with self._lock:
@@ -47,7 +55,7 @@ class Entry:
 
     def _backup_locked(self, path: Path) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        dest_dir = BACKUP_DIR / stamp
+        dest_dir = self._backup_root() / stamp
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / f"{path.parent.name}_{path.name}"
         n = 1
@@ -63,9 +71,10 @@ class Entry:
             if not self.created and not self.backups:
                 return None
             if self._path is None:
-                JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+                jroot = self._journal_root()
+                jroot.mkdir(parents=True, exist_ok=True)
                 stamp = time.strftime("%Y%m%d-%H%M%S")
-                path = JOURNAL_DIR / f"{stamp}-{self.cmd}.json"
+                path = jroot / f"{stamp}-{self.cmd}.json"
                 n = 1
                 while path.exists():
                     # 同一秒里跑两笔要能分开，否则后一笔的第一次保存会把前一笔的账本覆盖掉
@@ -113,16 +122,18 @@ def available(target: Path | None = None, journal_dir: Path | None = None) -> li
     return keep
 
 
-def find(target: Path | None, ident: str | None) -> Path | None:
+def find(target: Path | None, ident: str | None,
+         journal_dir: Path | None = None) -> Path | None:
+    root = JOURNAL_DIR if journal_dir is None else journal_dir
     if ident:
         name = str(ident)
         # --id 只认账本文件名。直接拼路径的话，`--id ../../x.json` 能读到任意 JSON，
         # 里面的 created/backups 又会被 rollback 当成删除与覆盖的依据
         if name != Path(name).name or name in (".", ".."):
             return None
-        path = JOURNAL_DIR / name
+        path = root / name
         return path if path.exists() else None
-    files = available(target)
+    files = available(target, journal_dir=root)
     return files[-1] if files else None
 
 

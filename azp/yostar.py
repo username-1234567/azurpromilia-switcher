@@ -28,6 +28,8 @@ SALT_ENV = "AZP_YOSTAR_SALT"
 API = "https://api-launcher-jp.yo-star.com"
 LAUNCHER_VERSION = "1.8.1"
 FOLDER = "AZUPRO_JP"
+MAX_RESPONSE_BYTES = 256 * 1024 * 1024
+_DEFAULT_RETRIES = 3
 
 _SALT_RE = re.compile(rb"""salt\s*[:=]\s*["']([0-9A-Fa-f]{32})["']""")
 _salt: str | None = None
@@ -111,23 +113,85 @@ def auth_header(data: str = "", version: str = LAUNCHER_VERSION) -> str:
     return json.dumps({"head": head, "sign": sign}, separators=(",", ":"))
 
 
-def _get(path: str, timeout: int = 30) -> dict:
-    req = urllib.request.Request(
-        API + path,
-        headers={
-            "Authorization": auth_header(),
-            "Content-Type": "application/json;charset=UTF-8",
-            "User-Agent": "Mozilla/5.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception as exc:  # noqa: BLE001
-        raise YostarError(f"接口请求失败：{exc}") from None
-    if data.get("code") != 200:
-        raise YostarError(f"接口返回 code={data.get('code')} msg={data.get('msg')}")
-    return data.get("data") or {}
+def _read_response(resp, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+    """带体积上限地读取响应，防止异常超大响应耗尽内存。"""
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise YostarError(f"响应超过 {limit // 2**20} MiB 上限，已中止")
+    return data
+
+
+def _get(path: str, timeout: int = 30, retries: int = _DEFAULT_RETRIES) -> dict:
+    last_err: Exception | None = None
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            API + path,
+            headers={
+                "Authorization": auth_header(),
+                "Content-Type": "application/json;charset=UTF-8",
+                "User-Agent": "Mozilla/5.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(_read_response(resp).decode("utf-8", "replace"))
+        except YostarError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise YostarError(f"接口请求失败：{exc}") from None
+        if data.get("code") != 200:
+            raise YostarError(f"接口返回 code={data.get('code')} msg={data.get('msg')}")
+        return data.get("data") or {}
+    raise YostarError(f"接口请求失败：{last_err}")
+
+
+def _manifest_urls(primary_url: str, primary_cdn: str, backup_cdn: str) -> list[str]:
+    """校验清单地址协议；若提供备用 CDN 且主地址位于主 CDN 上，则追加备用地址。"""
+    parsed = urllib.parse.urlsplit(primary_url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise YostarError(f"不支持的清单地址协议：{primary_url[:80]}")
+    urls = [primary_url]
+    if backup_cdn:
+        b_parsed = urllib.parse.urlsplit(backup_cdn)
+        if b_parsed.scheme.lower() in ("http", "https") and b_parsed.netloc:
+            p_parsed = urllib.parse.urlsplit(primary_cdn) if primary_cdn else None
+            if p_parsed is None or not p_parsed.netloc or parsed.netloc.lower() == p_parsed.netloc.lower():
+                alt = urllib.parse.urlunsplit((
+                    b_parsed.scheme, b_parsed.netloc, parsed.path, parsed.query, parsed.fragment,
+                ))
+                if alt not in urls:
+                    urls.append(alt)
+    return urls
+
+
+def _download_manifest_json(urls: list[str], timeout: int = 120,
+                            retries: int = _DEFAULT_RETRIES) -> tuple[dict, str]:
+    last_err: Exception | None = None
+    attempts = max(1, retries)
+    for url in urls:
+        for attempt in range(attempts):
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = json.loads(_read_response(resp).decode("utf-8", "replace"))
+                if not isinstance(raw, dict):
+                    raise YostarError("清单内容不是有效 JSON 对象")
+                return raw, url
+            except YostarError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.5 * (attempt + 1))
+    raise YostarError(f"清单下载失败：{last_err}")
 
 
 def game_config() -> dict:
@@ -243,20 +307,18 @@ def fetch(out_dir: Path, force: bool = False) -> dict:
         print("  远端版本或清单信息已变化，重新下载")
 
     url = manifest_url(cfg["version"], cfg["basis"])
+    cdn = cfg["cdn"] or cfg.get("cdn_backup") or ""
+    cand_urls = _manifest_urls(url, cfg["cdn"], cfg.get("cdn_backup") or "")
     print(f"  清单 {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception as exc:  # noqa: BLE001
-        raise YostarError(f"清单下载失败：{exc}") from None
+    raw, used_url = _download_manifest_json(cand_urls)
+    if used_url != url and cfg.get("cdn_backup"):
+        cdn = cfg["cdn_backup"]
 
     source = str(raw.get("source") or "")
     items = raw.get("file") or []
     if not source or not items:
         raise YostarError("清单结构不认识（缺 source 或 file）")
 
-    cdn = cfg["cdn"]
     files: dict[str, dict] = {}
     from .plan import safe_rel
 

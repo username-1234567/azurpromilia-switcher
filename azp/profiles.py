@@ -28,6 +28,7 @@ DEFAULT_REG_KEY = r"HKCU\Software\manjuu\AzurPromilia"
 _INTERNAL_BACKUP_NAME = "_before_apply"
 _SAFE_NAME_RE = re.compile(r"^[\w.\-\u4e00-\u9fff]{1,48}$")
 _SAFE_REGION_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+_SAFE_REG_SEG_RE = re.compile(r"^[^\\/\x00-\x1f]{1,128}$")
 
 
 def _require_windows() -> None:
@@ -35,7 +36,49 @@ def _require_windows() -> None:
         raise RuntimeError("仅 Windows 系统支持本地注册表配置快照")
 
 
-def reg_key_for(region: str) -> str:
+def detect_reg_key(game_dir: Path | str | None) -> str | None:
+    """从 Unity 客户端目录的 *_Data/app.info 读取真实的 CompanyName / ProductName 注册表键。"""
+    if not game_dir:
+        return None
+    root = Path(game_dir)
+    if not root.is_dir():
+        return None
+    candidates: list[Path] = []
+    for preferred in ("AzurPromilia_Data", "AzurPromiliaJP_Data", "AzurPromilia_TC_Data"):
+        p = root / preferred / "app.info"
+        if p.is_file():
+            candidates.append(p)
+    if not candidates:
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and child.name.endswith("_Data"):
+                    p = child / "app.info"
+                    if p.is_file():
+                        candidates.append(p)
+        except OSError:
+            return None
+    for info_file in candidates:
+        try:
+            lines = [ln.strip() for ln in info_file.read_text("utf-8", errors="ignore").splitlines() if ln.strip()]
+        except OSError:
+            continue
+        if len(lines) < 2:
+            continue
+        company, product = lines[0], lines[1]
+        if (
+            company not in (".", "..")
+            and product not in (".", "..")
+            and _SAFE_REG_SEG_RE.fullmatch(company)
+            and _SAFE_REG_SEG_RE.fullmatch(product)
+        ):
+            return rf"HKCU\Software\{company}\{product}"
+    return None
+
+
+def reg_key_for(region: str, game_dir: Path | str | None = None) -> str:
+    detected = detect_reg_key(game_dir)
+    if detected:
+        return detected
     return REGION_REG_KEYS.get(region, DEFAULT_REG_KEY)
 
 
@@ -101,10 +144,11 @@ def list_profiles(region: str, profiles_dir: Path = PROFILES_DIR) -> list[dict]:
     return out
 
 
-def save_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR) -> Path:
+def save_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR,
+                 *, game_dir: Path | str | None = None) -> Path:
     target = _snapshot_path(region, name, profiles_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
-    key = reg_key_for(normalize_region(region))
+    key = reg_key_for(normalize_region(region), game_dir=game_dir)
     proc = _run_reg(["export", key, str(target), "/y"])
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -117,14 +161,15 @@ def _reg_key_exists(key: str) -> bool:
     return proc.returncode == 0
 
 
-def apply_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR) -> Path:
+def apply_profile(region: str, name: str, profiles_dir: Path = PROFILES_DIR,
+                  *, game_dir: Path | str | None = None) -> Path:
     if preflight.running_games():
         raise RuntimeError("检测到游戏正在运行，请先完全退出后再切换配置快照")
     target = _snapshot_path(region, name, profiles_dir)
     if not target.is_file():
         raise FileNotFoundError(f"找不到配置快照：{name}")
 
-    key = reg_key_for(normalize_region(region))
+    key = reg_key_for(normalize_region(region), game_dir=game_dir)
     bak = target.parent / f"{_INTERNAL_BACKUP_NAME}.reg"
     had_existing = _reg_key_exists(key)
 

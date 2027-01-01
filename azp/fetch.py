@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, hashes, native
+from . import __version__, hardlinks, hashes, native
 from .journal import Entry
 
 CHUNK = 1 << 20
@@ -219,6 +219,8 @@ class Connections:
 
     def __init__(self) -> None:
         self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all: set[http.client.HTTPSConnection] = set()
 
     def get(self, url: str) -> tuple[http.client.HTTPSConnection, str]:
         parts = urllib.parse.urlsplit(url)
@@ -232,6 +234,8 @@ class Connections:
                 raise ValueError(f"只支持 https：{url}")
             conn = http.client.HTTPSConnection(parts.netloc, timeout=60)
             cache[key] = conn
+            with self._lock:
+                self._all.add(conn)
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         return conn, path
 
@@ -240,6 +244,21 @@ class Connections:
         cache = getattr(self._local, "cache", {}) or {}
         conn = cache.pop((parts.scheme, parts.netloc), None)
         if conn is not None:
+            with self._lock:
+                self._all.discard(conn)
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = list(self._all)
+            self._all.clear()
+        cache = getattr(self._local, "cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        for conn in conns:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
@@ -306,7 +325,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
             if part.exists() and offset == size:
                 if _match(part, expect, kind):
                     _backup_before_write(journal, dest)
-                    os.replace(part, dest)
+                    hardlinks.replace_file(part, dest)
                     return True, "ok"
                 try:
                     part.unlink()
@@ -365,7 +384,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                     pool.drop(url)
                     continue
                 _backup_before_write(journal, dest)
-                os.replace(part, dest)
+                hardlinks.replace_file(part, dest)
                 return True, "ok"
             except Exception as exc:  # noqa: BLE001
                 last = f"{type(exc).__name__}: {exc}"
@@ -461,6 +480,8 @@ def run(rows: list[dict], target: Path, workers: int = DEFAULT_WORKERS,
                 t.join()
         if tick.is_alive():
             tick.join()
+        if hasattr(pool, "close_all"):
+            pool.close_all()
         if journal is not None and (journal.created or journal.backups):
             journal.save()
     if errors:

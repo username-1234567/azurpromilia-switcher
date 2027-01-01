@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import fetch, hashes, indexfile, manifest as manifest_mod, native, plan, yostar
+from . import fetch, hardlinks, hashes, indexfile, manifest as manifest_mod, native, plan, yostar
 from .journal import Entry
 
 
@@ -199,11 +200,7 @@ def _atomic_link(src: Path, dst: Path) -> bool:
         tmp = dst.with_name(f".{dst.name}.azplink.{uuid.uuid4().hex[:8]}")
         os.link(src, tmp)
         try:
-            try:
-                os.replace(tmp, dst)
-            except PermissionError:
-                dst.chmod(0o666)
-                os.replace(tmp, dst)
+            hardlinks.replace_file(tmp, dst)
         except Exception:
             try:
                 tmp.unlink(missing_ok=True)
@@ -390,6 +387,11 @@ def run(
     dedup_bytes = sum(sz for _, _, sz in to_dedup)
     download_bytes = sum(files[r]["size"] for r in to_download)
     obsolete_bytes = sum(sz for _, sz in obsolete_paths)
+    try:
+        free_bytes = shutil.disk_usage(target).free
+    except OSError:
+        free_bytes = 0
+    enough_space = (download_bytes == 0) or (free_bytes >= download_bytes)
 
     print(f"  清单 {len(files):,} 个文件，已最新 {len(up_to_date):,} 个（其中已共享硬链接 {already_shared:,} 个）")
     print(f"  硬链接更新 {len(to_link_update):,} 个 / {update_link_bytes / 2**30:.2f} GiB")
@@ -400,6 +402,12 @@ def run(
         print(f"  旧版废弃包 {len(obsolete_paths):,} 个 / {obsolete_bytes / 2**30:.2f} GiB（仅限旧启动器清单内）")
     if blocked:
         print(f"  读不到 {len(blocked):,} 个（可能被占用或无权限），跳过不处理")
+    if not enough_space:
+        space_msg = (
+            f"目标盘剩余空间不足：下载更新需要 {download_bytes / 2**30:.2f} GiB，"
+            f"当前仅剩 {free_bytes / 2**30:.2f} GiB"
+        )
+        print(f"  [!] {space_msg}")
 
     result = {
         "old_version": old_version,
@@ -411,6 +419,8 @@ def run(
         "dedup_freed_bytes": dedup_bytes if dry else 0,
         "downloaded": len(to_download) if dry else 0,
         "download_bytes": download_bytes,
+        "free_bytes": free_bytes,
+        "enough_space": enough_space,
         "obsolete_count": len(obsolete_paths),
         "obsolete_bytes": obsolete_bytes,
         "blocked": len(blocked),
@@ -423,6 +433,12 @@ def run(
     if dry:
         print("预览结束，未改动任何文件。")
         return result
+
+    if not enough_space:
+        raise RuntimeError(
+            f"目标盘剩余空间不足：下载更新需要 {download_bytes / 2**30:.2f} GiB，"
+            f"当前仅剩 {free_bytes / 2**30:.2f} GiB"
+        )
 
     total_work_files = len(to_link_update) + len(to_dedup) + len(to_download)
     total_work_bytes = update_link_bytes + dedup_bytes + download_bytes
@@ -513,14 +529,18 @@ def run(
                     list(executor.map(_one, batch))
                 return batch_failed
 
-            first_failed = _download_batch(to_download, max(1, workers))
-            if first_failed and not (cancel_event is not None and cancel_event.is_set()):
-                retry_list = [rel for rel, _ in first_failed]
-                print(f"  重试 {len(retry_list)} 个下载失败文件")
-                second_failed = _download_batch(retry_list, max(1, min(4, workers // 2 or 1)))
-                failed.extend(second_failed)
-            else:
-                failed.extend(first_failed)
+            try:
+                first_failed = _download_batch(to_download, max(1, workers))
+                if first_failed and not (cancel_event is not None and cancel_event.is_set()):
+                    retry_list = [rel for rel, _ in first_failed]
+                    print(f"  重试 {len(retry_list)} 个下载失败文件")
+                    second_failed = _download_batch(retry_list, max(1, min(4, workers // 2 or 1)))
+                    failed.extend(second_failed)
+                else:
+                    failed.extend(first_failed)
+            finally:
+                if hasattr(pool, "close_all"):
+                    pool.close_all()
 
         cancelled = bool(cancel_event is not None and cancel_event.is_set())
 
