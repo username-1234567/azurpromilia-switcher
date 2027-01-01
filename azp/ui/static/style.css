@@ -40,37 +40,37 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #c3ccd8;
-  --panel-top: rgba(205, 213, 224, 0.9);
-  --panel-bot: rgba(197, 206, 218, 0.94);
-  --card-top: #cbd3de;
-  --card-bot: #c2cbd7;
-  --field: #d0d7e1;
-  --sunken: #bcc5d2;
-  --soft: rgba(25, 45, 80, 0.05);
-  --hover: rgba(25, 45, 80, 0.08);
-  --line: rgba(25, 45, 80, 0.16);
-  --line-strong: rgba(25, 45, 80, 0.28);
-  --text: #1a2436;
-  --muted: #4e5b70;
-  --log-text: #2f3b4e;
-  --accent: #2766cc;
-  --accent-2: #0c8a71;
-  --ok: #11834f;
-  --warn: #94650a;
-  --fail: #b93838;
-  --glow-1: rgba(39, 102, 204, 0.12);
-  --glow-2: rgba(12, 138, 113, 0.08);
-  --grid: rgba(25, 45, 80, 0.035);
-  --topbar-1: rgba(195, 204, 216, 0.96);
-  --topbar-2: rgba(195, 204, 216, 0.75);
-  --title-grad: linear-gradient(90deg, #14213d, #2766cc 62%, #0c8a71);
-  --num-grad: linear-gradient(90deg, #14213d, #2766cc 70%, #0c8a71);
-  --primary-grad: linear-gradient(135deg, #2160c4, #3576dc);
-  --primary-grad-hover: linear-gradient(135deg, #1d57b3, #2f6ed0);
-  --shadow: 0 16px 36px -28px rgba(20, 35, 65, 0.5);
-  --inset: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --scroll: rgba(25, 45, 80, 0.25);
+  --bg: #f2f5fa;
+  --panel-top: #ffffff;
+  --panel-bot: #ffffff;
+  --card-top: #f6f9fd;
+  --card-bot: #f2f6fb;
+  --field: #ffffff;
+  --sunken: #eef2f8;
+  --soft: rgba(15, 23, 42, 0.035);
+  --hover: rgba(15, 23, 42, 0.065);
+  --line: rgba(15, 23, 42, 0.08);
+  --line-strong: rgba(15, 23, 42, 0.15);
+  --text: #0f172a;
+  --muted: #526075;
+  --log-text: #334155;
+  --accent: #2563eb;
+  --accent-2: #0d9488;
+  --ok: #15803d;
+  --warn: #b45309;
+  --fail: #dc2626;
+  --glow-1: rgba(59, 130, 246, 0.14);
+  --glow-2: rgba(20, 184, 166, 0.10);
+  --grid: rgba(15, 23, 42, 0.028);
+  --topbar-1: rgba(255, 255, 255, 0.86);
+  --topbar-2: rgba(248, 250, 255, 0.72);
+  --title-grad: linear-gradient(90deg, #0f172a, #2563eb 62%, #0d9488);
+  --num-grad: linear-gradient(90deg, #0f172a, #2563eb 70%, #0d9488);
+  --primary-grad: linear-gradient(135deg, #2563eb, #3b82f6);
+  --primary-grad-hover: linear-gradient(135deg, #1d4ed8, #2563eb);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 32px -16px rgba(30, 58, 110, 0.13);
+  --inset: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --scroll: rgba(15, 23, 42, 0.18);
 }
 
 * { box-sizing: border-box; }
@@ -554,6 +554,8 @@ select, input:not([type="checkbox"]):not([type="radio"]) {
 }
 
 select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
   appearance: none;
   padding-right: 34px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M7 10l5 5 5-5' fill='none' stroke='%238b97a8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -562,6 +564,8 @@ select {
   background-size: 16px;
   text-overflow: ellipsis;
 }
+select::-ms-expand { display: none; }
+select::picker-icon { display: none; }
 
 select option { background: var(--bg); color: var(--text); }
 input::placeholder { color: var(--muted); opacity: 0.7; }
@@ -577,7 +581,7 @@ select:focus, input:not([type="checkbox"]):not([type="radio"]):focus {
 
 .target-form {
   display: grid;
-  grid-template-columns: minmax(160px, 0.7fr) minmax(240px, 1.8fr) auto;
+  grid-template-columns: minmax(195px, 0.85fr) minmax(240px, 1.75fr) auto;
   align-items: end;
   gap: 12px;
 }
@@ -1202,10 +1206,12 @@ details.fold[open] > summary::before { content: "▾ "; }
 .lang-select {
   width: auto;
   min-height: 0;
-  padding: 4px 10px;
+  padding: 5px 28px 5px 12px;
   border-radius: 999px;
   border: 1px solid var(--line);
-  background: var(--soft);
+  background-color: var(--soft);
+  background-position: right 8px center;
+  background-size: 14px;
   color: var(--text);
   font: inherit;
   font-size: 12px;
@@ -1317,17 +1323,202 @@ details.fold[open] > summary::before { content: "▾ "; }
 .toast.out { opacity: 0; transform: translateY(6px); transition: opacity 0.25s, transform 0.25s; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
 
-/* ───────── 浅色模式下压低下半部的对比 ───────── */
-:root[data-theme="light"] details.fold { background: transparent; border-color: var(--line); }
-:root[data-theme="light"] .tool-group { background: color-mix(in srgb, var(--card-top) 55%, transparent); }
-:root[data-theme="light"] .danger-zone { border-color: color-mix(in srgb, var(--fail) 16%, var(--line)); }
-:root[data-theme="light"] .danger-zone h3 { color: color-mix(in srgb, var(--fail) 70%, var(--muted)); }
-:root[data-theme="light"] button.danger-ghost {
-  color: color-mix(in srgb, var(--fail) 80%, var(--text));
-  border-color: color-mix(in srgb, var(--fail) 22%, var(--line));
+/* ───────── 浅色模式层次与细节优化 ───────── */
+:root[data-theme="light"] .topbar {
+  border-bottom-color: rgba(15, 23, 42, 0.06);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.8);
 }
-:root[data-theme="light"] .footer-link { background: transparent; color: var(--muted); }
-:root[data-theme="light"] .footer-link:hover { color: var(--accent); }
+:root[data-theme="light"] .footer-link,
+:root[data-theme="light"] .lang-select {
+  background-color: rgba(15, 23, 42, 0.035);
+  border-color: transparent;
+  color: var(--muted);
+}
+:root[data-theme="light"] .footer-link:hover,
+:root[data-theme="light"] .lang-select:hover {
+  background-color: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.18);
+  color: var(--accent);
+}
+:root[data-theme="light"] .topbar .badge {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: transparent;
+}
+:root[data-theme="light"] .topbar .badge.ok {
+  background: rgba(21, 128, 61, 0.10);
+  border-color: rgba(21, 128, 61, 0.18);
+}
+:root[data-theme="light"] .topbar .badge.warn {
+  background: rgba(180, 83, 9, 0.10);
+  border-color: rgba(180, 83, 9, 0.18);
+}
+:root[data-theme="light"] .topbar .badge.fail {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: rgba(220, 38, 38, 0.18);
+}
+:root[data-theme="light"] .theme-toggle {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: transparent;
+}
+:root[data-theme="light"] .theme-toggle:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.09);
+  border-color: rgba(37, 99, 235, 0.22);
+  color: var(--accent);
+}
+
+:root[data-theme="light"] .step[data-state="done"] .step-num {
+  background: rgba(21, 128, 61, 0.11) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6 12.5l4 4 8-9' fill='none' stroke='%2315803d' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 15px no-repeat;
+  border-color: rgba(21, 128, 61, 0.22);
+}
+
+:root[data-theme="light"] .route-node {
+  border-color: color-mix(in srgb, var(--tone) 22%, rgba(15, 23, 42, 0.07));
+  background:
+    radial-gradient(420px 150px at 0% 0%, color-mix(in srgb, var(--tone) 11%, transparent), transparent 72%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(248, 250, 255, 0.92));
+}
+:root[data-theme="light"] .route-node.is-target {
+  background:
+    radial-gradient(420px 150px at 100% 0%, color-mix(in srgb, var(--tone) 11%, transparent), transparent 72%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(248, 250, 255, 0.92));
+}
+:root[data-theme="light"] .route-node[data-empty="1"] {
+  background: rgba(255, 255, 255, 0.55);
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme="light"] .panel {
+  border-color: rgba(15, 23, 42, 0.065);
+  backdrop-filter: none;
+}
+
+/* 白底面板内的次级卡片用柔和冷雾底拉开层级，选中态抬升为纯白+柔蓝光 */
+:root[data-theme="light"] .card {
+  background: linear-gradient(180deg, #f6f9fd, #f2f6fb);
+  border-color: rgba(15, 23, 42, 0.07);
+}
+:root[data-theme="light"] .card:hover {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.32);
+  box-shadow: 0 12px 26px -18px rgba(37, 99, 235, 0.30);
+}
+:root[data-theme="light"] .card.active {
+  background:
+    radial-gradient(320px 120px at 0% 0%, rgba(37, 99, 235, 0.08), transparent 72%),
+    #ffffff;
+  border-color: rgba(37, 99, 235, 0.52);
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.08), 0 14px 28px -18px rgba(37, 99, 235, 0.32);
+}
+:root[data-theme="light"] .card.missing {
+  background: rgba(241, 245, 251, 0.55);
+  border-color: rgba(15, 23, 42, 0.11);
+}
+:root[data-theme="light"] .pill {
+  background: rgba(15, 23, 42, 0.045);
+  border-color: transparent;
+}
+:root[data-theme="light"] .pill.ok {
+  background: rgba(21, 128, 61, 0.10);
+  border-color: rgba(21, 128, 61, 0.18);
+}
+:root[data-theme="light"] .pill.warn {
+  background: rgba(180, 83, 9, 0.10);
+  border-color: rgba(180, 83, 9, 0.18);
+}
+
+:root[data-theme="light"] button.ghost {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.11);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+:root[data-theme="light"] button.ghost:hover:not(:disabled) {
+  background: #f8fbff;
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--accent);
+}
+:root[data-theme="light"] button.ghost:disabled {
+  background: rgba(15, 23, 42, 0.025);
+  border-color: rgba(15, 23, 42, 0.07);
+  box-shadow: none;
+}
+:root[data-theme="light"] .panel-head button.ghost,
+:root[data-theme="light"] .step-head button.ghost {
+  background: #f4f7fb;
+  border-color: rgba(15, 23, 42, 0.07);
+  box-shadow: none;
+}
+:root[data-theme="light"] .panel-head button.ghost:hover:not(:disabled),
+:root[data-theme="light"] .step-head button.ghost:hover:not(:disabled) {
+  background: #ebf2fd;
+  border-color: rgba(37, 99, 235, 0.25);
+  color: var(--accent);
+}
+:root[data-theme="light"] .card.active .card-foot button:first-child:disabled {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+:root[data-theme="light"] select,
+:root[data-theme="light"] input:not([type="checkbox"]):not([type="radio"]) {
+  background-color: #ffffff;
+  border-color: rgba(15, 23, 42, 0.13);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+:root[data-theme="light"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M7 10l5 5 5-5' fill='none' stroke='%23526075' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+:root[data-theme="light"] .segmented {
+  background: #e9eff7;
+  border-color: transparent;
+}
+:root[data-theme="light"] .seg.on {
+  background: #ffffff;
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10);
+}
+
+:root[data-theme="light"] .progress,
+:root[data-theme="light"] .job-idle {
+  background: #f5f8fc;
+  border-color: rgba(15, 23, 42, 0.065);
+}
+:root[data-theme="light"] details.fold {
+  background: #f5f8fc;
+  border-color: rgba(15, 23, 42, 0.065);
+}
+:root[data-theme="light"] .tool-group {
+  background: #f5f8fc;
+  border-color: rgba(15, 23, 42, 0.065);
+}
+:root[data-theme="light"] .danger-zone {
+  background: #fef5f5;
+  border-color: rgba(220, 38, 38, 0.18);
+}
+:root[data-theme="light"] .danger-zone h3 {
+  color: #b91c1c;
+}
+:root[data-theme="light"] button.danger-ghost {
+  background: #ffffff;
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.30);
+  box-shadow: 0 1px 2px rgba(220, 38, 38, 0.06);
+}
+:root[data-theme="light"] button.danger-ghost:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #dc2626;
+  color: #b91c1c;
+}
+:root[data-theme="light"] .dialog {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.10);
+  box-shadow: 0 24px 60px -18px rgba(15, 23, 42, 0.28);
+}
+:root[data-theme="light"] .dialog::backdrop { background: rgba(15, 23, 42, 0.32); }
+:root[data-theme="light"] .toast { background: #ffffff; border-color: rgba(15, 23, 42, 0.10); }
 
 /* ───────── 响应式 ───────── */
 @media (max-width: 1080px) {

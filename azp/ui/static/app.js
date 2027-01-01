@@ -1277,7 +1277,7 @@ async function runJob() {
 }
 
 const CANCELLABLE_ACTIONS = new Set([
-  "switch", "game-update", "repair", "verify", "audit", "detach", "manifests",
+  "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests",
 ]);
 
 function isActionCancellable(action) {
@@ -1422,6 +1422,7 @@ const ACTION_PHASE_KEYS = {
   "journal-clean": "phase_journal_clean",
   rollback: "phase_rollback",
   audit: "phase_audit",
+  dedupe: "phase_dedupe",
   detach: "phase_detach",
   remove: "grp_remove",
   "channel-extract": "phase_channel_extract",
@@ -1434,6 +1435,9 @@ function formatActionLabel(s) {
   const act = String(s.action || s.kind || "");
   if (act === "game-update" && s.result && s.result.game_update && s.result.game_update.dry) {
     return t("btn_update_preview");
+  }
+  if (act === "dedupe" && s.result && s.result.dedupe && s.result.dedupe.dry) {
+    return t("phase_dedupe_preview");
   }
   if (act === "detach" && s.result && s.result.detach && s.result.detach.dry) {
     return t("phase_detach_scan");
@@ -1458,6 +1462,7 @@ function isOutcomeWarn(s) {
   if (res.plan && res.plan.env_ok === false) return true;
   if (res.game_update && res.game_update.enough_space === false) return true;
   if (res.detach && res.detach.enough_space === false) return true;
+  if (res.dedupe && Number(res.dedupe.eligible_dirs || 0) < 2) return true;
   if (res.verify && (res.verify.missing > 0 || res.verify.wrong > 0 || res.verify.bad > 0 || res.verify.blocked > 0)) return true;
   if (res.repair && res.repair.failed > 0) return true;
   return false;
@@ -1592,6 +1597,30 @@ function formatJobOutcomeSummary(s) {
       linked: Number(a.linked_files || 0).toLocaleString(),
       total: Number(a.total_files || 0).toLocaleString(),
     });
+  }
+  if (res.dedupe) {
+    const d = res.dedupe;
+    if (Number(d.eligible_dirs || 0) < 2) {
+      return t("dedupe_no_pair_summary");
+    }
+    const count = Number(d.deduped_files || 0);
+    const shared = Number(d.already_shared || 0);
+    if (d.dry) {
+      return count > 0
+        ? t("dedupe_preview_summary", {
+          count: count.toLocaleString(),
+          freed: gib(d.freed_bytes),
+          shared: shared.toLocaleString(),
+        })
+        : t("dedupe_preview_none", { shared: shared.toLocaleString() });
+    }
+    return count > 0
+      ? t("dedupe_done_summary", {
+        count: count.toLocaleString(),
+        freed: gib(d.freed_bytes),
+        shared: (shared + count).toLocaleString(),
+      })
+      : t("dedupe_done_none", { shared: shared.toLocaleString() });
   }
   if (res.detach) {
     const d = res.detach;
@@ -1870,6 +1899,9 @@ async function pollJob() {
       } else if (state.jobKind === "maint" && s.result && s.result.audit) {
         $("auditHint").textContent = outcomeSummary;
         log(t("audit_log", { summary: outcomeSummary }));
+      } else if (state.jobKind === "maint" && s.result && s.result.dedupe) {
+        $("auditHint").textContent = outcomeSummary;
+        log(t("dedupe_log", { summary: outcomeSummary }));
       } else if (state.jobKind === "maint" && s.result && s.result.detach) {
         $("auditHint").textContent = outcomeSummary;
         log(t("detach_log", { summary: outcomeSummary }));
@@ -1970,12 +2002,12 @@ async function openInstaller(path) {
 
 const WRITE_MAINT_BUTTONS = [
   "btnGameUpdate", "btnRepair", "btnRepairFull",
-  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract", "btnDetach",
+  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract", "btnDedupe", "btnDetach",
 ];
 
 function isWriteMaintAction(action, extra) {
   if (action === "verify" || action === "manifests" || action === "journal-clean" || action === "audit") return false;
-  if ((action === "game-update" || action === "rollback" || action === "remove" || action === "detach") && extra && extra.dry) {
+  if ((action === "game-update" || action === "rollback" || action === "remove" || action === "detach" || action === "dedupe") && extra && extra.dry) {
     return false;
   }
   return true;
@@ -2388,7 +2420,7 @@ const MAINT_BUTTONS = [
   "btnGameUpdatePreview", "btnGameUpdate", "btnVerify", "btnVerifyFull",
   "btnRepair", "btnRepairFull", "btnRollback", "btnJournalPreview", "btnJournalRollback",
   "btnRemovePreview", "btnRemove", "btnJournalClean", "btnManifests",
-  "btnChannelExtract", "btnAudit", "btnDetachPreview", "btnDetach",
+  "btnChannelExtract", "btnAudit", "btnDedupePreview", "btnDedupe", "btnDetachPreview", "btnDetach",
 ];
 
 function setMaintDisabled(disabled) {
@@ -2532,6 +2564,68 @@ async function runAudit() {
     pollJob();
   } catch (err) {
     const msg = t("audit_start_fail", { error: err.message });
+    log(msg);
+    setProgressState({
+      visible: true,
+      status: "error",
+      pct: 0,
+      indeterminate: false,
+      phase: t("phase_error"),
+      meta: "",
+      msg,
+      cancellable: false,
+      instant: true,
+    });
+    setMaintDisabled(false);
+    syncLaunchState();
+  }
+}
+
+async function runDedupe(dry) {
+  if (!dry && !await ensureGameNotRunning()) return;
+  const installed = (state.installs || []).filter((i) => i.installed && i.game);
+  if (installed.length < 2) {
+    const msg = t("dedupe_need_two");
+    if ($("auditHint")) $("auditHint").textContent = msg;
+    log(msg);
+    return;
+  }
+  if (!dry) {
+    const ok = await ask(t("m_dedupe_run_warn"), {
+      title: t("m_dedupe_run_title"),
+      okText: t("maint_ok_dedupe"),
+    });
+    if (!ok) return;
+  }
+  const baseRow = installed.find((i) => i.key === state.base);
+  const anchor = baseRow ? baseRow.game : "";
+
+  stopJobPoll();
+  state.jobKind = "maint";
+  state.jobLogCount = 0;
+  state.pollErrors = 0;
+  state.cancelling = false;
+  state.lastJobSnap = null;
+  setMaintDisabled(true);
+  setProgressState({
+    visible: true,
+    status: "running",
+    pct: 0,
+    indeterminate: true,
+    phase: t(dry ? "phase_dedupe_preview" : "phase_dedupe"),
+    meta: "",
+    msg: t(dry ? "dedupe_preview_starting_msg" : "dedupe_starting_msg"),
+    cancellable: true,
+    instant: true,
+  });
+  try {
+    const payload = { action: "dedupe", dry: Boolean(dry) };
+    if (anchor) payload.anchor = anchor;
+    const r = await call("/api/run", payload);
+    state.jobId = r.id;
+    pollJob();
+  } catch (err) {
+    const msg = t("dedupe_start_fail", { error: err.message });
     log(msg);
     setProgressState({
       visible: true,
@@ -2739,6 +2833,8 @@ $("btnRemovePreview").addEventListener("click", () => runMaint(
   "remove", t("m_remove_preview_title"), t("m_remove_preview_warn"), { dry: true }));
 $("btnJournalClean").addEventListener("click", runJournalClean);
 $("btnAudit").addEventListener("click", runAudit);
+$("btnDedupePreview").addEventListener("click", () => runDedupe(true));
+$("btnDedupe").addEventListener("click", () => runDedupe(false));
 $("btnDetachPreview").addEventListener("click", () => runMaint(
   "detach", t("m_detach_preview_title"), t("m_detach_preview_warn"), { dry: true }));
 $("btnDetach").addEventListener("click", () => runMaint(
@@ -2785,9 +2881,36 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   window.addEventListener("focus", () => { refreshLaunchStatus(); });
 }
 
+function startLifecycleStream() {
+  if (typeof EventSource !== "function" || !TOKEN) return;
+  let es = null;
+  const openStream = () => {
+    if (es) return;
+    try {
+      es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
+    } catch (err) {
+      es = null;
+    }
+  };
+  const closeStream = () => {
+    if (!es) return;
+    try { es.close(); } catch (err) {}
+    es = null;
+  };
+  openStream();
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", closeStream);
+    window.addEventListener("beforeunload", closeStream);
+    window.addEventListener("pageshow", (ev) => {
+      if (ev && ev.persisted) openStream();
+    });
+  }
+}
+
 state.lang = detectInitialLang();
 applyI18n();
 loadDownloadSettings();
 loadLaunchOptions();
+startLifecycleStream();
 detect();
 refreshUpdate();

@@ -802,6 +802,78 @@ async function main() {
 
   context.setLang("zh-CN", false);
 
+  // 多端硬链接去重：不足 2 端拦截、预览免确认且带 anchor、执行受运行拦截、终态摘要与告警态
+  vm.runInContext(`
+    state.gameRunning = false;
+    state.base = "cn";
+    state.installs = [
+      { key: "cn", label: "国服", game: "D:/CN/AzurPromilia_Game", installed: true },
+    ];
+  `, context);
+  const reqBeforeDedupeShort = requests.length;
+  await context.runDedupe(true);
+  assert.strictEqual(requests.length, reqBeforeDedupeShort);
+  assert.match(elements.auditHint.textContent, /2 个/);
+
+  vm.runInContext(`
+    state.installs = [
+      { key: "cn", label: "国服", game: "D:/CN/AzurPromilia_Game", installed: true },
+      { key: "global", label: "台服", game: "D:/GL/AzurPromilia_TC_game", installed: true },
+      { key: "jp", label: "日服", game: "D:/JP/AZUPRO_JP", installed: true },
+    ];
+  `, context);
+  await context.runDedupe(true);
+  assert.deepStrictEqual(requests[requests.length - 1], {
+    action: "dedupe",
+    dry: true,
+    anchor: "D:/CN/AzurPromilia_Game",
+  });
+
+  // 游戏运行时预览允许、正式去重被拦截
+  launchStatusResp = { ok: true, running: true, games: ["AzurPromilia.exe"] };
+  const reqBeforeDedupeRunBlocked = requests.length;
+  await context.runDedupe(false);
+  assert.strictEqual(requests.length, reqBeforeDedupeRunBlocked);
+  launchStatusResp = { ok: true, running: false, games: [] };
+  await context.runDedupe(false);
+  assert.deepStrictEqual(requests[requests.length - 1], {
+    action: "dedupe",
+    dry: false,
+    anchor: "D:/CN/AzurPromilia_Game",
+  });
+
+  // 去重结果摘要（正常完成 + 跨盘不足 2 端告警态 + 日语切换）
+  context.renderJobProgress({
+    id: "j-dedupe-done", kind: "maint", action: "dedupe", status: "done",
+    phase: "完成", phase_key: "done",
+    result: {
+      dedupe: {
+        eligible_dirs: 3, deduped_files: 120, freed_bytes: 5 * 2 ** 30,
+        already_shared: 30, dry: false,
+      },
+    },
+  });
+  assert.strictEqual(elements.progressBox.dataset.status, "done");
+  assert.strictEqual(elements.jobPhase.textContent, "硬链接去重 · 已完成");
+  assert.match(elements.jobMsg.textContent, /已去重 120 个文件，释放 5\.00 GiB/);
+  context.setLang("ja", false);
+  assert.strictEqual(elements.jobPhase.textContent, "重複排除 · 完了");
+  assert.match(elements.jobMsg.textContent, /120 件を重複排除し 5\.00 GiB 節約/);
+  context.setLang("zh-CN", false);
+
+  context.renderJobProgress({
+    id: "j-dedupe-warn", kind: "maint", action: "dedupe", status: "done",
+    phase: "完成", phase_key: "done",
+    result: {
+      dedupe: {
+        eligible_dirs: 0, deduped_files: 0, freed_bytes: 0,
+        already_shared: 0, dry: true,
+      },
+    },
+  });
+  assert.strictEqual(elements.progressBox.dataset.status, "warn");
+  assert.match(elements.jobMsg.textContent, /同盘不足 2 个可用客户端/);
+
   console.log("UI runtime OK");
 }
 

@@ -40,6 +40,6 @@ set "AZP_EXIT=%ERRORLEVEL%"
 if not "%AZP_EXIT%"=="0" (
     echo.
     echo [退出] 界面返回错误码 %AZP_EXIT%。可把上方输出贴给维护者排查。
+    pause
 )
-pause
 exit /b %AZP_EXIT%

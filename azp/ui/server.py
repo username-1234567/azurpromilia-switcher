@@ -10,7 +10,10 @@ import json
 import locale
 import os
 import secrets
+import select
+import socket
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +25,52 @@ from . import backend, channels_swap, jobs
 STATIC = Path(__file__).resolve().parent / "static"
 TOKEN = secrets.token_urlsafe(24)
 MAX_BODY_BYTES = 1 << 20
+DEFAULT_DISCONNECT_TIMEOUT = 5.0
+
+
+class _ClientTracker:
+    """跟踪通过 /api/events 连接的浏览器页签；全部断开超过阈值后触发自动退出。"""
+
+    def __init__(self, timeout: float = DEFAULT_DISCONNECT_TIMEOUT) -> None:
+        self.timeout = max(0.0, float(timeout))
+        self._lock = threading.Lock()
+        self.active = 0
+        self.has_connected = False
+        self.disconnected_at: float | None = None
+        self.stop_event = threading.Event()
+        self._waiting_job_logged = False
+
+    def connect(self) -> None:
+        with self._lock:
+            self.active += 1
+            self.has_connected = True
+            self.disconnected_at = None
+            self._waiting_job_logged = False
+
+    def disconnect(self) -> None:
+        with self._lock:
+            self.active = max(0, self.active - 1)
+            if self.active == 0 and self.has_connected:
+                self.disconnected_at = time.monotonic()
+
+    def should_shutdown(self, *, job_running: bool = False) -> tuple[bool, bool]:
+        """返回 (should_shutdown, should_log_waiting_job)。"""
+        if self.timeout <= 0:
+            return False, False
+        with self._lock:
+            if not self.has_connected or self.active > 0 or self.disconnected_at is None:
+                return False, False
+            if job_running:
+                self.disconnected_at = time.monotonic()
+                if not self._waiting_job_logged:
+                    self._waiting_job_logged = True
+                    return False, True
+                return False, False
+            return (time.monotonic() - self.disconnected_at) >= self.timeout, False
+
+
+class _GuiHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
@@ -156,6 +205,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html.encode("utf-8"),
                        "text/html; charset=utf-8")
             return
+        if parsed.path == "/api/events":
+            if not self._token_ok(query):
+                self._send(403, b"forbidden", "text/plain; charset=utf-8")
+                return
+            self._serve_events()
+            return
         if parsed.path.startswith("/static/"):
             file = (STATIC / parsed.path[len("/static/"):]).resolve()
             if STATIC.resolve() not in file.parents or not file.is_file():
@@ -165,6 +220,54 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, file.read_bytes(), ctype)
             return
         self._json(404, {"ok": False, "error": "not found"})
+
+    def _serve_events(self) -> None:
+        tracker: _ClientTracker | None = getattr(self.server, "client_tracker", None)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(b"retry: 1000\n: connected\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            return
+
+        if tracker is not None:
+            tracker.connect()
+        stop_event = tracker.stop_event if tracker is not None else threading.Event()
+        last_ping = time.monotonic()
+        try:
+            while not stop_event.is_set():
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0.25)
+                except (OSError, ValueError):
+                    break
+                if readable:
+                    try:
+                        peek = self.connection.recv(1, socket.MSG_PEEK)
+                    except OSError:
+                        break
+                    if not peek:
+                        break
+                    try:
+                        if not self.connection.recv(4096):
+                            break
+                    except OSError:
+                        break
+                now = time.monotonic()
+                if now - last_ping >= 1.5:
+                    try:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+                        break
+                    last_ping = now
+        finally:
+            if tracker is not None:
+                tracker.disconnect()
 
     def do_POST(self) -> None:  # noqa: N802
         threading.current_thread()._azp_http = True  # type: ignore[attr-defined]
@@ -203,7 +306,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, data)
 
 
-def serve(out: str | None = None, port: int = 0, open_browser: bool = True) -> int:
+def serve(
+    out: str | None = None,
+    port: int = 0,
+    open_browser: bool = True,
+    disconnect_timeout: float = DEFAULT_DISCONNECT_TIMEOUT,
+) -> int:
     data_dir = Path(out) if out else paths.default_data_dir()
     detect.MANUAL_FILE = data_dir / "launchers.json"
     journal.JOURNAL_DIR = data_dir / "journal"
@@ -211,13 +319,35 @@ def serve(out: str | None = None, port: int = 0, open_browser: bool = True) -> i
     channels_swap.SOURCE_DIR = data_dir / "cn_sources"
     channels_swap.BACKUP_DIR = data_dir / "backup" / "channel"
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    tracker = _ClientTracker(timeout=disconnect_timeout)
+    httpd = _GuiHTTPServer(("127.0.0.1", port), Handler)
     httpd.default_out = str(data_dir)  # type: ignore[attr-defined]
+    httpd.client_tracker = tracker  # type: ignore[attr-defined]
     update.start_auto()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/?token={TOKEN}"
     print(f"界面地址：{url}", flush=True)
     print(f"数据目录：{data_dir.resolve()}", flush=True)
-    print("关闭浏览器不会结束服务；在本窗口按 Ctrl+C 停止。", flush=True)
+    if tracker.timeout > 0:
+        secs = int(tracker.timeout) if tracker.timeout.is_integer() else tracker.timeout
+        print(f"浏览器断开连接超过 {secs} 秒将自动退出；也可在本窗口按 Ctrl+C 手动停止。", flush=True)
+    else:
+        print("关闭浏览器不会结束服务；在本窗口按 Ctrl+C 停止。", flush=True)
+
+    def _watch_clients() -> None:
+        while not tracker.stop_event.wait(0.25):
+            should_stop, log_wait = tracker.should_shutdown(job_running=jobs.is_running())
+            if log_wait:
+                print("浏览器已断开，等待当前后台任务完成后自动退出…", flush=True)
+            if should_stop:
+                secs = int(tracker.timeout) if tracker.timeout.is_integer() else tracker.timeout
+                print(f"检测到浏览器断开连接超过 {secs} 秒，正在关闭服务…", flush=True)
+                tracker.stop_event.set()
+                httpd.shutdown()
+                return
+
+    if tracker.timeout > 0:
+        threading.Thread(target=_watch_clients, name="azp-client-watch", daemon=True).start()
+
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
@@ -225,5 +355,6 @@ def serve(out: str | None = None, port: int = 0, open_browser: bool = True) -> i
     except KeyboardInterrupt:
         print("\n已停止。")
     finally:
+        tracker.stop_event.set()
         httpd.server_close()
     return 0

@@ -595,7 +595,12 @@ def cmd_gui(args) -> int:
     """启动本地图形界面，复用 CLI 的检测与计划逻辑。"""
     from .ui.server import serve
 
-    return serve(out=args.out, port=args.port, open_browser=not args.no_browser)
+    return serve(
+        out=args.out,
+        port=args.port,
+        open_browser=not args.no_browser,
+        disconnect_timeout=args.disconnect_timeout,
+    )
 
 
 def cmd_quickstart(args) -> int:
@@ -1042,6 +1047,86 @@ def cmd_detach(args) -> int:
     return 2 if res.failed else 0
 
 
+def cmd_dedupe(args) -> int:
+    out_arg = getattr(args, "out", None)
+    out = Path(out_arg) if out_arg else paths.default_data_dir()
+    cached_manifests: dict[Path, Path] = {}
+    detected_roots: list[Path] = []
+    for inst in detect.find_installs():
+        if not inst.game_dirs:
+            continue
+        key = ""
+        if inst.kind == "yostar":
+            key = "jp"
+        else:
+            try:
+                key = region_key(channels.load(inst.launcher_exe))
+            except Exception:  # noqa: BLE001
+                key = ""
+        for gdir in inst.game_dirs:
+            detected_roots.append(gdir)
+            if key:
+                cand = out / key / "manifest.json"
+                if cand.is_file():
+                    cached_manifests[gdir] = cand
+
+    roots: list[Path] = [Path(d) for d in (args.dir or [])] or detected_roots
+    if not roots:
+        print("没有找到已安装的客户端目录，可用 --dir 手动指定。")
+        return 1
+
+    anchor = Path(args.base) if getattr(args, "base", None) else None
+    cache = out / "cache" / "crc64.json"
+
+    if args.dry_run:
+        res = hardlinks.dedupe(
+            roots,
+            anchor=anchor,
+            cached_manifests=cached_manifests,
+            cache=cache,
+            dry=True,
+        )
+        if res.failed:
+            return 2
+        return 0 if res.eligible_dirs >= 2 else 1
+
+    running = preflight.running_games()
+    if running:
+        print(f"检测到游戏或启动器正在运行（{', '.join(running)}），请先完全退出后再执行去重")
+        return 1
+
+    preview = hardlinks.dedupe(
+        roots,
+        anchor=anchor,
+        cached_manifests=cached_manifests,
+        cache=cache,
+        dry=True,
+    )
+    if preview.failed:
+        print("扫描不完整，请解决上述读取错误后再执行去重。")
+        return 2
+    if preview.eligible_dirs < 2:
+        return 1
+    if preview.deduped_files == 0:
+        print("没有需要去重的重复文件。")
+        return 0
+    if not args.yes and not hardlinks.confirm_dedupe(preview.deduped_files, preview.freed_bytes):
+        print("已取消。")
+        return 1
+    try:
+        res = hardlinks.dedupe(
+            roots,
+            anchor=anchor,
+            cached_manifests=cached_manifests,
+            cache=cache,
+            dry=False,
+        )
+    except RuntimeError as exc:
+        print(f"{exc}")
+        return 1
+    return 2 if res.failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="azp", description="蓝色星原 国服/台服/日服客户端切换工具")
     p.add_argument("--version", action="version", version=f"azp {__version__}")
@@ -1099,6 +1184,12 @@ def build_parser() -> argparse.ArgumentParser:
     gu.add_argument("--out", default=default_out)
     gu.add_argument("--port", type=int, default=0, help="监听端口，默认随机")
     gu.add_argument("--no-browser", action="store_true", help="只启动服务，不自动打开浏览器")
+    gu.add_argument(
+        "--disconnect-timeout",
+        type=float,
+        default=5.0,
+        help="浏览器断开后自动退出的秒数，默认 5（设 0 关闭自动退出）",
+    )
     gu.set_defaults(func=cmd_gui)
 
     m = sub.add_parser("manifests", help="抓取各区逐文件清单")
@@ -1205,6 +1296,14 @@ def build_parser() -> argparse.ArgumentParser:
     dt.add_argument("--dry-run", action="store_true", help="仅预览文件数与空间需求，不改动文件")
     dt.add_argument("--yes", action="store_true", help="跳过确认")
     dt.set_defaults(func=cmd_detach)
+
+    dd = sub.add_parser("dedupe", help="对同盘多个已装客户端的启动器清单文件执行纯本地硬链接去重")
+    dd.add_argument("--dir", action="append", help="指定参与去重的客户端目录，可重复（默认自动检测全部）")
+    dd.add_argument("--base", help="优先保留为只读源的客户端目录（可选）")
+    dd.add_argument("--out", default=None, help="自定义数据目录（用于复用 MD5 缓存与本地清单）")
+    dd.add_argument("--dry-run", action="store_true", help="仅预览可去重文件数与预计释放空间，不改动文件")
+    dd.add_argument("--yes", action="store_true", help="跳过确认")
+    dd.set_defaults(func=cmd_dedupe)
     return p
 
 

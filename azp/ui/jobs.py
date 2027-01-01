@@ -74,7 +74,7 @@ def _capture_job_stdout(job: "Job"):
 
 
 _CANCELLABLE_ACTIONS = {
-    "switch", "game-update", "repair", "verify", "audit", "detach", "manifests",
+    "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests",
 }
 
 _PHASE_KEYS = {
@@ -103,6 +103,11 @@ _PHASE_KEYS = {
     "移入回收站": "remove",
     "清理失效账本": "journal_clean",
     "硬链接体检": "audit",
+    "读取启动器清单": "dedupe_manifest",
+    "扫描清单文件": "dedupe_scan",
+    "校验文件内容": "dedupe_hash",
+    "预览多端去重": "dedupe_preview",
+    "硬链接去重": "dedupe",
     "预览解除硬链接": "detach_scan",
     "解除硬链接": "detach",
     "提取渠道源": "channel_extract",
@@ -366,7 +371,7 @@ def _resolve_download_options(payload: dict, fallback: dict | None = None) -> tu
 
 
 _READONLY_ACTIONS = {"verify", "manifests", "journal-clean", "audit"}
-_DRY_CAPABLE_ACTIONS = {"game-update", "rollback", "remove", "detach"}
+_DRY_CAPABLE_ACTIONS = {"game-update", "rollback", "remove", "detach", "dedupe"}
 
 
 def _is_blocked_while_game_running(payload: dict) -> bool:
@@ -410,7 +415,7 @@ def start(payload: dict) -> dict:
     elif action == "switch":
         if not payload.get("plan_id"):
             raise ValueError("请先计算并确认计划")
-    elif action not in ("journal-clean", "audit") and not payload.get("target"):
+    elif action not in ("journal-clean", "audit", "dedupe") and not payload.get("target"):
         raise ValueError("没有指定目标目录")
     if _is_blocked_while_game_running(payload):
         running = backend._active_game_names()
@@ -982,6 +987,61 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             f"已节省 {res.saved_bytes / 2**30:.2f} GiB"
         )
         job.set_state(result={"audit": res.to_dict()})
+        code = 0
+    elif action == "dedupe":
+        dry = bool(payload.get("dry"))
+        job.set_state(
+            phase="预览多端去重" if dry else "硬链接去重",
+            phase_key="dedupe_preview" if dry else "dedupe",
+            indeterminate=True,
+            cancellable=True,
+        )
+        if not dry:
+            running = preflight.running_games()
+            if running:
+                raise RuntimeError(
+                    f"检测到游戏或启动器正在运行（{', '.join(running)}），请先完全退出后再执行去重"
+                )
+        roots: list[Path] = []
+        cached_manifests: dict[Path, Path] = {}
+        raw_targets = payload.get("targets")
+        if isinstance(raw_targets, list) and raw_targets:
+            roots = [Path(str(x)) for x in raw_targets if str(x).strip()]
+        else:
+            for row in backend._install_rows():
+                if row.get("installed") and row.get("game"):
+                    gpath = Path(row["game"])
+                    roots.append(gpath)
+                    rkey = str(row.get("key") or "")
+                    if rkey:
+                        cand = out / rkey / "manifest.json"
+                        if cand.is_file():
+                            cached_manifests[gpath] = cand
+        if len(roots) < 2:
+            raise ValueError("至少需要检测到 2 个已安装的客户端目录才能去重")
+
+        anchor_raw = str(payload.get("anchor") or payload.get("base") or "").strip()
+        anchor = Path(anchor_raw) if anchor_raw else None
+
+        def _on_dedupe_progress(phase: str, done_f: int, total_f: int,
+                                done_b: int, total_b: int, msg: str) -> None:
+            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg)
+
+        res = hardlinks.dedupe(
+            roots,
+            anchor=anchor,
+            cached_manifests=cached_manifests,
+            cache=out / "cache" / "crc64.json",
+            dry=dry,
+            cancel_event=job.cancel_event,
+            on_progress=_on_dedupe_progress,
+        )
+        if _stop_if_cancelled(job):
+            return
+        if res.failed:
+            prefix = "扫描不完整，" if dry else ""
+            raise RuntimeError(f"{prefix}{len(res.failed)} 个文件去重处理失败")
+        job.set_state(result={"dedupe": res.to_dict()})
         code = 0
     elif action == "detach":
         dry = bool(payload.get("dry"))

@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -19,7 +22,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from azp import cli, detect, hardlinks, journal, paths, profiles
+from azp import cli, detect, hardlinks, hashes, indexfile, journal, paths, profiles, yostar
 from azp.ui import backend, channels_swap, jobs, server
 
 
@@ -839,6 +842,234 @@ class ProfilesTest(unittest.TestCase):
                     profiles.apply_profile("cn", "account_1", pdir)
 
 
+class MultiClientDedupeTest(unittest.TestCase):
+    @staticmethod
+    def _write_manjuu_index(root: Path, version: str, files: dict[str, bytes]) -> None:
+        lines = [f"{len(files)},{len(files)},0"]
+        for rel, data in files.items():
+            fp = root / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(data)
+            md5 = hashlib.md5(data).hexdigest()
+            lines.append(f"0,{len(data)},{md5},{rel},{rel}")
+        csv_path = root / "_tmp_index.csv"
+        csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            indexfile.write(root, version, "1.0.0", csv_path)
+        finally:
+            csv_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _write_yostar_manifest(root: Path, files: dict[str, bytes]) -> None:
+        man_files: dict[str, dict] = {}
+        for rel, data in files.items():
+            fp = root / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(data)
+            man_files[rel] = {
+                "size": len(data),
+                "md5": hashes.digest_bytes(data, hashes.CRC64),
+                "url": rel,
+            }
+        yostar.finalize(root, {
+            "version_code": "1.0.0",
+            "basis": "/pkg/",
+            "launch_entry": "AzurPromiliaJP.exe",
+            "hash_kind": hashes.CRC64,
+            "files": man_files,
+        })
+
+    def test_dedupe_three_clients_with_jp_path_map_keeps_hotupdate_and_anchor_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cn = root / "cn" / "AzurPromilia_Game"
+            gl = root / "global" / "AzurPromilia_TC_game"
+            jp = root / "jp" / "AZUPRO_JP"
+
+            shared_all = b"SHARED-ACROSS-ALL-THREE-CLIENTS" * 200
+            shared_gl_jp = b"SHARED-GLOBAL-AND-JP-ONLY" * 150
+            diff_cn = b"CN-DIFF-CONTENT-AAAA" * 100
+            diff_gl = b"GL-DIFF-CONTENT-BBBB" * 100
+            diff_jp = b"JP-DIFF-CONTENT-CCCC" * 100
+            tampered_same_size = b"TAMPERED-ON-DISK-XXX" * 100
+            hot_same = b"HOT-UPDATE-MUST-NOT-BE-LINKED" * 200
+
+            self._write_manjuu_index(cn, "100", {
+                "AzurPromilia_Data/common.pak": shared_all,
+                "AzurPromilia_Data/region.bin": diff_cn,
+                "AzurPromilia_Data/check.bin": diff_cn,
+            })
+            self._write_manjuu_index(gl, "100", {
+                "AzurPromilia_Data/common.pak": shared_all,
+                "AzurPromilia_Data/gl_jp.pak": shared_gl_jp,
+                "AzurPromilia_Data/region.bin": diff_gl,
+                "AzurPromilia_Data/check.bin": diff_cn,
+            })
+            self._write_yostar_manifest(jp, {
+                "AzurPromiliaJP_Data/common.pak": shared_all,
+                "AzurPromiliaJP_Data/gl_jp.pak": shared_gl_jp,
+                "AzurPromiliaJP_Data/region.bin": diff_jp,
+            })
+
+            # 模拟 gl/check.bin 被外部篡改（大小相同但内容不同），不得与 cn 误链
+            (gl / "AzurPromilia_Data" / "check.bin").write_bytes(tampered_same_size)
+
+            # 清单外热更新文件：内容完全相同，但绝对不能被去重触碰
+            for d in (cn, gl, jp):
+                hot_dir = d / "HotUpdate"
+                hot_dir.mkdir(parents=True, exist_ok=True)
+                (hot_dir / "hot.pak").write_bytes(hot_same)
+
+            cn_common_ino = (cn / "AzurPromilia_Data" / "common.pak").stat().st_ino
+            gl_hot_ino = (gl / "HotUpdate" / "hot.pak").stat().st_ino
+            jp_hot_ino = (jp / "HotUpdate" / "hot.pak").stat().st_ino
+            cache_file = root / "cache" / "crc64.json"
+
+            # 1) 预览模式：不改动文件，且写入 md5 缓存
+            with contextlib.redirect_stdout(io.StringIO()):
+                preview = hardlinks.dedupe(
+                    [gl, jp, cn],
+                    anchor=cn,
+                    cache=cache_file,
+                    dry=True,
+                )
+            self.assertEqual(preview.eligible_dirs, 3)
+            self.assertEqual(preview.deduped_files, 3)  # gl/common + jp/common + jp/gl_jp
+            self.assertEqual(preview.freed_bytes, len(shared_all) * 2 + len(shared_gl_jp))
+            self.assertEqual(preview.failed, [])
+            self.assertTrue((root / "cache" / "md5.json").is_file())
+            self.assertNotEqual(
+                (gl / "AzurPromilia_Data" / "common.pak").stat().st_ino, cn_common_ino
+            )
+
+            # 2) 正式去重（anchor=cn 保持只读）
+            with mock.patch("azp.preflight.running_games", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                res = hardlinks.dedupe(
+                    [gl, jp, cn],
+                    anchor=cn,
+                    cache=cache_file,
+                    dry=False,
+                )
+            self.assertEqual(res.deduped_files, 3)
+            self.assertEqual(res.freed_bytes, len(shared_all) * 2 + len(shared_gl_jp))
+            self.assertEqual(res.failed, [])
+
+            # 三端 common.pak 收敛到 cn 的同一 inode
+            self.assertEqual((cn / "AzurPromilia_Data" / "common.pak").stat().st_ino, cn_common_ino)
+            self.assertEqual((gl / "AzurPromilia_Data" / "common.pak").stat().st_ino, cn_common_ino)
+            self.assertEqual((jp / "AzurPromiliaJP_Data" / "common.pak").stat().st_ino, cn_common_ino)
+            # gl 与 jp 共有文件也完成去重
+            self.assertEqual(
+                (gl / "AzurPromilia_Data" / "gl_jp.pak").stat().st_ino,
+                (jp / "AzurPromiliaJP_Data" / "gl_jp.pak").stat().st_ino,
+            )
+            # 篡改文件与区域差异文件保持独立
+            self.assertNotEqual(
+                (cn / "AzurPromilia_Data" / "check.bin").stat().st_ino,
+                (gl / "AzurPromilia_Data" / "check.bin").stat().st_ino,
+            )
+            self.assertEqual((gl / "AzurPromilia_Data" / "check.bin").read_bytes(), tampered_same_size)
+            # 热更新文件完全不受影响
+            self.assertEqual((gl / "HotUpdate" / "hot.pak").stat().st_ino, gl_hot_ino)
+            self.assertEqual((jp / "HotUpdate" / "hot.pak").stat().st_ino, jp_hot_ino)
+            self.assertNotEqual(gl_hot_ino, (cn / "HotUpdate" / "hot.pak").stat().st_ino)
+
+            # 3) 再次运行：所有共享文件都计为 already_shared，0 替换
+            with mock.patch("azp.preflight.running_games", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                again = hardlinks.dedupe([cn, gl, jp], anchor=cn, cache=cache_file, dry=False)
+            self.assertEqual(again.deduped_files, 0)
+            self.assertEqual(again.freed_bytes, 0)
+            self.assertEqual(again.already_shared, 3)
+
+    def test_dedupe_prelinked_pair_does_not_double_count_freed_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "a" / "AzurPromilia_Game"
+            b = root / "b" / "AzurPromilia_TC_game"
+            c = root / "c" / "AZUPRO_JP"
+            payload = b"PRELINKED-B-AND-C" * 300
+
+            self._write_manjuu_index(a, "100", {"AzurPromilia_Data/x.pak": payload})
+            self._write_manjuu_index(b, "100", {"AzurPromilia_Data/x.pak": payload})
+            self._write_yostar_manifest(c, {"AzurPromiliaJP_Data/x.pak": payload})
+            # 让 b 和 c 预先共享同一份 inode，a 单独一份
+            (c / "AzurPromiliaJP_Data" / "x.pak").unlink()
+            os.link(b / "AzurPromilia_Data" / "x.pak", c / "AzurPromiliaJP_Data" / "x.pak")
+
+            with mock.patch("azp.preflight.running_games", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                res = hardlinks.dedupe([a, b, c], anchor=a, dry=False)
+            # 替换了 2 个路径，但只释放 1 份物理块（b/c 原先共享的那个 inode）
+            self.assertEqual(res.deduped_files, 2)
+            self.assertEqual(res.freed_bytes, len(payload))
+            self.assertEqual(
+                (a / "AzurPromilia_Data" / "x.pak").stat().st_ino,
+                (c / "AzurPromiliaJP_Data" / "x.pak").stat().st_ino,
+            )
+
+    def test_dedupe_cli_and_gui_job_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cn = root / "cn" / "AzurPromilia_Game"
+            gl = root / "global" / "AzurPromilia_TC_game"
+            payload = b"CLI-GUI-DEDUPE" * 128
+            self._write_manjuu_index(cn, "100", {"AzurPromilia_Data/a.pak": payload})
+            self._write_manjuu_index(gl, "100", {"AzurPromilia_Data/a.pak": payload})
+
+            # 游戏运行时 CLI 正式执行被拒绝
+            out = io.StringIO()
+            with mock.patch.object(cli.detect, "find_installs", return_value=[]), \
+                 mock.patch.object(cli.preflight, "running_games", return_value=["AzurPromilia.exe"]), \
+                 contextlib.redirect_stdout(out):
+                code = cli.main([
+                    "dedupe", "--dir", str(cn), "--dir", str(gl), "--yes",
+                    "--out", str(root / "out"),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("正在运行", out.getvalue())
+
+            # CLI dry-run 预览成功且不改文件
+            out = io.StringIO()
+            with mock.patch.object(cli.detect, "find_installs", return_value=[]), \
+                 contextlib.redirect_stdout(out):
+                code = cli.main([
+                    "dedupe", "--dir", str(cn), "--dir", str(gl), "--dry-run",
+                    "--out", str(root / "out"),
+                ])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn("可去重 1 个", out.getvalue())
+
+            # GUI dedupe 任务执行完成并共享同一 inode
+            install_rows = [
+                {"key": "cn", "label": "国服", "game": str(cn), "installed": True},
+                {"key": "global", "label": "台服", "game": str(gl), "installed": True},
+            ]
+            with mock.patch.object(backend, "_install_rows", return_value=install_rows), \
+                 mock.patch.object(jobs.preflight, "running_games", return_value=[]):
+                started = jobs.start({
+                    "action": "dedupe",
+                    "dry": False,
+                    "anchor": str(cn),
+                    "out": str(root / "out"),
+                })
+                deadline = time.time() + 10
+                snap = jobs.get(started)
+                while snap["status"] == "running" and time.time() < deadline:
+                    time.sleep(0.05)
+                    snap = jobs.get(started)
+
+            self.assertEqual(snap["status"], "done", snap.get("logs"))
+            dd = snap["result"]["dedupe"]
+            self.assertEqual(dd["deduped_files"], 1)
+            self.assertEqual(dd["freed_bytes"], len(payload))
+            self.assertEqual(
+                (cn / "AzurPromilia_Data" / "a.pak").stat().st_ino,
+                (gl / "AzurPromilia_Data" / "a.pak").stat().st_ino,
+            )
+
+
 class ServerI18nTest(unittest.TestCase):
     def test_normalize_and_detect_lang(self):
         self.assertEqual(server._normalize_lang_tag("ja-JP"), "ja")
@@ -852,6 +1083,97 @@ class ServerI18nTest(unittest.TestCase):
 
         with mock.patch.object(server, "detect_os_lang", return_value="zh-TW"):
             self.assertEqual(server.detect_request_lang("en-US,en;q=0.9"), "zh-TW")
+
+    def test_client_tracker_lifecycle_and_job_deferral(self):
+        tracker = server._ClientTracker(timeout=5.0)
+        # 未连接过浏览器时绝不自动退出
+        self.assertEqual(tracker.should_shutdown(), (False, False))
+
+        # 两个标签页先后连接，关掉一个不退出
+        tracker.connect()
+        tracker.connect()
+        tracker.disconnect()
+        self.assertEqual(tracker.active, 1)
+        self.assertEqual(tracker.should_shutdown(), (False, False))
+
+        # 全部断开后未满 5 秒不退出
+        tracker.disconnect()
+        self.assertEqual(tracker.active, 0)
+        self.assertEqual(tracker.should_shutdown(), (False, False))
+
+        # 期间若有后台任务运行，推迟退出并只提示一次
+        tracker.disconnected_at = time.monotonic() - 10.0
+        self.assertEqual(tracker.should_shutdown(job_running=True), (False, True))
+        self.assertEqual(tracker.should_shutdown(job_running=True), (False, False))
+
+        # 重新连接（例如 F5 刷新）立刻取消退出计时
+        tracker.connect()
+        self.assertIsNone(tracker.disconnected_at)
+        self.assertEqual(tracker.should_shutdown(), (False, False))
+
+        # 断开超过阈值且无后台任务时触发退出
+        tracker.disconnect()
+        tracker.disconnected_at = time.monotonic() - 5.1
+        self.assertEqual(tracker.should_shutdown(job_running=False), (True, False))
+
+        # timeout=0 关闭自动退出
+        disabled = server._ClientTracker(timeout=0.0)
+        disabled.connect()
+        disabled.disconnect()
+        disabled.disconnected_at = time.monotonic() - 100.0
+        self.assertEqual(disabled.should_shutdown(), (False, False))
+
+    def test_sse_disconnect_triggers_auto_shutdown(self):
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            done = threading.Event()
+            port_box: list[int] = []
+            real_http_cls = server._GuiHTTPServer
+
+            class _CapturingServer(real_http_cls):
+                def __init__(self, addr, handler_cls):
+                    super().__init__(addr, handler_cls)
+                    port_box.append(self.server_address[1])
+
+            def _run_srv():
+                with contextlib.redirect_stdout(io.StringIO()):
+                    server.serve(
+                        out=tmp,
+                        port=0,
+                        open_browser=False,
+                        disconnect_timeout=0.5,
+                    )
+                done.set()
+
+            with mock.patch.object(server, "_GuiHTTPServer", _CapturingServer), \
+                 mock.patch.object(server.update, "start_auto"), \
+                 mock.patch.object(jobs, "is_running", return_value=False):
+                t = threading.Thread(target=_run_srv, daemon=True)
+                t.start()
+                deadline = time.time() + 5
+                while not port_box and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(port_box, "server did not bind")
+                port = port_box[0]
+
+                # 未带令牌访问 /api/events 应返回 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # 建立有效 SSE 连接并读到初始事件后立即关闭模拟关闭浏览器
+                resp = urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/events?token={server.TOKEN}",
+                    timeout=5,
+                )
+                first_line = resp.readline()
+                self.assertIn(b"retry:", first_line)
+                resp.close()
+
+                # 断开超过 0.5 秒后 serve() 应自动退出
+                self.assertTrue(done.wait(timeout=5.0), "server did not auto-shutdown after disconnect")
+                t.join(timeout=2.0)
 
 
 if __name__ == "__main__":
