@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, hardlinks, hashes, native
+from . import __version__, hardlinks, hashes, native, network
 from .journal import Entry
 
 CHUNK = 1 << 20
@@ -256,34 +256,38 @@ def _match(path: Path, expect: str, kind: str) -> bool:
 
 
 class Connections:
-    """每个线程复用自己的 HTTPS 连接，省掉重复握手。"""
+    """每个线程复用自己的 HTTP(S) 连接（支持代理配置），省掉重复握手。"""
 
     def __init__(self) -> None:
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._all: set[http.client.HTTPSConnection] = set()
+        self._all: set[http.client.HTTPConnection] = set()
 
-    def get(self, url: str) -> tuple[http.client.HTTPSConnection, str]:
+    def get(self, url: str) -> tuple[http.client.HTTPConnection, str]:
         parts = urllib.parse.urlsplit(url)
-        key = (parts.scheme, parts.netloc)
+        if parts.scheme != "https":
+            raise ValueError(f"只支持 https：{url}")
+        cfg = network.get_config()
+        key = (parts.scheme, parts.netloc, str(cfg["mode"]), str(cfg["url"]))
         cache = getattr(self._local, "cache", None)
         if cache is None:
             cache = self._local.cache = {}
-        conn = cache.get(key)
-        if conn is None:
-            if parts.scheme != "https":
-                raise ValueError(f"只支持 https：{url}")
-            conn = http.client.HTTPSConnection(parts.netloc, timeout=60)
+        entry = cache.get(key)
+        if entry is None:
+            conn, _ = network.make_connection(url, timeout=60)
             cache[key] = conn
             with self._lock:
                 self._all.add(conn)
+        else:
+            conn = entry
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         return conn, path
 
     def drop(self, url: str) -> None:
         parts = urllib.parse.urlsplit(url)
+        cfg = network.get_config()
         cache = getattr(self._local, "cache", {}) or {}
-        conn = cache.pop((parts.scheme, parts.netloc), None)
+        conn = cache.pop((parts.scheme, parts.netloc, str(cfg["mode"]), str(cfg["url"])), None)
         if conn is not None:
             with self._lock:
                 self._all.discard(conn)
@@ -469,7 +473,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
 def run(rows: list[dict], target: Path, workers: int = DEFAULT_WORKERS,
         journal: Entry | None = None, kind: str | None = None,
         on_change=None, cancel_event: threading.Event | None = None,
-        max_bps: int = 0) -> Stats:
+        max_bps: int = 0, cdn_hosts: list[str] | None = None) -> Stats:
     pending = [r for r in rows if r["action"] == "download"]
     if kind is None:
         kind = pending[0]["hash_kind"] if pending else hashes.MD5
@@ -477,6 +481,12 @@ def run(rows: list[dict], target: Path, workers: int = DEFAULT_WORKERS,
     if not pending:
         print("  没有需要下载的文件")
         return stats
+    best_cdn = ""
+    cand_set: set[str] = set()
+    if cdn_hosts and len(cdn_hosts) >= 2 and network.get_config().get("auto_cdn", True):
+        sample_url = pending[0].get("src_or_url") or ""
+        best_cdn, _ = network.select_fastest_cdn({"cdn_hosts": cdn_hosts}, sample_url=sample_url)
+        cand_set = {h.lower() for h in network.extract_cdn_hosts(cdn_hosts)}
     # 边下边写账本：Ctrl+C 之后 rollback 还能找到这批文件
     save_every = max(200, stats.total_files // 20)
 
@@ -509,8 +519,12 @@ def run(rows: list[dict], target: Path, workers: int = DEFAULT_WORKERS,
                     stats.add_resumed(delta)
 
                 try:
+                    dl_url = (
+                        network.rewrite_url_host(row["src_or_url"], cand_set, best_cdn)
+                        if best_cdn else row["src_or_url"]
+                    )
                     ok, msg = download_one(
-                        pool, row["src_or_url"], dest, row["size"],
+                        pool, dl_url, dest, row["size"],
                         row["md5"], kind, journal=journal,
                         cancel_event=cancel_event, on_progress=_track_progress,
                         limiter=limiter, on_resume=_track_resume,

@@ -7,7 +7,7 @@ import json
 import urllib.parse
 from pathlib import Path
 
-from . import crypto
+from . import crypto, network
 from .api import Api, ApiError, http_get_bytes, user_agent
 from .plan import safe_rel
 
@@ -189,6 +189,9 @@ def fetch(api: Api, out_dir: Path, force: bool = False) -> dict:
         "file_count": len(parsed["files"]),
         "dir_count": len(parsed["dirs"]),
         "cdn_host": f"{parsed_url.scheme}://{parsed_url.netloc}",
+        "cdn_hosts": network.extract_cdn_hosts(
+            [f"{parsed_url.scheme}://{parsed_url.netloc}", *bases]
+        ),
         "game_folder_name": folder,
         "launch_entry": entry,
         "cache_key": cache_key,

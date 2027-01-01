@@ -157,7 +157,27 @@
               <span data-i18n="dl_limit">限速（MB/s，0 不限速）</span>
               <input id="limitMbps" type="number" min="0" max="10000" step="0.5" value="0" inputmode="decimal">
             </label>
+            <label class="field">
+              <span data-i18n="dl_proxy_mode">代理模式</span>
+              <select id="proxyMode">
+                <option value="system" data-i18n="proxy_system">跟随系统代理</option>
+                <option value="direct" data-i18n="proxy_direct">直连（绕过代理）</option>
+                <option value="custom" data-i18n="proxy_custom">自定义代理</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="dl_proxy_url">代理地址</span>
+              <input id="proxyUrl" data-i18n-placeholder="dl_proxy_url_ph" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" spellcheck="false" disabled>
+            </label>
           </div>
+          <div class="net-actions">
+            <label class="feedback-check">
+              <input type="checkbox" id="optAutoCdn" checked>
+              <span data-i18n="dl_auto_cdn">下载前自动测速选择最快 CDN</span>
+            </label>
+            <button class="ghost small" id="btnProbeNetwork" type="button" data-i18n="btn_probe_net">测试代理与 CDN</button>
+          </div>
+          <p class="hint" id="networkHint"></p>
         </details>
       </section>
 
@@ -254,6 +274,44 @@
             <p class="hint" id="journalHint"></p>
           </div>
 
+          <div class="tool-group tool-group-wide">
+            <div class="tool-group-inline lan-head">
+              <h3 data-i18n="grp_lan">局域网快传</h3>
+              <span class="pill" id="lanStatusPill" data-i18n="lan_idle">未开启</span>
+            </div>
+            <div class="tool-row">
+              <button class="ghost" id="btnLanStart" type="button" data-i18n="btn_lan_start" data-i18n-title="btn_lan_start_tip" title="把当前维护目录设为只读局域网分享源，供同内网另一台电脑拉取">开启局域网分享</button>
+              <button class="ghost" id="btnLanStop" type="button" data-i18n="btn_lan_stop" hidden>停止分享</button>
+              <button class="ghost" id="btnLanCopy" type="button" data-i18n="btn_lan_copy" hidden>复制地址与口令</button>
+            </div>
+            <p class="hint lan-share-info" id="lanShareInfo"></p>
+            <details class="fold lan-recv-fold" id="lanRecvFold">
+              <summary data-i18n="lan_recv_title">从局域网接收客户端</summary>
+              <div class="lan-recv-form">
+                <label class="field">
+                  <span data-i18n="lan_url_label">发送端地址</span>
+                  <input id="lanUrl" data-i18n-placeholder="lan_url_ph" placeholder="http://192.168.1.25:54321" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span data-i18n="lan_pin_label">6 位口令</span>
+                  <input id="lanPin" maxlength="8" inputmode="numeric" data-i18n-placeholder="lan_pin_ph" placeholder="如 482916" spellcheck="false">
+                </label>
+                <label class="field lan-target-field">
+                  <span data-i18n="lan_target_label">接收目录</span>
+                  <div class="input-row">
+                    <input id="lanTargetDir" data-i18n-placeholder="lan_target_ph" placeholder="留空按发送端目录名建在源区同盘" spellcheck="false">
+                    <button class="ghost" id="pickLanTargetDir" type="button" data-i18n="browse">浏览…</button>
+                  </div>
+                </label>
+              </div>
+              <div class="tool-row lan-recv-actions">
+                <button class="ghost small" id="btnLanProbe" type="button" data-i18n="btn_lan_probe">校验连接</button>
+                <button class="primary small" id="btnLanReceive" type="button" data-i18n="btn_lan_receive">开始接收</button>
+              </div>
+              <p class="hint" id="lanHint"></p>
+            </details>
+          </div>
+
           <div class="tool-group tool-group-wide tool-group-inline danger-zone">
             <div class="tool-group-head">
               <h3 data-i18n="grp_remove">删除客户端</h3>
@@ -316,6 +374,13 @@
               <button class="ghost small" id="btnProfileSave" type="button" data-i18n="btn_profile_save">保存当前</button>
             </div>
             <p class="hint" id="profileHint"></p>
+            <div class="shortcut-row">
+              <label class="feedback-check">
+                <input type="checkbox" id="optShortcutProfile">
+                <span data-i18n="shortcut_bind_profile">联动当前选中快照</span>
+              </label>
+              <button class="ghost small" id="btnCreateShortcut" type="button" data-i18n="btn_create_shortcut" data-i18n-title="btn_create_shortcut_tip" title="在桌面生成直启该区游戏的快捷方式（含当前启动参数）">生成桌面快捷方式</button>
+            </div>
           </div>
         </details>
       </section>
@@ -367,13 +432,25 @@
   </dialog>
 
   <dialog class="dialog" id="updateDlg" aria-labelledby="updateTitle">
-    <form method="dialog">
+    <form method="dialog" id="updateForm">
       <h3 id="updateTitle" data-i18n="dlg_update_title">发现新版本</h3>
       <p class="dialog-body" id="updateBody"></p>
+      <div class="update-progress" id="updateProgress" hidden>
+        <div class="update-progress-head">
+          <span class="update-progress-stage" id="updateStage"></span>
+          <span class="update-progress-meta" id="updateMeta"></span>
+        </div>
+        <div class="update-progress-track" aria-hidden="true">
+          <div class="update-progress-fill" id="updateFill"></div>
+        </div>
+        <p class="update-progress-error" id="updateError" hidden></p>
+      </div>
       <div class="dialog-actions">
         <button class="ghost" value="skip" id="updateSkip" data-i18n="dlg_update_skip">跳过此版本</button>
-        <button class="ghost" value="later" data-i18n="dlg_update_later">稍后</button>
+        <button class="ghost" value="later" id="updateLater" data-i18n="dlg_update_later">稍后</button>
+        <button class="ghost" value="cancel-apply" id="updateCancelApply" type="button" hidden data-i18n="dlg_update_cancel">取消下载</button>
         <button class="primary" value="download" id="updateDownload" data-i18n="dlg_update_download">下载新版</button>
+        <button class="primary" value="apply" id="updateApply" type="button" hidden data-i18n="dlg_update_apply">更新并重启</button>
       </div>
     </form>
   </dialog>

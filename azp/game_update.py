@@ -18,7 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import fetch, hardlinks, hashes, indexfile, manifest as manifest_mod, native, plan, yostar
+from . import fetch, hardlinks, hashes, indexfile, manifest as manifest_mod, native, network, plan, yostar
 from .journal import Entry
 
 
@@ -502,6 +502,14 @@ def run(
         if to_download and not (cancel_event is not None and cancel_event.is_set()):
             import time as _time
 
+            best_cdn = ""
+            cand_set: set[str] = set()
+            cand_hosts = network.cdn_candidates(manifest)
+            if len(cand_hosts) >= 2 and network.get_config().get("auto_cdn", True):
+                sample_url = _url(manifest, files[to_download[0]])
+                best_cdn, _ = network.select_fastest_cdn(manifest, sample_url=sample_url)
+                cand_set = {h.lower() for h in cand_hosts}
+
             pool = fetch.Connections()
             limiter = fetch.RateLimiter(max_bps) if max_bps and max_bps > 0 else None
 
@@ -544,8 +552,13 @@ def run(
                             notify("下载更新", cur_f, total_work_files, cur_b, total_work_bytes,
                                    f"下载 {cur_dl:,}/{len(to_download):,}")
 
+                    orig_url = _url(manifest, info)
+                    dl_url = (
+                        network.rewrite_url_host(orig_url, cand_set, best_cdn)
+                        if best_cdn else orig_url
+                    )
                     ok, msg = fetch.download_one(
-                        pool, _url(manifest, info), dest,
+                        pool, dl_url, dest,
                         info["size"], str(info["md5"]), kind,
                         journal=None,
                         cancel_event=cancel_event,

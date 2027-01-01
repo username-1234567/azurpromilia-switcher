@@ -213,7 +213,8 @@ function renderUpdate(result) {
   if (result.status === "update") {
     status.textContent = t("upd_available", { latest: result.latest });
     status.classList.add("available");
-    link.href = result.url;
+    link.href = result.url || "#";
+    link.textContent = t(result.can_self_update ? "update_apply_short" : "update_download");
     link.hidden = false;
   } else if (result.status === "current") {
     status.textContent = t("upd_current", { ver: result.latest || result.current || "" }).trim();
@@ -605,20 +606,213 @@ async function pickDir(inputId, btnId, opts = {}) {
   }
 }
 
-// 启动时自动检查发现新版本：弹窗提示，每次启动最多一次；用户跳过的版本不再提示。
-function promptUpdate(result) {
-  if (state.updatePrompted || !result.latest) return;
-  state.updatePrompted = true;
+let _updatePollTimer = null;
+let _updateApplying = false;
+let _updateLocked = false;
+let _closeLifecycleStream = null;
+
+function _stopUpdatePoll() {
+  if (_updatePollTimer) {
+    clearTimeout(_updatePollTimer);
+    _updatePollTimer = null;
+  }
+}
+
+function _configureUpdateDialogIdle(result) {
+  const canAuto = Boolean(result && result.can_self_update);
+  const sizeText = canAuto && Number(result.asset_size) > 0 ? `（${formatBytes(result.asset_size)}）` : "";
+  $("updateBody").textContent = t(canAuto ? "dlg_update_body_auto" : "dlg_update_body", {
+    current: (result && result.current) || t("unknown"),
+    latest: (result && result.latest) || "",
+    size: sizeText,
+  });
+  const box = $("updateProgress");
+  box.hidden = true;
+  box.className = "update-progress";
+  $("updateStage").textContent = "";
+  $("updateMeta").textContent = "";
+  $("updateFill").style.width = "0%";
+  const errEl = $("updateError");
+  errEl.hidden = true;
+  errEl.textContent = "";
+
+  $("updateSkip").hidden = false;
+  $("updateSkip").disabled = false;
+  $("updateLater").hidden = false;
+  $("updateLater").disabled = false;
+  $("updateCancelApply").hidden = true;
+  $("updateCancelApply").disabled = false;
+
+  const dlBtn = $("updateDownload");
+  const applyBtn = $("updateApply");
+  dlBtn.hidden = false;
+  dlBtn.disabled = false;
+  if (canAuto) {
+    dlBtn.className = "ghost";
+    dlBtn.textContent = t("dlg_update_manual");
+    applyBtn.hidden = false;
+    applyBtn.disabled = false;
+    applyBtn.textContent = t("dlg_update_apply");
+  } else {
+    dlBtn.className = "primary";
+    dlBtn.textContent = t("dlg_update_download");
+    applyBtn.hidden = true;
+  }
+}
+
+function renderSelfUpdateProgress(snap) {
+  const st = (snap && snap.status) || "idle";
+  const box = $("updateProgress");
+  const stageEl = $("updateStage");
+  const metaEl = $("updateMeta");
+  const fillEl = $("updateFill");
+  const errEl = $("updateError");
+  const skipBtn = $("updateSkip");
+  const laterBtn = $("updateLater");
+  const cancelBtn = $("updateCancelApply");
+  const dlBtn = $("updateDownload");
+  const applyBtn = $("updateApply");
+
+  box.hidden = false;
+  box.className = "update-progress";
+  errEl.hidden = true;
+  errEl.textContent = "";
+
+  const active = ["preparing", "downloading", "verifying", "replacing", "restarting"].includes(st);
+  const cancellable = ["preparing", "downloading", "verifying"].includes(st);
+  _updateApplying = active;
+  _updateLocked = ["replacing", "restarting", "restarted"].includes(st);
+
+  if (st === "downloading") {
+    stageEl.textContent = t("upd_stage_downloading");
+    const dl = Number(snap.downloaded || 0);
+    const total = Number(snap.total || 0);
+    const pct = total > 0 ? Math.min(100, Math.max(0, Number(snap.pct || (dl * 100 / total)))) : 0;
+    const speed = formatSpeed(snap.speed);
+    if (total > 0) {
+      fillEl.style.width = `${pct.toFixed(1)}%`;
+      metaEl.textContent = `${pct.toFixed(0)}% · ${formatBytes(dl)} / ${formatBytes(total)}${speed ? ` · ${speed}` : ""}`;
+    } else {
+      box.classList.add("is-indeterminate");
+      metaEl.textContent = dl > 0 ? `${formatBytes(dl)}${speed ? ` · ${speed}` : ""}` : "";
+    }
+  } else if (st === "preparing" || st === "verifying" || st === "replacing" || st === "restarting") {
+    stageEl.textContent = t(`upd_stage_${st}`);
+    metaEl.textContent = "";
+    box.classList.add("is-indeterminate");
+    fillEl.style.width = "";
+  } else if (st === "restarted") {
+    box.classList.add("is-done");
+    stageEl.textContent = t(snap.handoff_url ? "upd_stage_restarted" : "upd_stage_restarted_tab");
+    metaEl.textContent = "100%";
+    fillEl.style.width = "100%";
+  } else if (st === "cancelled") {
+    stageEl.textContent = t("upd_stage_cancelled");
+    metaEl.textContent = "";
+    fillEl.style.width = "0%";
+  } else if (st === "error") {
+    box.classList.add("is-error");
+    stageEl.textContent = t("upd_stage_error");
+    metaEl.textContent = "";
+    fillEl.style.width = "100%";
+    errEl.textContent = snap.error || t("upd_stage_error");
+    errEl.hidden = false;
+  }
+
+  if (active) {
+    skipBtn.hidden = true;
+    laterBtn.hidden = true;
+    dlBtn.hidden = true;
+    applyBtn.hidden = true;
+    cancelBtn.hidden = !cancellable;
+    cancelBtn.disabled = !cancellable;
+  } else if (st === "restarted") {
+    skipBtn.hidden = true;
+    laterBtn.hidden = true;
+    cancelBtn.hidden = true;
+    dlBtn.hidden = true;
+    applyBtn.hidden = true;
+  } else {
+    skipBtn.hidden = false;
+    laterBtn.hidden = false;
+    cancelBtn.hidden = true;
+    dlBtn.hidden = false;
+    dlBtn.className = "ghost";
+    dlBtn.textContent = t("dlg_update_manual");
+    applyBtn.hidden = false;
+    applyBtn.disabled = false;
+    applyBtn.textContent = st === "error" ? t("dlg_update_retry") : t("dlg_update_apply");
+  }
+}
+
+async function pollSelfUpdate() {
+  _stopUpdatePoll();
+  try {
+    const snap = await call("/api/update-progress");
+    renderSelfUpdateProgress(snap);
+    if (["preparing", "downloading", "verifying", "replacing", "restarting"].includes(snap.status)) {
+      _updatePollTimer = setTimeout(pollSelfUpdate, 250);
+      return;
+    }
+    if (snap.status === "restarted") {
+      if (typeof _closeLifecycleStream === "function") _closeLifecycleStream();
+      if (snap.handoff_url && typeof window !== "undefined" && window.location
+          && typeof window.location.replace === "function") {
+        setTimeout(() => { window.location.replace(snap.handoff_url); }, 350);
+      }
+    }
+  } catch (err) {
+    if (_updateLocked) {
+      // 旧服务已进入退出阶段，停止报错干扰
+      return;
+    }
+    renderSelfUpdateProgress({ status: "error", error: err.message });
+  }
+}
+
+async function startSelfUpdate() {
+  if (_updateApplying) return;
+  _stopUpdatePoll();
+  renderSelfUpdateProgress({ status: "preparing" });
+  try {
+    const snap = await call("/api/update-apply");
+    renderSelfUpdateProgress(snap);
+    if (["preparing", "downloading", "verifying", "replacing", "restarting"].includes(snap.status)) {
+      _updatePollTimer = setTimeout(pollSelfUpdate, 250);
+    }
+  } catch (err) {
+    renderSelfUpdateProgress({ status: "error", error: err.message });
+  }
+}
+
+async function cancelSelfUpdate() {
+  const btn = $("updateCancelApply");
+  btn.disabled = true;
+  try {
+    await call("/api/update-cancel");
+  } catch (err) {
+    btn.disabled = false;
+  }
+}
+
+function openUpdateDialog(result, opts = {}) {
+  if (!result || !result.latest) return;
+  const force = Boolean(opts.force);
   const store = storage();
-  if (store && store.getItem(UPDATE_SKIP_KEY) === result.latest) return;
+  if (!force) {
+    if (state.updatePrompted) return;
+    state.updatePrompted = true;
+    if (store && store.getItem(UPDATE_SKIP_KEY) === result.latest) return;
+  }
   const dlg = $("updateDlg");
   if (!dlg || typeof dlg.showModal !== "function") return;
-  $("updateBody").textContent = t("dlg_update_body", {
-    current: result.current || t("unknown"),
-    latest: result.latest,
-  });
+  _stopUpdatePoll();
+  _updateApplying = false;
+  _updateLocked = false;
+  _configureUpdateDialogIdle(result);
   dlg.returnValue = "";
   dlg.addEventListener("close", () => {
+    _stopUpdatePoll();
     if (dlg.returnValue === "download" && result.url) {
       window.open(result.url, "_blank", "noopener");
     } else if (dlg.returnValue === "skip" && store) {
@@ -627,7 +821,16 @@ function promptUpdate(result) {
     }
   }, { once: true });
   dlg.showModal();
-  $("updateDownload").focus();
+  if (result.can_self_update) {
+    $("updateApply").focus();
+  } else {
+    $("updateDownload").focus();
+  }
+}
+
+// 启动时自动检查发现新版本：弹窗提示，每次启动最多一次；用户跳过的版本不再提示。
+function promptUpdate(result) {
+  openUpdateDialog(result, { force: false });
 }
 
 async function refreshUpdate(attempt = 0) {
@@ -648,7 +851,11 @@ async function checkUpdate() {
   button.disabled = true;
   renderUpdate({ status: "checking" });
   try {
-    renderUpdate(await call("/api/update-check"));
+    const res = await call("/api/update-check");
+    renderUpdate(res);
+    if (res && res.status === "update") {
+      openUpdateDialog(res, { force: true });
+    }
   } catch (err) {
     renderUpdate({ status: "error", error: err.message });
   } finally {
@@ -1277,7 +1484,7 @@ async function runJob() {
 }
 
 const CANCELLABLE_ACTIONS = new Set([
-  "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests",
+  "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests", "lan-receive",
 ]);
 
 function isActionCancellable(action) {
@@ -1424,6 +1631,7 @@ const ACTION_PHASE_KEYS = {
   audit: "phase_audit",
   dedupe: "phase_dedupe",
   detach: "phase_detach",
+  "lan-receive": "phase_lan_receive",
   remove: "grp_remove",
   "channel-extract": "phase_channel_extract",
   "channel-switch": "phase_channel_switch",
@@ -1635,6 +1843,15 @@ function formatJobOutcomeSummary(s) {
         count: Number(d.detached_files || 0).toLocaleString(),
         bytes: gib(d.detached_bytes),
       });
+  }
+  if (res.lan_receive) {
+    const l = res.lan_receive;
+    return t("lan_recv_summary", {
+      linked: Number(l.linked || 0).toLocaleString(),
+      downloaded: Number(l.downloaded || 0).toLocaleString(),
+      size: gib(l.downloaded_bytes),
+      skipped: Number(l.skipped || 0).toLocaleString(),
+    });
   }
   if (res.channel_extract) {
     const c = res.channel_extract;
@@ -1905,6 +2122,11 @@ async function pollJob() {
       } else if (state.jobKind === "maint" && s.result && s.result.detach) {
         $("auditHint").textContent = outcomeSummary;
         log(t("detach_log", { summary: outcomeSummary }));
+      } else if (state.jobKind === "maint" && s.result && s.result.lan_receive) {
+        if ($("lanHint")) $("lanHint").textContent = outcomeSummary;
+        log(t("lan_recv_log", { summary: outcomeSummary }));
+        refreshJournals();
+        detect();
       } else {
         log(t("job_done_log"));
       }
@@ -2002,7 +2224,7 @@ async function openInstaller(path) {
 
 const WRITE_MAINT_BUTTONS = [
   "btnGameUpdate", "btnRepair", "btnRepairFull",
-  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract", "btnDedupe", "btnDetach",
+  "btnRollback", "btnJournalRollback", "btnRemove", "btnChannelExtract", "btnDedupe", "btnDetach", "btnLanReceive",
 ];
 
 function isWriteMaintAction(action, extra) {
@@ -2053,6 +2275,12 @@ function syncLaunchState() {
   if ($("btnProfileApply")) $("btnProfileApply").disabled = locked || busy || !$("profileList").value;
   if ($("btnProfileDelete")) $("btnProfileDelete").disabled = busy || !$("profileList").value;
   if ($("btnProfileSave")) $("btnProfileSave").disabled = busy || !hasDir;
+  if ($("btnCreateShortcut")) $("btnCreateShortcut").disabled = busy || !hasDir;
+  if ($("optShortcutProfile")) {
+    const hasProf = Boolean($("profileList") && $("profileList").value);
+    $("optShortcutProfile").disabled = !hasProf;
+    if (!hasProf) $("optShortcutProfile").checked = false;
+  }
   const cards = $("cards");
   if (cards && typeof cards.querySelectorAll === "function") {
     cards.querySelectorAll(".seg").forEach((el) => { el.disabled = locked || busy; });
@@ -2289,6 +2517,338 @@ async function deleteProfile() {
   }
 }
 
+async function createDesktopShortcut() {
+  const item = selectedLaunchItem();
+  if (!item) {
+    log(t("launch_no_client"));
+    return;
+  }
+  let launchOpts = null;
+  try {
+    launchOpts = readLaunchOptions();
+  } catch (err) {
+    toast(err.message, "fail");
+    log(t("err_launch_opts_invalid", { error: err.message }));
+    return;
+  }
+  const bindProfile = Boolean($("optShortcutProfile") && $("optShortcutProfile").checked);
+  const profName = bindProfile && $("profileList") ? ($("profileList").value || "") : "";
+  const label = regionLabel(item.key, item.label);
+  const profilePart = profName ? t("shortcut_confirm_profile_part", { name: profName }) : "";
+  const ok = await ask(
+    t("shortcut_confirm_body", { label, profile: profilePart }),
+    { title: t("shortcut_confirm_title"), okText: t("shortcut_confirm_ok") },
+  );
+  if (!ok) return;
+  try {
+    const r = await call("/api/create-shortcut", {
+      target: item.game,
+      launch_options: launchOpts,
+      profile: profName,
+    });
+    log(t("shortcut_ok_log", { path: r.path }));
+    toast(t("shortcut_ok_toast", { name: r.name }), "ok");
+  } catch (err) {
+    log(t("shortcut_fail_log", { error: err.message }));
+    toast(t("shortcut_fail_toast", { error: err.message }), "fail");
+  }
+}
+
+function syncProxyUi() {
+  const mode = $("proxyMode") ? ($("proxyMode").value || "system") : "system";
+  if ($("proxyUrl")) $("proxyUrl").disabled = mode !== "custom";
+}
+
+async function loadNetworkConfig() {
+  if (!$("proxyMode")) return;
+  try {
+    const r = await call("/api/network-config", {});
+    $("proxyMode").value = r.mode || "system";
+    if ($("proxyUrl")) $("proxyUrl").value = r.url || "";
+    if ($("optAutoCdn")) $("optAutoCdn").checked = r.auto_cdn !== false;
+    syncProxyUi();
+  } catch (err) {
+  }
+}
+
+async function saveNetworkConfig() {
+  if (!$("proxyMode")) return;
+  const mode = $("proxyMode").value || "system";
+  const url = $("proxyUrl") ? ($("proxyUrl").value || "").trim() : "";
+  const autoCdn = $("optAutoCdn") ? Boolean($("optAutoCdn").checked) : true;
+  syncProxyUi();
+  if (mode === "custom" && !url) return;
+  try {
+    const r = await call("/api/network-config", { save: true, mode, url, auto_cdn: autoCdn });
+    if ($("proxyUrl") && r.url) $("proxyUrl").value = r.url;
+    if ($("networkHint")) $("networkHint").textContent = t("net_saved_toast");
+  } catch (err) {
+    const msg = t("net_save_fail", { error: err.message });
+    if ($("networkHint")) $("networkHint").textContent = msg;
+    toast(msg, "fail");
+  }
+}
+
+async function probeNetwork() {
+  const btn = $("btnProbeNetwork");
+  const hint = $("networkHint");
+  const mode = $("proxyMode") ? ($("proxyMode").value || "system") : "system";
+  const url = $("proxyUrl") ? ($("proxyUrl").value || "").trim() : "";
+  if (btn) btn.disabled = true;
+  if (hint) hint.textContent = t("net_probing");
+  try {
+    if (mode !== "custom" || url) {
+      await call("/api/network-config", {
+        save: true,
+        mode,
+        url,
+        auto_cdn: $("optAutoCdn") ? Boolean($("optAutoCdn").checked) : true,
+      });
+    }
+    const r = await call("/api/network-probe", { mode, url });
+    const items = r.results || [];
+    if (!items.length) {
+      if (hint) hint.textContent = t("net_probe_none");
+    } else {
+      const parts = items.slice(0, 4).map((item) => {
+        let host = item.host || "";
+        try { host = new URL(host).host; } catch (e) {}
+        return item.ok
+          ? t("net_probe_ok_item", { host, ms: Math.round(item.latency_ms || 0) })
+          : t("net_probe_bad_item", { host });
+      });
+      if (hint) hint.textContent = parts.join(" · ");
+      log(parts.join(" · "));
+    }
+  } catch (err) {
+    const msg = t("net_probe_fail", { error: err.message });
+    if (hint) hint.textContent = msg;
+    toast(msg, "fail");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function stopLanSharePoll() {
+  if (state.lanTimer) {
+    clearTimeout(state.lanTimer);
+    state.lanTimer = null;
+  }
+}
+
+function scheduleLanSharePoll() {
+  stopLanSharePoll();
+  if (!state.lanShare) return;
+  state.lanTimer = setTimeout(async () => {
+    state.lanTimer = null;
+    await refreshLanStatus();
+    if (state.lanShare) scheduleLanSharePoll();
+  }, 3000);
+}
+
+function renderLanShareState(info) {
+  state.lanShare = info && info.running ? info : null;
+  const running = Boolean(state.lanShare);
+  if ($("lanStatusPill")) {
+    $("lanStatusPill").textContent = t(running ? "lan_sharing" : "lan_idle");
+    $("lanStatusPill").className = running ? "pill ok" : "pill";
+  }
+  if ($("btnLanStart")) $("btnLanStart").hidden = running;
+  if ($("btnLanStop")) $("btnLanStop").hidden = !running;
+  if ($("btnLanCopy")) $("btnLanCopy").hidden = !running;
+  if ($("lanShareInfo")) {
+    $("lanShareInfo").textContent = running
+      ? t("lan_share_line", {
+        url: info.url || "",
+        pin: info.pin || "",
+        count: Number(info.file_count || 0).toLocaleString(),
+        size: gib(info.total_bytes),
+        sent: formatBytes(info.bytes_sent || 0),
+      })
+      : "";
+  }
+  if (running) scheduleLanSharePoll();
+  else stopLanSharePoll();
+}
+
+async function refreshLanStatus() {
+  if (!$("lanStatusPill")) return;
+  try {
+    const r = await call("/api/lan-status", {});
+    renderLanShareState(r);
+  } catch (err) {
+  }
+}
+
+async function startLanShare() {
+  const dir = maintTarget();
+  if (!dir) {
+    const msg = t("maint_need_dir");
+    if ($("lanShareInfo")) $("lanShareInfo").textContent = msg;
+    log(msg);
+    toast(msg, "fail");
+    return;
+  }
+  const btn = $("btnLanStart");
+  if (btn) btn.disabled = true;
+  if ($("lanShareInfo")) $("lanShareInfo").textContent = t("lan_starting_msg");
+  try {
+    const r = await call("/api/lan-start", { target: dir });
+    renderLanShareState(r);
+    log(t("lan_share_started_log", { url: r.url, pin: r.pin }));
+  } catch (err) {
+    const msg = t("lan_share_fail", { error: err.message });
+    if ($("lanShareInfo")) $("lanShareInfo").textContent = msg;
+    log(msg);
+    toast(msg, "fail");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function stopLanShare() {
+  try {
+    const r = await call("/api/lan-stop", {});
+    renderLanShareState(r);
+    log(t("lan_share_stopped_log"));
+  } catch (err) {
+    log(t("lan_share_fail", { error: err.message }));
+  }
+}
+
+async function copyLanInfo() {
+  if (!state.lanShare) return;
+  const text = `${state.lanShare.url}  PIN: ${state.lanShare.pin}`;
+  if (typeof navigator !== "undefined" && navigator.clipboard
+      && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(t("lan_copied_toast"), "ok");
+      return;
+    } catch (err) {}
+  }
+  toast(text, "ok");
+}
+
+async function probeLanSender() {
+  const url = $("lanUrl") ? ($("lanUrl").value || "").trim() : "";
+  const pin = $("lanPin") ? ($("lanPin").value || "").trim() : "";
+  if (!url || !pin) {
+    const msg = t("lan_recv_need_inputs");
+    if ($("lanHint")) $("lanHint").textContent = msg;
+    toast(msg, "fail");
+    return null;
+  }
+  try {
+    const r = await call("/api/lan-probe", { url, pin });
+    state.lanRemote = r;
+    if ($("lanTargetDir") && !($("lanTargetDir").value || "").trim() && r.folder) {
+      const baseRow = (state.installs || []).find((i) => i.installed && i.game);
+      if (baseRow && baseRow.game) {
+        const sep = baseRow.game.includes("\\") ? "\\" : "/";
+        const parts = baseRow.game.replace(/[\\/]+$/, "").split(/[\\/]/);
+        const parent = parts.length > 2 ? parts.slice(0, -2).join(sep) : parts.slice(0, -1).join(sep);
+        if (parent) $("lanTargetDir").value = `${parent}${sep}${r.folder}`;
+      }
+    }
+    const msg = t("lan_probe_ok", {
+      folder: r.folder || r.region || "",
+      count: Number(r.file_count || 0).toLocaleString(),
+      size: gib(r.total_bytes),
+    });
+    if ($("lanHint")) $("lanHint").textContent = msg;
+    log(msg);
+    return r;
+  } catch (err) {
+    const msg = t("lan_probe_fail", { error: err.message });
+    if ($("lanHint")) $("lanHint").textContent = msg;
+    toast(msg, "fail");
+    return null;
+  }
+}
+
+async function startLanReceive() {
+  if (!await ensureGameNotRunning()) return;
+  const url = $("lanUrl") ? ($("lanUrl").value || "").trim() : "";
+  const pin = $("lanPin") ? ($("lanPin").value || "").trim() : "";
+  if (!url || !pin) {
+    const msg = t("lan_recv_need_inputs");
+    if ($("lanHint")) $("lanHint").textContent = msg;
+    toast(msg, "fail");
+    return;
+  }
+  let targetDir = $("lanTargetDir") ? ($("lanTargetDir").value || "").trim() : "";
+  if (!targetDir) {
+    await probeLanSender();
+    targetDir = $("lanTargetDir") ? ($("lanTargetDir").value || "").trim() : "";
+  }
+  if (!targetDir) {
+    const msg = t("lan_recv_need_target");
+    if ($("lanHint")) $("lanHint").textContent = msg;
+    toast(msg, "fail");
+    return;
+  }
+  let dlOpts = {};
+  try {
+    dlOpts = readDownloadOptions();
+  } catch (err) {
+    toast(err.message, "fail");
+    return;
+  }
+  const ok = await ask(
+    t("lan_recv_confirm_body", { url, target: targetDir }),
+    { title: t("lan_recv_confirm_title"), okText: t("lan_recv_confirm_ok") },
+  );
+  if (!ok) return;
+
+  stopJobPoll();
+  state.jobKind = "maint";
+  state.jobLogCount = 0;
+  state.pollErrors = 0;
+  state.cancelling = false;
+  state.lastJobSnap = null;
+  setMaintDisabled(true);
+  setProgressState({
+    visible: true,
+    status: "running",
+    pct: 0,
+    indeterminate: true,
+    phase: t("phase_lan_connect"),
+    meta: "",
+    msg: t("lan_recv_starting_msg"),
+    cancellable: true,
+    instant: true,
+  });
+  try {
+    const r = await call("/api/run", {
+      action: "lan-receive",
+      url,
+      pin,
+      target: targetDir,
+      workers: dlOpts.workers,
+    });
+    state.jobId = r.id;
+    log(t("maint_started_log", { id: r.id }));
+    pollJob();
+  } catch (err) {
+    const msg = t("job_start_fail", { error: err.message });
+    log(msg);
+    setProgressState({
+      visible: true,
+      status: "error",
+      pct: 0,
+      indeterminate: false,
+      phase: t("phase_error"),
+      meta: "",
+      msg,
+      cancellable: false,
+      instant: true,
+    });
+    setMaintDisabled(false);
+    syncLaunchState();
+  }
+}
+
 async function launchGame() {
   if (state.launching || state.stopping || state.gameRunning) return;
   const select = $("launchDir");
@@ -2421,6 +2981,7 @@ const MAINT_BUTTONS = [
   "btnRepair", "btnRepairFull", "btnRollback", "btnJournalPreview", "btnJournalRollback",
   "btnRemovePreview", "btnRemove", "btnJournalClean", "btnManifests",
   "btnChannelExtract", "btnAudit", "btnDedupePreview", "btnDedupe", "btnDetachPreview", "btnDetach",
+  "btnLanReceive",
 ];
 
 function setMaintDisabled(disabled) {
@@ -2781,6 +3342,20 @@ $("pickTargetDir").addEventListener("click", () => pickDir(
   }));
 $("workers").addEventListener("change", saveDownloadSettings);
 $("limitMbps").addEventListener("change", saveDownloadSettings);
+if ($("proxyMode")) $("proxyMode").addEventListener("change", saveNetworkConfig);
+if ($("proxyUrl")) $("proxyUrl").addEventListener("change", saveNetworkConfig);
+if ($("optAutoCdn")) $("optAutoCdn").addEventListener("change", saveNetworkConfig);
+if ($("btnProbeNetwork")) $("btnProbeNetwork").addEventListener("click", probeNetwork);
+if ($("btnCreateShortcut")) $("btnCreateShortcut").addEventListener("click", createDesktopShortcut);
+if ($("btnLanStart")) $("btnLanStart").addEventListener("click", startLanShare);
+if ($("btnLanStop")) $("btnLanStop").addEventListener("click", stopLanShare);
+if ($("btnLanCopy")) $("btnLanCopy").addEventListener("click", copyLanInfo);
+if ($("btnLanProbe")) $("btnLanProbe").addEventListener("click", probeLanSender);
+if ($("btnLanReceive")) $("btnLanReceive").addEventListener("click", startLanReceive);
+if ($("pickLanTargetDir")) {
+  $("pickLanTargetDir").addEventListener("click", () => pickDir(
+    "lanTargetDir", "pickLanTargetDir", { title: t("pick_lan_target_title") }));
+}
 $("copyDiag").addEventListener("click", copyDiagnosticReport);
 $("feedbackBtn").addEventListener("click", openFeedbackDialog);
 $("fbKind").addEventListener("change", syncFeedbackFields);
@@ -2791,6 +3366,19 @@ $("fbExport").addEventListener("click", () => {
 });
 $("openDataDir").addEventListener("click", openDataDir);
 $("updateCheck").addEventListener("click", checkUpdate);
+$("updateApply").addEventListener("click", startSelfUpdate);
+$("updateCancelApply").addEventListener("click", cancelSelfUpdate);
+$("updateLink").addEventListener("click", (ev) => {
+  if (state.lastUpdate && state.lastUpdate.status === "update" && state.lastUpdate.can_self_update) {
+    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+    openUpdateDialog(state.lastUpdate, { force: true });
+  }
+});
+$("updateDlg").addEventListener("cancel", (ev) => {
+  if (_updateApplying || _updateLocked) {
+    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+  }
+});
 $("calc").addEventListener("click", calc);
 $("targetDir").addEventListener("input", () => { invalidatePlan(); renderRoute(); });
 $("run").addEventListener("click", runJob);
@@ -2897,6 +3485,7 @@ function startLifecycleStream() {
     try { es.close(); } catch (err) {}
     es = null;
   };
+  _closeLifecycleStream = closeStream;
   openStream();
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("pagehide", closeStream);
@@ -2911,6 +3500,8 @@ state.lang = detectInitialLang();
 applyI18n();
 loadDownloadSettings();
 loadLaunchOptions();
+loadNetworkConfig();
+refreshLanStatus();
 startLifecycleStream();
 detect();
 refreshUpdate();

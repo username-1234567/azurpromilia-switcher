@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import network
 from .channels import Channel
 
 # 配置只有几 KB，清单也就几十 MB；响应无限读会把内存拖垮（gzip 解压后同样限量）
@@ -126,7 +127,7 @@ class Api:
                 ts = int(time.time() * 1000)
                 req = urllib.request.Request(url, headers=self._headers(canonical, ts))
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    with network.urlopen(req, timeout=timeout) as resp:
                         body = _read_limited(resp)
                         if resp.headers.get("Content-Encoding") == "gzip":
                             with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz:
@@ -160,7 +161,7 @@ def http_get_bytes(url: str, retries: int = 3, timeout: int = 120, ua: str = "")
             url, headers={"User-Agent": ua or user_agent("1.0.0.0"), "Accept-Encoding": "identity"}
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with network.urlopen(req, timeout=timeout) as resp:
                 return _read_limited(resp)
         except Exception as exc:  # noqa: BLE001
             last = f"{type(exc).__name__}: {exc}"

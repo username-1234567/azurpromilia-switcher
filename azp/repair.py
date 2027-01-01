@@ -14,7 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import fetch, hardlinks, hashes, native, plan
+from . import fetch, hardlinks, hashes, native, network, plan
 from .journal import Entry
 
 
@@ -394,8 +394,13 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                     _notify("下载修复", snap[0], total_work_files, snap[1], total_work_bytes,
                             f"下载 {snap[2]:,}/{len(to_fetch):,}")
 
+            orig_url = _url(manifest, info)
+            dl_url = (
+                network.rewrite_url_host(orig_url, cand_set, best_cdn)
+                if best_cdn else orig_url
+            )
             ok, msg = fetch.download_one(
-                pool, _url(manifest, info), dest,
+                pool, dl_url, dest,
                 info["size"], info["md5"], kind, journal=journal,
                 cancel_event=cancel_event, on_progress=_on_chunk,
                 limiter=limiter, release_progress=False,
@@ -424,7 +429,13 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
             if ok and (current % 20 == 0 or current == len(to_fetch)):
                 print(f"  下载 {current}/{len(to_fetch)}", flush=True)
 
+        best_cdn = ""
+        cand_set: set[str] = set()
         if to_fetch and not (cancel_event is not None and cancel_event.is_set()):
+            cand_hosts = network.cdn_candidates(manifest)
+            if len(cand_hosts) >= 2 and network.get_config().get("auto_cdn", True):
+                best_cdn, _ = network.select_fastest_cdn(manifest, sample_url=_url(manifest, files[to_fetch[0]]))
+                cand_set = {h.lower() for h in cand_hosts}
             _notify("下载修复", done_files, total_work_files, done_bytes, total_work_bytes,
                     f"开始下载 {len(to_fetch):,} 个文件")
             with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:

@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, detect, journal, paths, update
+from .. import __version__, detect, journal, lan, network, paths, update
 from . import backend, channels_swap, jobs
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -84,6 +84,8 @@ ROUTES = {
     "/api/detect": backend.detect_all,
     "/api/update-status": lambda payload: update.status(),
     "/api/update-check": lambda payload: update.check(manual=True),
+    "/api/update-progress": lambda payload: update.apply_status(),
+    "/api/update-cancel": lambda payload: update.cancel_apply(),
     "/api/add-launcher": backend.add_launcher,
     "/api/pick-dir": backend.pick_dir,
     "/api/plan": backend.plan_preview,
@@ -100,6 +102,13 @@ ROUTES = {
     "/api/profile-save": backend.profile_save,
     "/api/profile-apply": backend.profile_apply,
     "/api/profile-delete": backend.profile_delete,
+    "/api/network-config": backend.network_config,
+    "/api/network-probe": backend.network_probe,
+    "/api/create-shortcut": backend.create_shortcut,
+    "/api/lan-start": backend.lan_start,
+    "/api/lan-stop": backend.lan_stop,
+    "/api/lan-status": backend.lan_status,
+    "/api/lan-probe": backend.lan_probe,
     "/api/channel-info": backend.channel_info,
     "/api/journals": backend.journal_list,
     "/api/regions": backend.regions_info,
@@ -269,12 +278,25 @@ class Handler(BaseHTTPRequestHandler):
             if tracker is not None:
                 tracker.disconnect()
 
+    def _handle_update_apply(self, payload: dict) -> dict:
+        starter = getattr(self.server, "start_self_update", None)
+        if callable(starter):
+            return starter()
+        return update.start_apply(
+            data_dir=str(payload.get("out") or getattr(self.server, "default_out", "") or paths.default_data_dir()),
+            fixed_port=int(getattr(self.server, "fixed_port", 0) or 0),
+            disconnect_timeout=float(getattr(self.server, "disconnect_timeout", DEFAULT_DISCONNECT_TIMEOUT)),
+            is_job_running=jobs.is_running,
+            on_before_replace=lan.stop_share,
+        )
+
     def do_POST(self) -> None:  # noqa: N802
         threading.current_thread()._azp_http = True  # type: ignore[attr-defined]
         if not self._token_ok({}):
             self._json(403, {"ok": False, "error": "forbidden"})
             return
-        handler = ROUTES.get(urlparse(self.path).path)
+        route_path = urlparse(self.path).path
+        handler = self._handle_update_apply if route_path == "/api/update-apply" else ROUTES.get(route_path)
         if handler is None:
             self._json(404, {"ok": False, "error": "not found"})
             return
@@ -311,20 +333,47 @@ def serve(
     port: int = 0,
     open_browser: bool = True,
     disconnect_timeout: float = DEFAULT_DISCONNECT_TIMEOUT,
+    handoff_file: str | None = None,
+    wait_pid: int = 0,
 ) -> int:
+    if wait_pid > 0:
+        update.wait_for_pid_exit(wait_pid)
+    update.cleanup_stale_files()
+
     data_dir = Path(out) if out else paths.default_data_dir()
     detect.MANUAL_FILE = data_dir / "launchers.json"
     journal.JOURNAL_DIR = data_dir / "journal"
     journal.BACKUP_DIR = data_dir / "backup"
     channels_swap.SOURCE_DIR = data_dir / "cn_sources"
     channels_swap.BACKUP_DIR = data_dir / "backup" / "channel"
+    network.load_config(data_dir)
 
     tracker = _ClientTracker(timeout=disconnect_timeout)
     httpd = _GuiHTTPServer(("127.0.0.1", port), Handler)
     httpd.default_out = str(data_dir)  # type: ignore[attr-defined]
     httpd.client_tracker = tracker  # type: ignore[attr-defined]
+    httpd.fixed_port = int(port or 0)  # type: ignore[attr-defined]
+    httpd.disconnect_timeout = float(disconnect_timeout)  # type: ignore[attr-defined]
+
+    def _schedule_shutdown(delay: float = 2.0) -> None:
+        def _stop() -> None:
+            tracker.stop_event.set()
+            httpd.shutdown()
+        threading.Timer(max(0.2, float(delay)), _stop).start()
+
+    httpd.start_self_update = lambda: update.start_apply(  # type: ignore[attr-defined]
+        data_dir=str(data_dir),
+        fixed_port=int(port or 0),
+        disconnect_timeout=float(disconnect_timeout),
+        is_job_running=jobs.is_running,
+        on_before_replace=lan.stop_share,
+        on_restarted=lambda: _schedule_shutdown(2.0),
+    )
+
     update.start_auto()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/?token={TOKEN}"
+    if handoff_file:
+        update.write_handoff_file(handoff_file, url, __version__)
     print(f"界面地址：{url}", flush=True)
     print(f"数据目录：{data_dir.resolve()}", flush=True)
     if tracker.timeout > 0:
@@ -335,7 +384,9 @@ def serve(
 
     def _watch_clients() -> None:
         while not tracker.stop_event.wait(0.25):
-            should_stop, log_wait = tracker.should_shutdown(job_running=jobs.is_running())
+            should_stop, log_wait = tracker.should_shutdown(
+                job_running=jobs.is_running() or update.is_updating()
+            )
             if log_wait:
                 print("浏览器已断开，等待当前后台任务完成后自动退出…", flush=True)
             if should_stop:
@@ -356,5 +407,6 @@ def serve(
         print("\n已停止。")
     finally:
         tracker.stop_event.set()
+        lan.stop_share()
         httpd.server_close()
     return 0

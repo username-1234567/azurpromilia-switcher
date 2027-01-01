@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import network
 from .manifest import cache_matches, read_cache
 
 GAME_TAG = "AZUPRO_JP"
@@ -134,7 +135,7 @@ def _get(path: str, timeout: int = 30, retries: int = _DEFAULT_RETRIES) -> dict:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with network.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(_read_response(resp).decode("utf-8", "replace"))
         except YostarError:
             raise
@@ -180,7 +181,7 @@ def _download_manifest_json(urls: list[str], timeout: int = 120,
                 headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with network.urlopen(req, timeout=timeout) as resp:
                     raw = json.loads(_read_response(resp).decode("utf-8", "replace"))
                 if not isinstance(raw, dict):
                     raise YostarError("清单内容不是有效 JSON 对象")
@@ -345,6 +346,7 @@ def fetch(out_dir: Path, force: bool = False) -> dict:
         "file_count": len(files),
         "dir_count": 0,
         "cdn_host": cdn,
+        "cdn_hosts": network.extract_cdn_hosts([cdn, cfg["cdn"], cfg.get("cdn_backup") or ""]),
         "source": source,
         "game_folder_name": FOLDER,
         "basis": source,

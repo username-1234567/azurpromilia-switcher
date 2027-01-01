@@ -15,7 +15,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from .. import fetch, game_update, hardlinks, indexfile, journal, link, manifest as manifest_mod, paths, preflight, remove, repair, yostar
+from .. import fetch, game_update, hardlinks, indexfile, journal, lan, link, manifest as manifest_mod, network, paths, preflight, remove, repair, update, yostar
 from . import backend, channels_swap, plans
 
 MAX_RETAINED_JOBS = 20
@@ -43,13 +43,13 @@ class _JobStdoutProxy(io.TextIOBase):
 
     def write(self, text: str) -> int:
         cur = threading.current_thread()
-        if getattr(cur, "_azp_http", False) or cur.name == "azp-update-check":
+        if getattr(cur, "_azp_http", False) or cur.name in ("azp-update-check", "azp-self-update", "azp-update-cleanup"):
             return self._original.write(text)
         return self._writer.write(text)
 
     def flush(self) -> None:
         cur = threading.current_thread()
-        if getattr(cur, "_azp_http", False) or cur.name == "azp-update-check":
+        if getattr(cur, "_azp_http", False) or cur.name in ("azp-update-check", "azp-self-update", "azp-update-cleanup"):
             try:
                 self._original.flush()
             except Exception:  # noqa: BLE001
@@ -74,7 +74,7 @@ def _capture_job_stdout(job: "Job"):
 
 
 _CANCELLABLE_ACTIONS = {
-    "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests",
+    "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests", "lan-receive",
 }
 
 _PHASE_KEYS = {
@@ -110,6 +110,9 @@ _PHASE_KEYS = {
     "硬链接去重": "dedupe",
     "预览解除硬链接": "detach_scan",
     "解除硬链接": "detach",
+    "连接局域网发送端": "lan_connect",
+    "核对本地可复用文件": "lan_scan",
+    "局域网接收": "lan_receive",
     "提取渠道源": "channel_extract",
     "切换渠道": "channel_switch",
     "还原渠道备份": "channel_restore",
@@ -398,6 +401,8 @@ def _kind_for_action(action: str) -> str:
 
 def start(payload: dict) -> dict:
     global _CURRENT
+    if update.is_updating():
+        raise RuntimeError("正在更新工具本体，请等待完成后再执行任务")
     action = str(payload.get("action") or "switch")
     if payload.get("workers") not in (None, "") or payload.get("jobs") not in (None, ""):
         fetch.parse_workers(
@@ -595,10 +600,11 @@ def _execute(job: Job, payload: dict) -> None:
     limit_text = f"限速 {max_bps / 2**20:.2f} MB/s" if max_bps > 0 else "不限速"
     job.log(f"下载设置：并发 {workers}，{limit_text}")
     total_dl_files = stats.download_files
+    cdn_hosts = network.cdn_candidates(target_man, out / data["target_key"])
     result = fetch.run(rows, target_dir, workers=workers, journal=entry,
                        on_change=lambda s: _on_fetch(job, s, total_dl_files),
                        cancel_event=job.cancel_event,
-                       max_bps=max_bps)
+                       max_bps=max_bps, cdn_hosts=cdn_hosts)
     if _stop_if_cancelled(job):
         return
     if result.failed:
@@ -1080,6 +1086,38 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             prefix = "扫描不完整，" if dry else ""
             raise RuntimeError(f"{prefix}{len(res.failed)} 个目录或文件处理失败")
         job.set_state(result={"detach": res.to_dict()})
+        code = 0
+    elif action == "lan-receive":
+        job.set_state(phase="连接局域网发送端", phase_key="lan_connect", indeterminate=True, cancellable=True)
+        url = str(payload.get("url") or "").strip()
+        pin = str(payload.get("pin") or "").strip()
+        workers, _max_bps = _resolve_download_options(payload)
+        share_dirs: list[Path] = []
+        for row in backend._install_rows():
+            if row.get("installed") and row.get("game"):
+                share_dirs.append(Path(row["game"]))
+        entry = journal.Entry("lan-receive", target)
+
+        def _on_lan_progress(phase: str, done_f: int, total_f: int,
+                             done_b: int, total_b: int, msg: str) -> None:
+            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg, rate_phases=("局域网接收",))
+
+        res = lan.receive_from_lan(
+            url,
+            pin,
+            target,
+            share_dirs=share_dirs,
+            workers=min(32, workers),
+            journal=entry,
+            cache=out / "cache" / "crc64.json",
+            cancel_event=job.cancel_event,
+            on_progress=_on_lan_progress,
+        )
+        if _stop_if_cancelled(job):
+            return
+        if res.get("failed"):
+            raise RuntimeError(f"局域网接收有 {res['failed']} 个文件失败，请重试")
+        job.set_state(result={"lan_receive": res})
         code = 0
     elif action == "remove":
         dry = bool(payload.get("dry"))

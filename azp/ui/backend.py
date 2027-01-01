@@ -16,7 +16,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .. import __version__, channels, detect, fetch, journal, manifest, paths, plan, preflight, profiles, regions, yostar
+from .. import __version__, channels, detect, fetch, journal, lan, manifest, network, paths, plan, preflight, profiles, regions, shortcuts, yostar
 from ..api import Api
 from . import channels_swap, plans
 
@@ -1098,3 +1098,160 @@ def journal_list(payload: dict) -> dict:
         if len(entries) >= 50:
             break
     return {"target": raw, "entries": entries}
+
+
+def network_config(payload: dict) -> dict:
+    """读取或保存代理与 CDN 自动择优配置。"""
+    out = Path(payload.get("out") or paths.default_data_dir())
+    if payload.get("save") or "mode" in payload or "url" in payload or "auto_cdn" in payload:
+        cur = network.load_config(out)
+        mode = str(payload.get("mode") if "mode" in payload else cur["mode"])
+        url = str(payload.get("url") if "url" in payload else cur["url"])
+        auto_cdn = bool(payload.get("auto_cdn") if "auto_cdn" in payload else cur["auto_cdn"])
+        cfg = network.save_config(out, mode=mode, url=url, auto_cdn=auto_cdn)
+    else:
+        cfg = network.load_config(out)
+    return {
+        "mode": cfg["mode"],
+        "url": cfg["url"],
+        "auto_cdn": cfg["auto_cdn"],
+        "display_url": network.redact_proxy(str(cfg["url"])),
+    }
+
+
+def network_probe(payload: dict) -> dict:
+    """测试当前（或临时传入的）代理连通性与各区候选 CDN 延迟。"""
+    out = Path(payload.get("out") or paths.default_data_dir())
+    if "mode" in payload or "url" in payload:
+        mode, url = network.parse_proxy(
+            str(payload.get("mode") or ""),
+            str(payload.get("url") or ""),
+        )
+    else:
+        cfg = network.load_config(out)
+        mode, url = str(cfg["mode"]), str(cfg["url"])
+
+    hosts: list[str] = []
+    host_labels: dict[str, str] = {}
+    region_filter = str(payload.get("region") or "").strip().lower()
+    keys_to_check = [region_filter] if region_filter else ["cn", "global", "jp", "bili"]
+    for key in keys_to_check:
+        rdir = out / key
+        man = manifest.read_cache(rdir / "manifest.json")
+        for h in network.cdn_candidates(man, region_dir=rdir):
+            if h not in hosts:
+                hosts.append(h)
+                host_labels[h] = key
+    if not hosts:
+        for reg in regions.load():
+            for dom in reg.domains or []:
+                for h in network.extract_cdn_hosts([dom]):
+                    if h not in hosts:
+                        hosts.append(h)
+                        host_labels[h] = reg.key
+        for h in network.extract_cdn_hosts([yostar.API]):
+            if h not in hosts:
+                hosts.append(h)
+                host_labels[h] = "jp"
+
+    results = network.probe_cdns(hosts[:8], timeout=5.0, proxy_override=(mode, url))
+    for item in results:
+        item["region"] = host_labels.get(item["host"], "")
+    return {
+        "mode": mode,
+        "display_url": network.redact_proxy(url),
+        "results": results,
+    }
+
+
+def create_shortcut(payload: dict) -> dict:
+    """在桌面生成直启游戏快捷方式（可选联动注册表配置快照与 Unity 参数）。"""
+    raw = str(payload.get("target") or "").strip()
+    if not raw:
+        raise ValueError("请先选择已安装的客户端目录")
+    target = Path(raw).resolve()
+    matched = None
+    for row in _install_rows():
+        if row.get("installed") and row.get("game"):
+            try:
+                if Path(row["game"]).resolve() == target:
+                    matched = row
+                    break
+            except OSError:
+                continue
+    if matched is None:
+        raise ValueError("只允许为已检测到的客户端生成桌面快捷方式")
+
+    out = Path(payload.get("out") or paths.default_data_dir())
+    key = str(matched.get("key") or "cn")
+    label = str(matched.get("label") or key)
+    profile_name = str(payload.get("profile") or "").strip()
+    if profile_name:
+        norm_region = profiles.normalize_region(key)
+        clean_prof = profiles.normalize_name(profile_name)
+        pfile = (out / "profiles" / norm_region / f"{clean_prof}.reg").resolve()
+        if not pfile.is_file():
+            raise ValueError(f"找不到配置快照：{clean_prof}")
+        profile_name = clean_prof
+
+    exe, base_args = _resolve_launch_command(matched, target, out)
+    unity_args = parse_launch_options(payload.get("launch_options"))
+    spec = shortcuts.build_shortcut_spec(
+        game_dir=target,
+        region_key=key,
+        region_label=label,
+        game_exe=exe,
+        base_args=base_args,
+        unity_args=unity_args,
+        profile_name=profile_name,
+        data_dir=out,
+        name=str(payload.get("name") or "").strip(),
+    )
+    lnk = shortcuts.create_shortcut(spec)
+    return {
+        "name": spec["name"],
+        "path": str(lnk),
+        "profile": profile_name,
+    }
+
+
+def lan_start(payload: dict) -> dict:
+    raw = str(payload.get("target") or "").strip()
+    if not raw:
+        raise ValueError("请先在「维护目录」中选择要分享的已安装客户端")
+    target = Path(raw).resolve()
+    matched = None
+    for row in _install_rows():
+        if row.get("installed") and row.get("game"):
+            try:
+                if Path(row["game"]).resolve() == target:
+                    matched = row
+                    break
+            except OSError:
+                continue
+    if matched is None:
+        raise ValueError("只允许分享已检测到的客户端目录")
+    return lan.start_share(target, region=str(matched.get("key") or ""))
+
+
+def lan_stop(payload: dict | None = None) -> dict:
+    return lan.stop_share()
+
+
+def lan_status(payload: dict | None = None) -> dict:
+    return lan.share_status()
+
+
+def lan_probe(payload: dict) -> dict:
+    url = str(payload.get("url") or "").strip()
+    pin = str(payload.get("pin") or "").strip()
+    info = lan.fetch_lan_info(url, pin)
+    return {
+        "url": lan.normalize_lan_url(url),
+        "region": info.get("region") or "",
+        "folder": info.get("folder") or "",
+        "version": info.get("version") or "",
+        "hash_kind": info.get("hash_kind") or "md5",
+        "file_count": int(info.get("file_count") or len(info.get("files") or {})),
+        "total_bytes": int(info.get("total_bytes") or 0),
+    }

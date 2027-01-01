@@ -47,14 +47,37 @@ const pickDirRequests = [];
 const launchRequests = [];
 const openRequests = [];
 const profileRequests = [];
+const networkRequests = [];
+const shortcutRequests = [];
+const lanRequests = [];
 let statusRequests = 0;
 let stopRequests = 0;
 let migrateRequests = 0;
 let cancelRequests = 0;
+let updateApplyRequests = 0;
+let updateCancelRequests = 0;
+let updateProgressQueue = [];
 let runErrorOnce = "";
 let jobPollHandler = null;
 let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
+  if (path === "/api/update-apply") {
+    updateApplyRequests += 1;
+    const next = updateProgressQueue.length
+      ? updateProgressQueue.shift()
+      : { status: "downloading", downloaded: 1024, total: 4096, pct: 25, speed: 1024 };
+    return Promise.resolve({ json: async () => ({ ok: true, ...next }) });
+  }
+  if (path === "/api/update-progress") {
+    const next = updateProgressQueue.length
+      ? updateProgressQueue.shift()
+      : { status: "restarted", handoff_url: "http://127.0.0.1:59999/?token=next-token" };
+    return Promise.resolve({ json: async () => ({ ok: true, ...next }) });
+  }
+  if (path === "/api/update-cancel") {
+    updateCancelRequests += 1;
+    return Promise.resolve({ json: async () => ({ ok: true, cancelled: true, status: "downloading" }) });
+  }
   if (path === "/api/run") {
     if (runErrorOnce) {
       const errMsg = runErrorOnce;
@@ -99,6 +122,77 @@ const fetch = (path, options) => {
     const body = JSON.parse(options.body);
     profileRequests.push({ path, body });
     return Promise.resolve({ json: async () => ({ ok: true, name: body.name, profiles: [] }) });
+  }
+  if (path === "/api/network-config") {
+    const body = JSON.parse(options.body);
+    networkRequests.push({ path, body });
+    return Promise.resolve({
+      json: async () => ({
+        ok: true,
+        mode: body.mode || "system",
+        url: body.url || "",
+        auto_cdn: body.auto_cdn !== false,
+      }),
+    });
+  }
+  if (path === "/api/network-probe") {
+    const body = JSON.parse(options.body);
+    networkRequests.push({ path, body });
+    return Promise.resolve({
+      json: async () => ({
+        ok: true,
+        mode: body.mode || "custom",
+        results: [{ host: "https://cdn-fast.example", ok: true, latency_ms: 42.3, status: 200 }],
+      }),
+    });
+  }
+  if (path === "/api/create-shortcut") {
+    const body = JSON.parse(options.body);
+    shortcutRequests.push(body);
+    return Promise.resolve({
+      json: async () => ({
+        ok: true,
+        name: "蓝色星原 - 国服",
+        path: "C:/Desktop/蓝色星原 - 国服.lnk",
+        profile: body.profile || "",
+      }),
+    });
+  }
+  if (path === "/api/lan-status") {
+    return Promise.resolve({ json: async () => ({ ok: true, running: false }) });
+  }
+  if (path === "/api/lan-start") {
+    const body = JSON.parse(options.body);
+    lanRequests.push({ path, body });
+    return Promise.resolve({
+      json: async () => ({
+        ok: true,
+        running: true,
+        url: "http://192.168.1.25:54321",
+        pin: "482916",
+        folder: "AzurPromilia_Game",
+        file_count: 100,
+        total_bytes: 2 * 2 ** 30,
+        bytes_sent: 0,
+      }),
+    });
+  }
+  if (path === "/api/lan-stop") {
+    lanRequests.push({ path });
+    return Promise.resolve({ json: async () => ({ ok: true, running: false }) });
+  }
+  if (path === "/api/lan-probe") {
+    const body = JSON.parse(options.body);
+    lanRequests.push({ path, body });
+    return Promise.resolve({
+      json: async () => ({
+        ok: true,
+        url: "http://192.168.1.25:54321",
+        folder: "AzurPromilia_TC_game",
+        file_count: 50,
+        total_bytes: 3 * 2 ** 30,
+      }),
+    });
   }
   if (path === "/api/detect") {
     return Promise.resolve({ json: async () => ({ ok: true, installs: [], defaults: {}, legacy_out: "", data_dir: "C:/AppData/azp", version_changes: [] }) });
@@ -873,6 +967,122 @@ async function main() {
   });
   assert.strictEqual(elements.progressBox.dataset.status, "warn");
   assert.match(elements.jobMsg.textContent, /同盘不足 2 个可用客户端/);
+
+  // 代理配置与 CDN 测速
+  elements.proxyMode.value = "custom";
+  elements.proxyUrl.value = "socks5://127.0.0.1:1080";
+  elements.optAutoCdn.checked = true;
+  await context.saveNetworkConfig();
+  assert.strictEqual(elements.proxyUrl.disabled, false);
+  await context.probeNetwork();
+  assert.ok(networkRequests.some((r) => r.path === "/api/network-probe" && r.body.url === "socks5://127.0.0.1:1080"));
+  assert.match(elements.networkHint.textContent, /cdn-fast\.example 42ms/);
+
+  // 桌面快捷方式生成（联动快照）
+  vm.runInContext(`
+    state.gameRunning = false;
+    state.installs = [{ key: "cn", label: "国服", game: "D:/CN/AzurPromilia_Game", installed: true }];
+  `, context);
+  elements.launchDir.value = "D:/CN/AzurPromilia_Game";
+  elements.profileList.value = "main_acc";
+  elements.optShortcutProfile.checked = true;
+  await context.createDesktopShortcut();
+  assert.strictEqual(shortcutRequests.length, 1);
+  assert.strictEqual(shortcutRequests[0].target, "D:/CN/AzurPromilia_Game");
+  assert.strictEqual(shortcutRequests[0].profile, "main_acc");
+
+  // 局域网快传：开启分享、校验远端、发起接收任务与结果渲染
+  elements.maintDir.value = "D:/CN/AzurPromilia_Game";
+  await context.startLanShare();
+  assert.strictEqual(elements.btnLanStart.hidden, true);
+  assert.strictEqual(elements.btnLanStop.hidden, false);
+  assert.match(elements.lanShareInfo.textContent, /192\.168\.1\.25:54321/);
+  await context.stopLanShare();
+  assert.strictEqual(elements.btnLanStart.hidden, false);
+
+  elements.lanUrl.value = "http://192.168.1.25:54321";
+  elements.lanPin.value = "482916";
+  elements.lanTargetDir.value = "";
+  await context.probeLanSender();
+  assert.strictEqual(elements.lanTargetDir.value, "D:/AzurPromilia_TC_game");
+  await context.startLanReceive();
+  const lanReq = requests[requests.length - 1];
+  assert.strictEqual(lanReq.action, "lan-receive");
+  assert.strictEqual(lanReq.pin, "482916");
+  assert.strictEqual(lanReq.target, "D:/AzurPromilia_TC_game");
+
+  context.renderJobProgress({
+    id: "j-lan-done", kind: "maint", action: "lan-receive", status: "done",
+    phase: "完成", phase_key: "done",
+    result: {
+      lan_receive: { linked: 80, downloaded: 12, downloaded_bytes: 2 * 2 ** 30, skipped: 5 },
+    },
+  });
+  assert.match(elements.jobMsg.textContent, /硬链接复用 80/);
+
+  // 程序内自更新：可自动更新弹窗、进度渲染、取消与同标签页无缝交接
+  context.renderUpdate({
+    status: "update",
+    current: "0.5.0",
+    latest: "v0.6.0",
+    url: "https://github.com/username-1234567/azurpromilia-switcher/releases/tag/v0.6.0",
+    can_self_update: true,
+    asset_size: 16 * 1024 * 1024,
+  });
+  assert.strictEqual(elements.updateLink.textContent, "更新新版");
+
+  elements.updateApply.focus = () => {};
+  context.openUpdateDialog({
+    status: "update",
+    current: "0.5.0",
+    latest: "v0.6.0",
+    url: "https://github.com/username-1234567/azurpromilia-switcher/releases/tag/v0.6.0",
+    can_self_update: true,
+    asset_size: 16 * 1024 * 1024,
+  }, { force: true });
+  assert.strictEqual(elements.updateApply.hidden, false);
+  assert.strictEqual(elements.updateDownload.className, "ghost");
+  assert.strictEqual(elements.updateDownload.textContent, "手动下载");
+  assert.match(elements.updateBody.textContent, /16\.0 MiB/);
+
+  let replacedUrl = "";
+  context.window = { location: { replace: (u) => { replacedUrl = u; } } };
+  vm.runInContext(`_closeLifecycleStream = () => { globalThis.__streamClosed = true; };`, context);
+  context.renderSelfUpdateProgress({
+    status: "downloading",
+    downloaded: 8 * 1024 * 1024,
+    total: 16 * 1024 * 1024,
+    pct: 50,
+    speed: 4 * 1024 * 1024,
+  });
+  assert.strictEqual(elements.updateProgress.hidden, false);
+  assert.strictEqual(elements.updateCancelApply.hidden, false);
+  assert.match(elements.updateMeta.textContent, /50%/);
+
+  await context.cancelSelfUpdate();
+  assert.strictEqual(updateCancelRequests, 1);
+
+  context.renderSelfUpdateProgress({ status: "error", error: "SHA-256 校验不匹配" });
+  assert.strictEqual(elements.updateError.hidden, false);
+  assert.match(elements.updateError.textContent, /SHA-256/);
+  assert.strictEqual(elements.updateApply.textContent, "重试");
+  assert.strictEqual(elements.updateDownload.hidden, false);
+
+  updateProgressQueue = [
+    { status: "downloading", downloaded: 1024, total: 4096, pct: 25, speed: 1024 },
+    { status: "restarted", handoff_url: "http://127.0.0.1:59999/?token=next-token" },
+  ];
+  await context.startSelfUpdate();
+  assert.strictEqual(updateApplyRequests, 1);
+  const origTimeout = context.setTimeout;
+  context.setTimeout = (fn) => { fn(); return 1; };
+  try {
+    await context.pollSelfUpdate();
+  } finally {
+    context.setTimeout = origTimeout;
+  }
+  assert.strictEqual(context.__streamClosed, true);
+  assert.strictEqual(replacedUrl, "http://127.0.0.1:59999/?token=next-token");
 
   console.log("UI runtime OK");
 }

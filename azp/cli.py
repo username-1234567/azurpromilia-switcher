@@ -23,13 +23,14 @@ from . import (
     link,
     manifest,
     native,
+    network,
     paths,
-
     plan,
     preflight,
     regions,
     remove,
     repair,
+    update,
     yostar,
 )
 from .api import Api
@@ -591,6 +592,42 @@ def cmd_rollback(args) -> int:
     return 0
 
 
+def cmd_launch(args) -> int:
+    """直启指定客户端（可选先切换注册表配置快照），供桌面快捷方式或命令行调用。"""
+    from . import profiles as profiles_mod
+    from .ui import backend as ui_backend
+
+    out = Path(args.out) if args.out else paths.default_data_dir()
+    target = Path(args.target).resolve()
+    if not target.is_dir():
+        print(f"客户端目录不存在：{target}")
+        return 1
+
+    running = ui_backend._active_game_names()
+    if running:
+        print(f"检测到游戏正在运行（{', '.join(running)}），不能同时启动多个区")
+        return 1
+
+    key = (args.region or "").strip().lower()
+    kind = "yostar" if (key == "jp" or target.name == yostar.FOLDER) else "manjuu"
+    if not key:
+        key = "jp" if kind == "yostar" else ("global" if target.name == "AzurPromilia_TC_game" else "cn")
+
+    if args.profile:
+        profiles_mod.apply_profile(key, args.profile, out / "profiles", game_dir=target)
+
+    exe, launch_args = ui_backend._resolve_launch_command({"key": key, "kind": kind}, target, out)
+    extra = list(args.extra or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    for opt in extra:
+        if opt == "-popupwindow" and "-popupwindow" in launch_args:
+            continue
+        launch_args.append(opt)
+    ui_backend._spawn_detached(exe, launch_args, target)
+    return 0
+
+
 def cmd_gui(args) -> int:
     """启动本地图形界面，复用 CLI 的检测与计划逻辑。"""
     from .ui.server import serve
@@ -600,7 +637,108 @@ def cmd_gui(args) -> int:
         port=args.port,
         open_browser=not args.no_browser,
         disconnect_timeout=args.disconnect_timeout,
+        handoff_file=getattr(args, "handoff_file", None),
+        wait_pid=int(getattr(args, "wait_pid", 0) or 0),
     )
+
+
+def cmd_self_update(args) -> int:
+    """检查并自动下载、校验和替换当前 azp.exe。"""
+    data_dir = Path(args.out) if args.out else paths.default_data_dir()
+    network.load_config(data_dir)
+    update.cleanup_stale_files()
+
+    if args.check:
+        res = update.check(manual=True)
+        if res.get("status") == "error":
+            print(res.get("error") or "检查更新失败")
+            return 1
+        print(f"当前版本：{res.get('current', __version__)}")
+        print(f"最新版本：{res.get('latest', __version__)}")
+        if res.get("status") == "update":
+            size = int(res.get("asset_size") or 0)
+            if size > 0:
+                print(f"安装包大小：{size / (1024 * 1024):.1f} MiB")
+            if res.get("can_self_update"):
+                print("支持程序内自动更新：运行 `azp self-update` 即可下载校验并替换。")
+            else:
+                print(f"发布页面：{res.get('url', update.RELEASE_URL)}")
+        else:
+            print("已是最新版本。")
+        return 0
+
+    cap = update.self_update_capability()
+    if not cap["supported"]:
+        print(cap["message"] or "当前环境不支持自动替换更新")
+        print(f"请手动前往发布页下载：{update.RELEASE_URL}")
+        return 1
+
+    if not args.yes:
+        info = update.check(manual=True)
+        if info.get("status") == "error":
+            print(info.get("error") or "检查更新失败")
+            return 1
+        if info.get("status") != "update" and not args.force:
+            print(f"当前版本 {__version__} 已是最新（最新 {info.get('latest', __version__)}）。")
+            return 0
+        size = int(info.get("asset_size") or 0)
+        size_note = f"（{size / (1024 * 1024):.1f} MiB）" if size > 0 else ""
+        print(f"准备将 {cap['exe_path']} 从 {__version__} 更新到 {info.get('latest')}{size_note}")
+        answer = input("确认下载校验并替换？[y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("已取消。")
+            return 0
+
+    last_stage = ""
+
+    def _on_stage(stage: str, extra: dict) -> None:
+        nonlocal last_stage
+        if stage == "downloading":
+            dl = int(extra.get("downloaded") or 0)
+            total = int(extra.get("total") or 0)
+            spd = float(extra.get("speed") or 0.0)
+            if total > 0:
+                pct = min(100.0, dl * 100.0 / total)
+                print(
+                    f"\r下载中：{pct:5.1f}%  {dl / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MiB  "
+                    f"({spd / (1024 * 1024):.1f} MiB/s)   ",
+                    end="",
+                    flush=True,
+                )
+            elif last_stage != "downloading":
+                print("正在下载新版 azp.exe…", flush=True)
+        else:
+            if last_stage == "downloading":
+                print("", flush=True)
+            labels = {
+                "preparing": "正在获取最新版本信息…",
+                "verifying": "正在校验 SHA-256 与启动冒烟…",
+                "replacing": "正在替换 azp.exe…",
+            }
+            if stage in labels and stage != last_stage:
+                print(labels[stage], flush=True)
+        last_stage = stage
+
+    try:
+        res = update.apply_update_sync(
+            force=bool(args.force),
+            skip_run_check=bool(args.no_verify_run),
+            on_stage=_on_stage,
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        if last_stage == "downloading":
+            print("", flush=True)
+        print(f"自更新失败：{exc}")
+        print(f"可手动下载：{update.RELEASE_URL}")
+        return 1
+
+    if last_stage == "downloading":
+        print("", flush=True)
+    if not res.get("updated"):
+        print(f"当前版本 {__version__} 已是最新（最新 {res.get('latest', __version__)}）。")
+        return 0
+    print(f"已更新到 {res['latest']}（SHA-256: {res['sha256'][:16]}…），下次启动生效。")
+    return 0
 
 
 def cmd_quickstart(args) -> int:
@@ -1190,7 +1328,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="浏览器断开后自动退出的秒数，默认 5（设 0 关闭自动退出）",
     )
+    gu.add_argument("--handoff-file", default=None, help=argparse.SUPPRESS)
+    gu.add_argument("--wait-pid", type=int, default=0, help=argparse.SUPPRESS)
     gu.set_defaults(func=cmd_gui)
+
+    su = sub.add_parser("self-update", help="检查并自动下载、校验和替换当前 azp.exe")
+    su.add_argument("--check", action="store_true", help="仅检查版本，不下载替换")
+    su.add_argument("--yes", "-y", action="store_true", help="跳过确认，直接下载替换")
+    su.add_argument("--force", action="store_true", help="即使已是最新也重新下载并替换")
+    su.add_argument("--no-verify-run", action="store_true", help="跳过新版 --version 冒烟校验")
+    su.add_argument("--out", default=None, help="自定义数据目录（用于读取代理设置）")
+    su.set_defaults(func=cmd_self_update)
 
     m = sub.add_parser("manifests", help="抓取各区逐文件清单")
     m.add_argument("--out", default=default_out)
@@ -1304,10 +1452,19 @@ def build_parser() -> argparse.ArgumentParser:
     dd.add_argument("--dry-run", action="store_true", help="仅预览可去重文件数与预计释放空间，不改动文件")
     dd.add_argument("--yes", action="store_true", help="跳过确认")
     dd.set_defaults(func=cmd_dedupe)
+
+    ln = sub.add_parser("launch", help="直启客户端（可选先应用注册表配置快照，供桌面快捷方式使用）")
+    ln.add_argument("--target", required=True, help="客户端游戏目录")
+    ln.add_argument("--region", default="", help="区服代号（cn/bili/global/jp）")
+    ln.add_argument("--profile", default="", help="启动前应用的本地配置快照名称")
+    ln.add_argument("--out", default=None, help="自定义数据目录")
+    ln.add_argument("extra", nargs=argparse.REMAINDER, help="透传给游戏的附加启动参数")
+    ln.set_defaults(func=cmd_launch)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    update.cleanup_stale_files()
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
