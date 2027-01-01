@@ -268,12 +268,13 @@ def run(
         print(f"  同卷共享来源 {len(peers)} 个：" + "、".join(str(p) for p in peers))
 
     # 1. 仅按新启动器清单检查目标目录现有文件状态
-    notify("核对本地文件", 0, len(files), 0, 0, "正在核对启动器清单文件…")
+    total_manifest_files = len(files)
+    notify("核对本地文件", 0, total_manifest_files, 0, 0, "正在核对启动器清单文件…")
     need_update: list[str] = []
     blocked: list[str] = []
     same_size: list[str] = []
     dst_stats: dict[str, os.stat_result] = {}
-    for rel, info in files.items():
+    for idx, (rel, info) in enumerate(files.items(), 1):
         if cancel_event is not None and cancel_event.is_set():
             break
         dst = target / rel
@@ -281,18 +282,31 @@ def run(
             st = dst.stat()
         except FileNotFoundError:
             need_update.append(rel)
+            if idx % 200 == 0 or idx == total_manifest_files:
+                notify("核对本地文件", idx, total_manifest_files, 0, 0,
+                       f"核对本地文件 {idx:,}/{total_manifest_files:,}")
             continue
         except OSError:
             blocked.append(rel)
+            if idx % 200 == 0 or idx == total_manifest_files:
+                notify("核对本地文件", idx, total_manifest_files, 0, 0,
+                       f"核对本地文件 {idx:,}/{total_manifest_files:,}")
             continue
         if st.st_size != info["size"]:
             need_update.append(rel)
+            if idx % 200 == 0 or idx == total_manifest_files:
+                notify("核对本地文件", idx, total_manifest_files, 0, 0,
+                       f"核对本地文件 {idx:,}/{total_manifest_files:,}")
             continue
         same_size.append(rel)
         dst_stats[rel] = st
+        if idx % 200 == 0 or idx == total_manifest_files:
+            notify("核对本地文件", idx, total_manifest_files, 0, 0,
+                   f"核对本地文件 {idx:,}/{total_manifest_files:,}")
 
     up_to_date: list[str] = []
     if same_size and not (cancel_event is not None and cancel_event.is_set()):
+        notify("核对本地文件", 0, len(same_size), 0, 0, f"正在校验 {len(same_size):,} 个本地文件…")
         target_hashes = _hashes_for(target, same_size, kind, cache)
         for rel in same_size:
             expect = str(files[rel]["md5"])
@@ -300,6 +314,8 @@ def run(
                 up_to_date.append(rel)
             else:
                 need_update.append(rel)
+        notify("核对本地文件", len(same_size), len(same_size), 0, 0,
+               f"已校验 {len(same_size):,}/{len(same_size):,}")
 
     # 2. 从同卷其他已装区寻找可共享的硬链接来源（更新复用 + 重复副本去重）
     already_shared = 0
@@ -484,6 +500,8 @@ def run(
         downloaded = 0
         dl_bytes_done = 0
         if to_download and not (cancel_event is not None and cancel_event.is_set()):
+            import time as _time
+
             pool = fetch.Connections()
             limiter = fetch.RateLimiter(max_bps) if max_bps and max_bps > 0 else None
 
@@ -491,24 +509,53 @@ def run(
                 nonlocal done_files, done_bytes, downloaded, dl_bytes_done
                 lock = threading.Lock()
                 batch_failed: list[tuple[str, str]] = []
-                batch_done = 0
+                inflight_bytes = 0
+                last_emit = 0.0
+
+                def _emit_locked(force: bool = False) -> tuple[int, int, int] | None:
+                    nonlocal last_emit
+                    now = _time.monotonic()
+                    if not force and (now - last_emit) < 0.2:
+                        return None
+                    last_emit = now
+                    return done_files, min(done_bytes + inflight_bytes, total_work_bytes), downloaded
 
                 def _one(rel: str) -> None:
-                    nonlocal done_files, done_bytes, downloaded, dl_bytes_done, batch_done
+                    nonlocal done_files, done_bytes, downloaded, dl_bytes_done, inflight_bytes
                     if cancel_event is not None and cancel_event.is_set():
                         return
                     info = files[rel]
                     dest = target / rel
                     existed = dest.exists()
+                    local_reported = 0
+
+                    def _on_chunk(delta: int) -> None:
+                        nonlocal inflight_bytes, local_reported
+                        if not delta:
+                            return
+                        snap = None
+                        with lock:
+                            local_reported = max(0, local_reported + delta)
+                            inflight_bytes = max(0, inflight_bytes + delta)
+                            if delta > 0:
+                                snap = _emit_locked(force=False)
+                        if snap is not None:
+                            cur_f, cur_b, cur_dl = snap
+                            notify("下载更新", cur_f, total_work_files, cur_b, total_work_bytes,
+                                   f"下载 {cur_dl:,}/{len(to_download):,}")
+
                     ok, msg = fetch.download_one(
                         pool, _url(manifest, info), dest,
                         info["size"], str(info["md5"]), kind,
                         journal=None,
                         cancel_event=cancel_event,
+                        on_progress=_on_chunk,
                         limiter=limiter,
+                        release_progress=False,
                     )
                     with lock:
-                        batch_done += 1
+                        if local_reported:
+                            inflight_bytes = max(0, inflight_bytes - local_reported)
                         if ok:
                             downloaded += 1
                             dl_bytes_done += info["size"]
@@ -518,10 +565,11 @@ def run(
                                 journal.add_created(dest, info["size"])
                         else:
                             batch_failed.append((rel, msg))
-                        cur_f, cur_b, cur_bd = done_files, done_bytes, batch_done
-                    if cur_bd % 10 == 0 or cur_bd == len(batch):
+                        snap = _emit_locked(force=True)
+                    if snap is not None:
+                        cur_f, cur_b, cur_dl = snap
                         notify("下载更新", cur_f, total_work_files, cur_b, total_work_bytes,
-                               f"下载 {downloaded:,}/{len(to_download):,}")
+                               f"下载 {cur_dl:,}/{len(to_download):,}")
 
                 notify("下载更新", done_files, total_work_files, done_bytes, total_work_bytes,
                        f"开始下载 {len(batch):,} 个文件（并发 {n_workers}）")

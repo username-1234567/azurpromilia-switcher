@@ -451,7 +451,7 @@ def plan_preview(payload: dict) -> dict:
     )
 
 
-    plan_id = plans.put(p)
+    plan_id = plans.put(p) if env_ok else ""
     return {
         "plan_id": plan_id,
         "base": {"key": p["base_key"], "label": p["base_label"], "game": str(base_dir)},

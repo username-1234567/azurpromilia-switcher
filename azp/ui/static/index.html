@@ -46,7 +46,7 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>azurpromilia-switcher</h1>
-        <p class="sub" data-i18n="sub">《蓝色星原：旅谣》多区服共存：硬链接复用相同文件，只下载差异</p>
+        <p class="sub" data-i18n="sub">《蓝色星原：旅谣》多区服共存器</p>
       </div>
     </div>
     <div class="topbar-tools">
@@ -326,15 +326,29 @@
             <button class="ghost small" id="clear" type="button" data-i18n="clear_log">清空日志</button>
           </div>
         </div>
-        <div class="progress" id="progressBox" hidden>
-          <div class="bar"><span id="bar"></span></div>
+        <div class="progress" id="progressBox" hidden data-status="idle">
+          <div class="progress-head">
+            <span class="progress-phase" id="jobPhase"></span>
+            <span class="progress-pct" id="jobPct"></span>
+          </div>
+          <div class="bar" id="progressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="progress_aria" aria-label="任务进度"><span id="bar"></span></div>
+          <div class="progress-metrics" id="jobMeta" hidden></div>
           <div class="progress-foot">
-            <p class="job-msg" id="jobMsg"></p>
-            <button class="ghost small" id="cancel" disabled data-i18n="btn_cancel">取消</button>
+            <p class="job-msg" id="jobMsg" role="status" aria-live="polite"></p>
+            <button class="ghost small" id="cancel" hidden disabled data-i18n="btn_cancel">取消</button>
           </div>
         </div>
-        <p class="job-idle" data-i18n="job_idle">当前没有运行中的任务</p>
-        <pre class="log" id="log" aria-live="polite"></pre>
+        <div class="job-idle">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div class="job-idle-text">
+            <strong class="job-idle-title">azurpromilia-switcher</strong>
+            <p class="job-idle-sub" data-i18n="job_idle">当前没有运行中的任务</p>
+          </div>
+        </div>
+        <details class="fold log-fold" id="logFold">
+          <summary data-i18n="log_fold">运行日志</summary>
+          <pre class="log" id="log" aria-live="polite"></pre>
+        </details>
       </section>
     </aside>
   </div>

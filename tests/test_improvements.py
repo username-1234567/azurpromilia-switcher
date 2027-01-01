@@ -688,5 +688,176 @@ class StabilityAndResilienceTest(unittest.TestCase):
             self.assertEqual(listed["reg_key"], r"HKCU\Software\JimiGames\AzurPromilia_TC")
 
 
+class ProgressAccuracyAndReportingTest(unittest.TestCase):
+    def test_fetch_resume_reports_offset_without_inflating_rate(self):
+        full_data = b"A" * 8192 + b"B" * 4096
+        md5 = hashlib.md5(full_data).hexdigest()
+
+        class _PartialResp(_ChunkedResp):
+            def __init__(self, chunks):
+                super().__init__(chunks, status=206)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            part = target / "big.pak.part"
+            part.write_bytes(full_data[:8192])
+            seen_current: list[int] = []
+            seen_net: list[int] = []
+            rows = [{
+                "action": "download",
+                "path": "big.pak",
+                "src_or_url": "https://cdn.invalid/big.pak",
+                "size": len(full_data),
+                "md5": md5,
+                "hash_kind": "md5",
+            }]
+            pool = _MockPool(lambda: _PartialResp([full_data[8192:]]))
+            with mock.patch.object(fetch, "Connections", return_value=pool):
+                stats = fetch.run(
+                    rows, target, workers=1,
+                    on_change=lambda s: (seen_current.append(s.current_bytes), seen_net.append(s.net_bytes)),
+                )
+            self.assertEqual(stats.failed, [])
+            self.assertEqual(stats.done_bytes, len(full_data))
+            self.assertEqual(stats.inflight_bytes, 0)
+            self.assertEqual(stats.resumed_bytes, 8192)
+            self.assertEqual(stats.net_bytes, 4096)
+            # 续传时进度立即包含已有 offset，绝不会出现回退
+            self.assertTrue(all(a <= b for a, b in zip(seen_current, seen_current[1:])), seen_current)
+            self.assertIn(8192, seen_current)
+            self.assertEqual(seen_current[-1], len(full_data))
+            self.assertEqual(seen_net[-1], 4096)
+
+    def test_link_skipped_bytes_counted_in_progress_bytes_only(self):
+        stats = link.LinkStats()
+        stats.add_created(100)
+        stats.add_skipped(400)
+        self.assertEqual(stats.bytes, 100)
+        self.assertEqual(stats.skipped_bytes, 400)
+        self.assertEqual(stats.progress_bytes, 500)
+
+    def test_switch_retry_preserves_first_round_progress_baseline(self):
+        job = jobs.Job(kind="switch", action="switch")
+        job.set_state(total_files=10, total_bytes=1000, indeterminate=False)
+        job.link_done = 2
+        job.link_bytes = 200
+        # 模拟第一轮下载已完成 7 个文件 / 700 字节，1 个文件 / 100 字节重试
+        job.fetch_base_files = 7
+        job.fetch_base_bytes = 700
+
+        retry_stats = fetch.Stats(total_files=1, total_bytes=100)
+        jobs._on_fetch(job, retry_stats, total_download_files=8)
+        snap = job.snapshot()
+        self.assertEqual(snap["done_bytes"], 900)
+        self.assertEqual(snap["done_files"], 9)
+        self.assertEqual(snap["message"], "下载 7/8")
+
+        retry_stats.complete_file(100, True, "last.bin", "ok")
+        jobs._on_fetch(job, retry_stats, total_download_files=8)
+        snap_done = job.snapshot()
+        self.assertEqual(snap_done["done_bytes"], 1000)
+        self.assertEqual(snap_done["done_files"], 10)
+        self.assertEqual(snap_done["message"], "下载 8/8")
+
+    def test_repair_scan_reports_progress_and_respects_cancel(self):
+        from azp import repair as repair_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files_map = {}
+            for i in range(5):
+                data = f"file-{i}".encode()
+                (root / f"f{i}.bin").write_bytes(data)
+                files_map[f"f{i}.bin"] = {"size": len(data), "md5": hashlib.md5(data).hexdigest()}
+            man = {"hash_kind": "md5", "files": files_map}
+
+            events: list[tuple] = []
+            res = repair_mod.scan(
+                root, man, full=True,
+                on_progress=lambda *args: events.append(args),
+            )
+            self.assertEqual(res["missing"], [])
+            self.assertEqual(res["bad"], [])
+            self.assertTrue(any(e[0] == "校验目录" and e[1] == 5 and e[2] == 5 for e in events), events)
+
+            cancel = threading.Event()
+            cancel.set()
+            cancelled = repair_mod.scan(root, man, full=True, cancel_event=cancel)
+            self.assertTrue(cancelled.get("cancelled"))
+
+    def test_game_update_streams_chunk_progress_for_single_large_file(self):
+        from azp import game_update as gu
+
+        data = b"X" * 4096 + b"Y" * 4096
+        md5 = hashlib.md5(data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "AzurPromilia_Game"
+            target.mkdir()
+            man = {
+                "version_code": "200",
+                "hash_kind": "md5",
+                "cdn_host": "https://cdn.invalid",
+                "files": {
+                    "big.pak": {"size": len(data), "md5": md5, "url": "big.pak"},
+                },
+            }
+            events: list[tuple] = []
+            pool = _MockPool(lambda: _ChunkedResp([data[:4096], data[4096:]]))
+            with mock.patch.object(fetch, "Connections", return_value=pool):
+                res = gu.run(
+                    target, man, dry=False, workers=1,
+                    on_progress=lambda *args: events.append(args),
+                )
+            self.assertEqual(res["failed"], 0)
+            self.assertEqual(res["downloaded"], 1)
+            dl_events = [e for e in events if e[0] == "下载更新"]
+            # 单文件下载期间即产生中间字节回调（>=4096），不再等满 10 个文件才刷新
+            self.assertTrue(any(e[3] >= 4096 and e[4] == len(data) for e in dl_events), dl_events)
+            self.assertTrue(any(e[3] == len(data) for e in dl_events), dl_events)
+
+    def test_job_snapshot_metadata_for_indeterminate_and_cancellable(self):
+        j_plan = jobs.Job(kind="plan", action="plan")
+        snap = j_plan.snapshot()
+        self.assertTrue(snap["indeterminate"])
+        self.assertFalse(snap["cancellable"])
+        self.assertEqual(snap["phase_key"], "prepare")
+
+        j_audit = jobs.Job(kind="maint", action="audit")
+        snap_a = j_audit.snapshot()
+        self.assertTrue(snap_a["indeterminate"])
+        self.assertTrue(snap_a["cancellable"])
+
+        j_audit.set_state(status="done", phase="完成", phase_key="done")
+        snap_done = j_audit.snapshot()
+        self.assertFalse(snap_done["indeterminate"])
+        self.assertFalse(snap_done["cancellable"])
+        self.assertEqual(snap_done["phase_key"], "done")
+
+    def test_plan_preview_does_not_issue_plan_id_when_env_check_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "AzurPromilia_Game"
+            target = root / "AzurPromilia_TC_game"
+            base.mkdir()
+            man = {
+                "version_code": "100",
+                "hash_kind": "md5",
+                "cdn_host": "https://cdn.invalid",
+                "total_size": 3,
+                "files": {"a.bin": {"size": 3, "md5": hashlib.md5(b"abc").hexdigest(), "url": "a.bin"}},
+            }
+            with mock.patch.object(backend, "_game_dir", return_value=base), \
+                 mock.patch.object(backend, "_manifest_for", return_value=(man, [])), \
+                 mock.patch.object(backend.preflight, "run", return_value=(False, [])):
+                res = backend.plan_preview({
+                    "base": "cn",
+                    "target": "global",
+                    "target_dir": str(target),
+                    "out": str(root / "out"),
+                })
+            self.assertFalse(res["env_ok"])
+            self.assertEqual(res["plan_id"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

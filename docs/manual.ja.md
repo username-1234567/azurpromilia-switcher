@@ -104,7 +104,7 @@ GUI 実行では確定済みのワンタイム計画スナップショットを�
 
 - 公式ランチャーを経由せず導入済みクライアントを直接起動。起動中は自動的に「停止」ボタンへ切り替わり（必要に応じて UAC 昇格で強制終了）、切替やメンテナンス書き込み操作をロックして多重起動を防止します。
 - クイックフォルダボタン：ゲームルートディレクトリに加え、`_index/paths` から展開したスクリーンショット・ゲームログ・クラッシュログのフォルダをワンクリックで開けます。
-- 折りたたみパネル「启动参数与配置快照（起動引数と設定スナップショット）」：Unity のボーダーレスウィンドウ（`-popupwindow`）、解像度指定、追加引数を設定できるほか、リージョンごとのローカルレジストリ設定スナップショット（データディレクトリ内 `profiles/`）を保存・適用・削除できます。
+- 折りたたみパネル「起動引数と設定スナップショット」：Unity のボーダーレスウィンドウ（`-popupwindow`）、解像度指定、追加引数を設定できるほか、リージョンごとのローカルレジストリ設定スナップショット（対象クライアントの `*_Data/app.info` から実際のレジストリキーを自動判定し、データディレクトリ内 `profiles/` に保存）を保存・適用・削除できます。
 - 導入済みクライアントのローカルバージョン変化を検出した場合、上部に通知バーを表示してハードリンク再同期やチャネルソース更新を促します。
 
 ### 4.4 メンテナンス機能
@@ -257,13 +257,13 @@ Manjuu 系クライアントでは `--index-csv` を指定し、`_index/version`
 | `detach` | 指定ディレクトリのハードリンクを独立コピーへ解除 | `--target`、`--dry-run`、`--yes` |
 | `manifests` | 公式ファイル単位マニフェストを取得 | `--region`（複数可）、`--force`、`--out` |
 | `plan` | リンク・再利用・ダウンロード計画を作成 | `--base`、`--target`、`--local`、`--base-dir`、`--csv` |
-| `link` | 計画に従ってハードリンクを作成 | `--plan`、`--base`、`--target`、`--local`、`--workers`、`--dry-run` |
-| `fetch` | 不足ファイルを並列ダウンロード・検証 | `--plan`、`--target`、`--workers` |
-| `finalize` | ランチャー認識用インデックスを書き込み | `--target`、`--manifest`、`--index-csv`、`--paths-from` |
-| `verify` | 欠損・サイズ・チェックサムを検証 | `--manifest`、`--dir`、`--sample` |
-| `update-game` | 最新ランチャー版へインプレース更新し同ボリューム共有 | `--region`、`--target`、`--share`、`--no-share`、`--no-clean`、`--dry-run` |
-| `repair` | 破損・欠損ファイルのみ修復 | `--target`、`--manifest`、`--base`、`--full`、`--dry-run` |
-| `rollback` | ジャーナルに基づき書き込みを取り消し | `--target`、`--id`、`--dry-run`、`--yes` |
+| `link` | 計画に従ってハードリンクを作成 | `--plan`、`--base`、`--target`、`--local`、`--workers`、`--out`、`--dry-run` |
+| `fetch` | 不足ファイルを並列ダウンロード・検証 | `--plan`、`--target`、`--workers`、`--out` |
+| `finalize` | ランチャー認識用インデックスを書き込み | `--target`、`--manifest`、`--index-csv`、`--paths-from`、`--out` |
+| `verify` | 欠損・サイズ・チェックサムを検証 | `--manifest`、`--dir`、`--sample`、`--out` |
+| `update-game` | 最新ランチャー版へインプレース更新し同ボリューム共有 | `--region`、`--target`、`--share`、`--no-share`、`--no-clean`、`--out`、`--dry-run` |
+| `repair` | 破損・欠損ファイルのみ修復 | `--target`、`--manifest`、`--base`、`--full`、`--out`、`--dry-run` |
+| `rollback` | ジャーナルに基づき書き込みを取り消し | `--target`、`--id`、`--out`、`--dry-run`、`--yes` |
 | `remove` | クライアントを削除またはゴミ箱へ移動 | `--target`、`--base`、`--dry-run`、`--trash`、`--yes` |
 | `export` | 差分または完全エクスポート | `--plan` または `--full`、`--source`、`--dest`、`--hardlink` |
 | `import` | 共有ディレクトリから必要ファイルのみ取り込み | `--plan`、`--source`、`--target`、`--dry-run` |
@@ -339,7 +339,7 @@ Manjuu 系クライアントでは `--index-csv` を指定し、`_index/version`
 
 ### 13.1 ロールバック
 
-GUI や `quickstart` をカスタムの `--out` ディレクトリで起動した場合は、CLI の `rollback`（ドライラン・本実行とも）を実行する前に `AZP_DATA_DIR` を同じディレクトリへ設定してください（例：`set "AZP_DATA_DIR=D:/azp-data"`）。
+GUI や `quickstart` をカスタムの `--out` ディレクトリで起動した場合は、CLI の `rollback` でも同じ `--out` を直接指定（または `AZP_DATA_DIR` を設定）してください。
 
 まずドライランで確認：
 
@@ -404,6 +404,7 @@ GUI や `quickstart` をカスタムの `--out` ディレクトリで起動し�
 オフラインテスト：
 
     python -m unittest discover -s tests -v
+    node --check azp/ui/static/i18n.js
     node --check azp/ui/static/app.js
     node tests/ui_runtime.js
     python tests/gui_smoke.py --source

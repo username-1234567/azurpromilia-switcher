@@ -102,7 +102,7 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 
 - 免启动器直接启动已安装客户端，游戏运行期间自动切换为「停止」按钮（必要时通过 UAC 提权结束进程）并锁定切服与维护写入操作。
 - 常用目录快捷入口：一键打开游戏根目录，以及从 `_index/paths` 解析出的截图、游戏日志与崩溃日志目录。
-- 折叠区域「启动参数与配置快照」：可配置 Unity 无边框窗口（`-popupwindow`）、自定义分辨率与附加参数；支持按区服保存、应用和删除本地注册表配置快照（存于数据目录 `profiles/`）。
+- 折叠区域「启动参数与配置快照」：可配置 Unity 无边框窗口（`-popupwindow`）、自定义分辨率与附加参数；支持按区服保存、应用和删除本地注册表配置快照（优先从对应客户端 `*_Data/app.info` 自动识别注册表键，快照存于数据目录 `profiles/`）。
 - 检测到某区本地版本变化时，顶部会弹出可关闭的提醒条，提示核对共享硬链接或刷新渠道源。
 
 ### 4.4 维护功能
@@ -261,13 +261,13 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 | `detach` | 将指定客户端硬链接复制为独立副本（先检查空间） | `--target`、`--dry-run`、`--yes` |
 | `manifests` | 获取官方逐文件清单 | `--region` 可重复、`--force`、`--out` |
 | `plan` | 生成链接、复用和下载计划 | `--base`、`--target`、`--local`、`--base-dir`、`--csv` |
-| `link` | 按计划建立硬链接 | `--plan`、`--base`、`--target`、`--local`、`--workers`、`--dry-run` |
-| `fetch` | 并发下载并校验缺失文件 | `--plan`、`--target`、`--workers` |
-| `finalize` | 写启动器识别的索引文件 | `--target`、`--manifest`、`--index-csv`、`--paths-from` |
-| `verify` | 检查缺失、大小和内容校验 | `--manifest`、`--dir`、`--sample` |
-| `update-game` | 原地更新到最新启动器版本并与同卷其他区共享硬链接 | `--region`、`--target`、`--share`、`--no-share`、`--no-clean`、`--dry-run` |
-| `repair` | 只修复损坏或缺失文件 | `--target`、`--manifest`、`--base`、`--full`、`--dry-run` |
-| `rollback` | 按账本撤销写入 | `--target`、`--id`、`--dry-run`、`--yes` |
+| `link` | 按计划建立硬链接 | `--plan`、`--base`、`--target`、`--local`、`--workers`、`--out`、`--dry-run` |
+| `fetch` | 并发下载并校验缺失文件 | `--plan`、`--target`、`--workers`、`--out` |
+| `finalize` | 写启动器识别的索引文件 | `--target`、`--manifest`、`--index-csv`、`--paths-from`、`--out` |
+| `verify` | 检查缺失、大小和内容校验 | `--manifest`、`--dir`、`--sample`、`--out` |
+| `update-game` | 原地更新到最新启动器版本并与同卷其他区共享硬链接 | `--region`、`--target`、`--share`、`--no-share`、`--no-clean`、`--out`、`--dry-run` |
+| `repair` | 只修复损坏或缺失文件 | `--target`、`--manifest`、`--base`、`--full`、`--out`、`--dry-run` |
+| `rollback` | 按账本撤销写入 | `--target`、`--id`、`--out`、`--dry-run`、`--yes` |
 | `remove` | 删除或移入回收站 | `--target`、`--base`、`--dry-run`、`--trash`、`--yes` |
 | `export` | 增量或完整导出 | `--plan` 或 `--full`、`--source`、`--dest`、`--hardlink` |
 | `import` | 从共享目录导入所需文件 | `--plan`、`--source`、`--target`、`--dry-run` |
@@ -345,7 +345,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 
 ### 13.1 回滚
 
-若 GUI 或 `quickstart` 使用了自定义 `--out` 目录，运行命令行 `rollback`（含预览和正式执行）前请先将 `AZP_DATA_DIR` 设为同一目录，例如 `set "AZP_DATA_DIR=D:/azp-data"`。
+若 GUI 或 `quickstart` 使用了自定义 `--out` 目录，运行命令行 `rollback` 时可直接传入相同的 `--out`（或预先设置 `AZP_DATA_DIR`）。
 
 先预览：
 
@@ -412,6 +412,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 离线测试：
 
     python -m unittest discover -s tests -v
+    node --check azp/ui/static/i18n.js
     node --check azp/ui/static/app.js
     node tests/ui_runtime.js
     python tests/gui_smoke.py --source

@@ -122,6 +122,7 @@ class Stats:
         self.done_files = 0
         self.done_bytes = 0
         self.inflight_bytes = 0
+        self.resumed_bytes = 0
         self.failed: list[tuple[str, str]] = []
         self.started = time.monotonic()
         self._last_sample = self.started
@@ -132,7 +133,13 @@ class Stats:
 
     @property
     def current_bytes(self) -> int:
-        return self.done_bytes + self.inflight_bytes
+        with self.lock:
+            return self.done_bytes + self.inflight_bytes
+
+    @property
+    def net_bytes(self) -> int:
+        with self.lock:
+            return max(self.done_bytes + self.inflight_bytes - self.resumed_bytes, 0)
 
     def add_progress(self, delta: int) -> None:
         if not delta:
@@ -145,11 +152,45 @@ class Stats:
             except Exception:  # noqa: BLE001
                 pass
 
-    def add(self, size: int, ok: bool, path: str, msg: str = "") -> None:
+    def add_resumed(self, delta: int) -> None:
+        if not delta:
+            return
         with self.lock:
+            self.resumed_bytes = max(0, self.resumed_bytes + delta)
+
+    def release_inflight(self, inflight_delta: int = 0, resumed_delta: int = 0) -> None:
+        if not inflight_delta and not resumed_delta:
+            return
+        with self.lock:
+            if inflight_delta:
+                self.inflight_bytes = max(0, self.inflight_bytes - inflight_delta)
+            if resumed_delta:
+                self.resumed_bytes = max(0, self.resumed_bytes - resumed_delta)
+
+    def add(self, size: int, ok: bool, path: str, msg: str = "") -> None:
+        self.complete_file(size, ok, path, msg)
+
+    def complete_file(
+        self,
+        size: int,
+        ok: bool,
+        path: str,
+        msg: str = "",
+        *,
+        inflight_delta: int = 0,
+        resumed: bool = False,
+        resumed_rollback: int = 0,
+    ) -> None:
+        with self.lock:
+            if inflight_delta:
+                self.inflight_bytes = max(0, self.inflight_bytes - inflight_delta)
+            if resumed_rollback:
+                self.resumed_bytes = max(0, self.resumed_bytes - resumed_rollback)
             self.done_files += 1
             if ok:
                 self.done_bytes += size
+                if resumed:
+                    self.resumed_bytes += size
             else:
                 self.failed.append((path, msg))
         if self.on_change is not None:
@@ -167,7 +208,7 @@ class Stats:
         with self.lock:
             now = time.monotonic()
             elapsed = max(now - self._last_sample, 1e-6)
-            cur = self.done_bytes + self.inflight_bytes
+            cur = max(self.done_bytes + self.inflight_bytes - self.resumed_bytes, 0)
             gained = max(cur - self._last_sample_bytes, 0)
             instant = gained / elapsed
             self.rate = instant if not self._sampled else 0.3 * instant + 0.7 * self.rate
@@ -276,7 +317,9 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                  journal: Entry | None = None,
                  cancel_event: threading.Event | None = None,
                  on_progress=None,
-                 limiter: RateLimiter | None = None) -> tuple[bool, str]:
+                 limiter: RateLimiter | None = None,
+                 on_resume=None,
+                 release_progress: bool = True) -> tuple[bool, str]:
     if cancel_event is not None and cancel_event.is_set():
         return False, "已取消"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -310,6 +353,8 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
     part = dest.with_suffix(dest.suffix + ".part")
     last = ""
     reported = 0
+    resumed_reported = 0
+    succeeded = False
 
     try:
         for attempt in range(retries):
@@ -324,8 +369,13 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                 offset = 0
             if part.exists() and offset == size:
                 if _match(part, expect, kind):
+                    if on_resume is not None and resumed_reported < size:
+                        diff = size - resumed_reported
+                        on_resume(diff)
+                        resumed_reported += diff
                     _backup_before_write(journal, dest)
                     hardlinks.replace_file(part, dest)
+                    succeeded = True
                     return True, "ok"
                 try:
                     part.unlink()
@@ -353,6 +403,16 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                     if on_progress is not None and reported:
                         on_progress(-reported)
                         reported = 0
+                    if on_resume is not None and resumed_reported:
+                        on_resume(-resumed_reported)
+                        resumed_reported = 0
+                elif offset and reported == 0:
+                    if on_resume is not None:
+                        on_resume(offset)
+                        resumed_reported += offset
+                    if on_progress is not None:
+                        on_progress(offset)
+                        reported += offset
                 hasher = hashlib.md5() if (mode == "wb" and kind == hashes.MD5) else None
                 read_size = CHUNK
                 if limiter is not None and limiter.max_bps > 0:
@@ -385,6 +445,7 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                     continue
                 _backup_before_write(journal, dest)
                 hardlinks.replace_file(part, dest)
+                succeeded = True
                 return True, "ok"
             except Exception as exc:  # noqa: BLE001
                 last = f"{type(exc).__name__}: {exc}"
@@ -396,8 +457,11 @@ def download_one(pool: Connections, url: str, dest: Path, size: int, expect: str
                 else:
                     time.sleep(delay)
     finally:
-        if on_progress is not None and reported:
-            on_progress(-reported)
+        if release_progress:
+            if on_progress is not None and reported:
+                on_progress(-reported)
+            if not succeeded and on_resume is not None and resumed_reported:
+                on_resume(-resumed_reported)
 
     return False, last
 
@@ -431,18 +495,38 @@ def run(rows: list[dict], target: Path, workers: int = DEFAULT_WORKERS,
                         return
                     row = queue.pop()
                 dest = target / row["path"]
+                local_reported = 0
+                local_resumed = 0
+
+                def _track_progress(delta: int) -> None:
+                    nonlocal local_reported
+                    local_reported = max(0, local_reported + delta)
+                    stats.add_progress(delta)
+
+                def _track_resume(delta: int) -> None:
+                    nonlocal local_resumed
+                    local_resumed = max(0, local_resumed + delta)
+                    stats.add_resumed(delta)
+
                 try:
                     ok, msg = download_one(
                         pool, row["src_or_url"], dest, row["size"],
                         row["md5"], kind, journal=journal,
-                        cancel_event=cancel_event, on_progress=stats.add_progress,
-                        limiter=limiter,
+                        cancel_event=cancel_event, on_progress=_track_progress,
+                        limiter=limiter, on_resume=_track_resume,
+                        release_progress=False,
                     )
                 except Exception as exc:  # noqa: BLE001
                     ok, msg = False, f"{type(exc).__name__}: {exc}"
                 if not ok and cancel_event is not None and cancel_event.is_set() and msg == "已取消":
+                    stats.release_inflight(local_reported, local_resumed)
                     return
-                stats.add(row["size"], ok, row["path"], msg)
+                stats.complete_file(
+                    row["size"], ok, row["path"], msg,
+                    inflight_delta=local_reported,
+                    resumed=(ok and msg == "skip"),
+                    resumed_rollback=(local_resumed if not ok else 0),
+                )
                 if ok and msg == "ok" and journal is not None:
                     with lock:
                         journal.add_created(dest, row["size"])

@@ -3,10 +3,28 @@ const fs = require("fs");
 const vm = require("vm");
 
 function makeElement() {
+  const classes = new Set();
+  const attrs = new Map();
   return {
     disabled: false, hidden: true, textContent: "", innerHTML: "", value: "",
     style: {}, dataset: {}, selectedOptions: [], scrollHeight: 0, options: [],
-    classList: { add() {} }, addEventListener() {}, setAttribute() {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) { classes.delete(c); return false; }
+          classes.add(c); return true;
+        }
+        if (force) classes.add(c); else classes.delete(c);
+        return Boolean(force);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener() {},
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
     querySelector: () => makeElement(),
     querySelectorAll: () => [],
     appendChild(child) {
@@ -32,11 +50,26 @@ const profileRequests = [];
 let statusRequests = 0;
 let stopRequests = 0;
 let migrateRequests = 0;
+let cancelRequests = 0;
+let runErrorOnce = "";
+let jobPollHandler = null;
 let launchStatusResp = { ok: true, running: false, games: [] };
 const fetch = (path, options) => {
   if (path === "/api/run") {
+    if (runErrorOnce) {
+      const errMsg = runErrorOnce;
+      runErrorOnce = "";
+      return Promise.resolve({ json: async () => ({ ok: false, error: errMsg }) });
+    }
     requests.push(JSON.parse(options.body));
     return Promise.resolve({ json: async () => ({ ok: true, id: `job${requests.length}` }) });
+  }
+  if (path === "/api/job" && typeof jobPollHandler === "function") {
+    return jobPollHandler(JSON.parse(options.body));
+  }
+  if (path === "/api/cancel") {
+    cancelRequests += 1;
+    return Promise.resolve({ json: async () => ({ ok: true, id: JSON.parse(options.body).id }) });
   }
   if (path === "/api/pick-dir") {
     pickDirRequests.push(JSON.parse(options.body));
@@ -556,6 +589,216 @@ async function main() {
   // 配置快照接口携带 target 目录，便于后端读取 app.info 识别真实注册表键
   assert.ok(profileRequests.some((r) => r.path === "/api/profile-save" && r.body.target === "D:/CN/AzurPromilia_Game"));
   assert.ok(profileRequests.some((r) => r.path === "/api/profile-apply" && r.body.target === "D:/CN/AzurPromilia_Game"));
+
+  context.setLang("zh-CN", false);
+
+  // 进度条不定态 / 确定态 / 终态 / ARIA / 语义状态与 i18n 切换
+  context.renderJobProgress({
+    id: "j-indet", kind: "maint", action: "audit", status: "running",
+    phase: "硬链接体检", phase_key: "audit", message: "正在扫描…",
+    done_files: 0, total_files: 0, done_bytes: 0, total_bytes: 0,
+    indeterminate: true, cancellable: true,
+  });
+  assert.strictEqual(elements.progressBox.hidden, false);
+  assert.strictEqual(elements.progressBox.dataset.status, "running");
+  assert.strictEqual(elements.progressBar.classList.contains("is-indeterminate"), true);
+  assert.strictEqual(elements.progressBar.getAttribute("aria-valuenow"), null);
+  assert.strictEqual(elements.jobPct.textContent, "进行中…");
+  assert.strictEqual(elements.jobMeta.hidden, true);
+  assert.strictEqual(elements.cancel.hidden, false);
+  assert.strictEqual(elements.cancel.disabled, false);
+
+  context.renderJobProgress({
+    id: "j-dl", kind: "switch", action: "switch", status: "running",
+    phase: "下载差异", phase_key: "download",
+    phase_args: { kind: "download", done: 12, total: 100 },
+    message: "下载 12/100",
+    done_files: 12, total_files: 100, done_bytes: 512 * 2 ** 20, total_bytes: 1024 * 2 ** 20,
+    indeterminate: false, cancellable: true, speed_bps: 10 * 2 ** 20, eta_sec: 50,
+  });
+  assert.strictEqual(elements.progressBar.classList.contains("is-indeterminate"), false);
+  assert.strictEqual(elements.bar.style.width, "50.0%");
+  assert.strictEqual(elements.progressBar.getAttribute("aria-valuenow"), "50");
+  assert.strictEqual(elements.jobPct.textContent, "50.0%");
+  assert.strictEqual(elements.jobMeta.hidden, false);
+  assert.match(elements.jobMeta.textContent, /512\.0 MiB \/ 1\.00 GiB/);
+  assert.match(elements.jobMeta.textContent, /10\.00 MiB\/s/);
+  assert.match(elements.jobMsg.textContent, /下载 12\/100/);
+  assert.ok(!elements.jobMsg.textContent.includes("[下载差异]"));
+
+  // 切换到日语时实时刷新进度阶段与明细文案
+  context.setLang("ja", false);
+  assert.strictEqual(elements.jobPhase.textContent, "差分ダウンロード");
+  assert.match(elements.jobMsg.textContent, /取得 12\/100/);
+  context.setLang("zh-CN", false);
+
+  // 无字节统计的任务完成时进度条满格 100%、展示具体任务结果摘要且不弹右下角 toast
+  const toastsBefore = elements.toasts.options.length;
+  context.renderJobProgress({
+    id: "j-done", kind: "maint", action: "audit", status: "done",
+    phase: "完成", phase_key: "done", message: "已完成",
+    done_files: 0, total_files: 0, done_bytes: 0, total_bytes: 0,
+    indeterminate: false, cancellable: false,
+    result: {
+      audit: {
+        saved_bytes: 2 * 2 ** 30,
+        logical_bytes: 5 * 2 ** 30,
+        physical_bytes: 3 * 2 ** 30,
+        linked_files: 120,
+        total_files: 200,
+      },
+    },
+  });
+  assert.strictEqual(elements.progressBox.dataset.status, "done");
+  assert.strictEqual(elements.jobPhase.textContent, "硬链接体检 · 已完成");
+  assert.match(elements.jobMsg.textContent, /已节省 2\.00 GiB/);
+  assert.strictEqual(elements.bar.style.width, "100.0%");
+  assert.strictEqual(elements.jobPct.textContent, "100%");
+  assert.strictEqual(elements.jobMeta.hidden, true);
+  assert.strictEqual(elements.progressBar.classList.contains("is-indeterminate"), false);
+  assert.strictEqual(elements.progressBar.getAttribute("aria-valuenow"), "100");
+  assert.strictEqual(elements.cancel.hidden, true);
+  assert.strictEqual(elements.cancel.disabled, true);
+  assert.strictEqual(elements.toasts.options.length, toastsBefore);
+
+  // 任务完成后切换语言，任务面板里的任务名与具体结果摘要同步切换
+  context.setLang("ja", false);
+  assert.strictEqual(elements.jobPhase.textContent, "ハードリンク診断 · 完了");
+  assert.match(elements.jobMsg.textContent, /節約容量 2\.00 GiB/);
+  context.setLang("zh-CN", false);
+
+  // 任务失败时在任务面板直接展示具体失败原因，且不弹右下角 toast
+  vm.runInContext(`state.jobId = "job-err-1"; state.jobKind = "maint";`, context);
+  jobPollHandler = () => Promise.resolve({
+    json: async () => ({
+      ok: true,
+      id: "job-err-1",
+      kind: "maint",
+      action: "repair",
+      status: "error",
+      phase: "失败",
+      phase_key: "error",
+      error: "3 个文件修复失败，可运行 repair --full",
+    }),
+  });
+  const toastsBeforeErr = elements.toasts.options.length;
+  await context.pollJob();
+  jobPollHandler = null;
+  assert.strictEqual(elements.progressBox.dataset.status, "error");
+  assert.strictEqual(elements.jobPhase.textContent, "按清单修复 · 失败");
+  assert.strictEqual(elements.jobMsg.textContent, "3 个文件修复失败，可运行 repair --full");
+  assert.strictEqual(elements.toasts.options.length, toastsBeforeErr);
+
+  // 计算计划存在致命项时，卡片切为 warn 警告态，标题直标“有致命项”，不重复“计划完成：”
+  context.renderJobProgress({
+    id: "j-plan-warn", kind: "plan", action: "plan", status: "done",
+    phase: "完成", phase_key: "done",
+    result: {
+      plan: {
+        env_ok: false,
+        need_bytes: 31.31 * 2 ** 30,
+        stats: { download_bytes: 31.31 * 2 ** 30 },
+      },
+    },
+  });
+  assert.strictEqual(elements.progressBox.dataset.status, "warn");
+  assert.strictEqual(elements.jobPhase.textContent, "计算计划 · 有致命项");
+  assert.strictEqual(elements.jobMsg.textContent, "需下载 31.31 GiB · 新增占用 31.31 GiB");
+
+  // 不可取消任务（journal-clean）不显示取消按钮
+  await context.runJournalClean();
+  assert.strictEqual(elements.cancel.hidden, true);
+  assert.strictEqual(elements.cancel.disabled, true);
+
+  // 启动失败时必须复位取消按钮并展示错误态（不能卡在“正在启动…”）
+  runErrorOnce = "已有任务在运行";
+  await context.runAudit();
+  assert.strictEqual(elements.progressBox.dataset.status, "error");
+  assert.strictEqual(elements.cancel.hidden, true);
+  assert.strictEqual(elements.cancel.disabled, true);
+  assert.match(elements.jobMsg.textContent, /已有任务在运行/);
+
+  // 取消防连点：点击后立刻禁用并显示“取消中…”
+  vm.runInContext(`state.jobId = "job-cancel-1"; state.cancelling = false;`, context);
+  elements.cancel.hidden = false;
+  elements.cancel.disabled = false;
+  cancelRequests = 0;
+  await context.cancelJob();
+  await context.cancelJob();
+  assert.strictEqual(cancelRequests, 1);
+  assert.strictEqual(elements.cancel.disabled, true);
+  assert.strictEqual(elements.cancel.textContent, "取消中…");
+
+  // 轮询短暂失败自动重试，超过上限才进入错误态并清理取消按钮
+  vm.runInContext(`state.jobId = "job-flaky"; state.jobKind = "maint"; state.pollErrors = 0; state.cancelling = false;`, context);
+  elements.cancel.hidden = false;
+  elements.cancel.disabled = false;
+  jobPollHandler = () => Promise.reject(new Error("network blip"));
+  await context.pollJob();
+  assert.strictEqual(vm.runInContext("state.jobId", context), "job-flaky");
+  assert.match(elements.jobMsg.textContent, /正在重试（1\/3）/);
+  await context.pollJob();
+  assert.match(elements.jobMsg.textContent, /正在重试（2\/3）/);
+  await context.pollJob();
+  assert.strictEqual(vm.runInContext("state.jobId", context), "");
+  assert.strictEqual(elements.progressBox.dataset.status, "error");
+  assert.strictEqual(elements.cancel.hidden, true);
+  assert.strictEqual(elements.cancel.disabled, true);
+  jobPollHandler = null;
+
+  // 文件来源构成比例条：极小非零差异显示 <0.1% 而非 0.0%，且 aria-label 包含完整占比
+  context.renderStats({
+    link_files: 1000,
+    link_bytes: 70 * 2 ** 30,
+    reuse_files: 0,
+    reuse_bytes: 0,
+    ready_files: 0,
+    ready_bytes: 0,
+    download_files: 5,
+    download_bytes: 20 * 2 ** 20,
+    total_bytes: 70 * 2 ** 30 + 20 * 2 ** 20,
+  });
+  assert.match(elements.stats.innerHTML, /需下载<b>&lt;0\.1%<\/b>/);
+  assert.ok(!elements.stats.innerHTML.includes("需下载<b>0.0%</b>"));
+  assert.match(elements.stats.innerHTML, /aria-label="文件来源构成：[^"]*需下载 &lt;0\.1%/);
+
+  // 环境检查存在致命项（env_ok=false）时，执行硬链接体检等维护任务后「开始执行」必须保持禁用且不可执行
+  context.showPlan({
+    plan_id: "fatal-plan-id",
+    base: { key: "cn", label: "国服", game: "D:/CN/AzurPromilia_Game" },
+    target: { key: "global", label: "台服", dir: "E:/Global/AzurPromilia_TC_game" },
+    stats: { link_files: 0, link_bytes: 0, reuse_files: 0, reuse_bytes: 0, ready_files: 0, ready_bytes: 0, download_files: 1, download_bytes: 1024, total_bytes: 1024 },
+    need_bytes: 1024,
+    env_ok: false,
+    env: [{ name: "同卷检查", status: "fail", detail: "源区与目标区不在同一分区" }],
+    notes: [],
+  });
+  assert.strictEqual(elements.run.disabled, true);
+  assert.strictEqual(vm.runInContext("state.planId", context), "");
+
+  // 即使收到异常非空 planId，维护任务（如硬链接体检）结束后也不得放开执行按钮
+  vm.runInContext(`state.planId = "stale-fatal-id";`, context);
+  jobPollHandler = () => Promise.resolve({
+    json: async () => ({
+      ok: true,
+      id: "audit-job-1",
+      kind: "maint",
+      action: "audit",
+      status: "done",
+      phase: "完成",
+      phase_key: "done",
+      message: "已完成",
+      result: { audit: { saved_bytes: 0, logical_bytes: 0, physical_bytes: 0, linked_files: 0, total_files: 0 } },
+    }),
+  });
+  await context.runAudit();
+  await context.pollJob();
+  jobPollHandler = null;
+  context.syncLaunchState();
+  assert.strictEqual(elements.run.disabled, true);
+  const reqCountBeforeFatalRun = requests.length;
+  await context.runJob();
+  assert.strictEqual(requests.length, reqCountBeforeFatalRun);
 
   context.setLang("zh-CN", false);
 

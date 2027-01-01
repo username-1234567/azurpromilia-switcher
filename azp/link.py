@@ -16,8 +16,14 @@ class LinkStats:
         self.skipped = 0
         self.failed: list[tuple[str, str]] = []
         self.bytes = 0
+        self.skipped_bytes = 0
         self._lock = threading.Lock()
         self.on_change = on_change
+
+    @property
+    def progress_bytes(self) -> int:
+        with self._lock:
+            return self.bytes + self.skipped_bytes
 
     def _notify(self) -> None:
         if self.on_change is not None:
@@ -32,9 +38,10 @@ class LinkStats:
             self.bytes += size
         self._notify()
 
-    def add_skipped(self) -> None:
+    def add_skipped(self, size: int = 0) -> None:
         with self._lock:
             self.skipped += 1
+            self.skipped_bytes += size
         self._notify()
 
     def add_failed(self, path: str, msg: str) -> None:
@@ -51,7 +58,7 @@ def _link_one(src: Path, dst: Path, size: int, stats: LinkStats, dry: bool,
     try:
         if dst.exists():
             if dst.stat().st_size == size:
-                stats.add_skipped()
+                stats.add_skipped(size)
                 return
             stats.add_failed(str(dst), "目标已存在且大小不同")
             return
