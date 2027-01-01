@@ -45,7 +45,7 @@ _PYI_INTERNAL_ENV_KEYS = (
     "_PYI_ARCHIVE_FILE",
 )
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_VERSION_IN_OUTPUT_RE = re.compile(r"\bv?(\d+(?:\.\d+)+)(?:[-+][0-9A-Za-z.-]+)?\b")
+_VERSION_IN_OUTPUT_RE = re.compile(r"\bv?(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?\b")
 _ACTIVE_APPLY_STATUSES = {"preparing", "downloading", "verifying", "replacing", "restarting"}
 
 _state_lock = threading.Lock()
@@ -76,11 +76,20 @@ class UpdateCancelled(Exception):
     """用户取消了程序自更新。"""
 
 
-def _version(text: str) -> tuple[int, ...]:
-    match = re.fullmatch(r"\s*v?(\d+(?:\.\d+)*)(?:[-+].*)?\s*", text)
+def _version(text: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]]:
+    match = re.fullmatch(r"\s*v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\s*", text)
     if not match:
         raise ValueError("版本号格式不认识")
-    return tuple(int(part) for part in match.group(1).split("."))
+    nums = tuple(int(part) for part in match.group(1).split("."))
+    pre_raw = match.group(2)
+    if not pre_raw:
+        return (nums, 1, ())
+    pre_parts = tuple(
+        (0, int(seg)) if seg.isdigit() else (1, seg.lower())
+        for seg in pre_raw.split(".")
+        if seg
+    )
+    return (nums, 0, pre_parts)
 
 
 def validate_download_url(url: str) -> str:

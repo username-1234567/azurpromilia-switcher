@@ -99,6 +99,18 @@ class SelfUpdateCoreTest(unittest.TestCase):
         update._apply_state.clear()
         update._apply_state.update(self._old_apply)
 
+    def test_prerelease_version_comparison_and_smoke(self):
+        self.assertGreater(update._version("1.0.0-pre"), update._version("0.5.0"))
+        self.assertGreater(update._version("1.0.0"), update._version("1.0.0-pre"))
+        self.assertGreater(update._version("v1.0.0-pre.2"), update._version("1.0.0-pre.1"))
+        self.assertEqual(update._version("v1.0.0-pre"), update._version("1.0.0-pre"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cand = Path(tmp) / "azp.exe.new"
+            cand.write_bytes(b"MZ" + b"payload" * 16)
+            ok_proc = subprocess.CompletedProcess([str(cand), "--version"], 0, stdout="azp 1.0.0-pre\n", stderr="")
+            with mock.patch.object(update.subprocess, "run", return_value=ok_proc):
+                self.assertEqual(update.verify_candidate_exe(cand, "v1.0.0-pre"), "1.0.0-pre")
+
     def test_validate_download_url_whitelist(self):
         good = [
             "https://github.com/username-1234567/azurpromilia-switcher/releases/download/v0.6.0/azp.exe",

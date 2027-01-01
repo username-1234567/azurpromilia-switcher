@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "azurpromilia-switcher"
-version = "0.5.0"
+version = "1.0.0-pre"
 description = "Azur Promilia CN/global client switcher, sharing identical resources via NTFS hard links"
 readme = "README.md"
 requires-python = ">=3.10"
