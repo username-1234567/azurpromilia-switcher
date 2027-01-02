@@ -125,23 +125,69 @@ def _registry_game_dirs() -> dict[Path, Path | None]:
     return found
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except OSError:
+        return []
+
+
+def _safe_glob(path: Path, pattern: str) -> list[Path]:
+    try:
+        return sorted(path.glob(pattern))
+    except OSError:
+        return []
+
+
+def _safe_resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
 def _game_dirs_in(root: Path, kind: str = "manjuu") -> list[Path]:
     out = []
-    if not root.is_dir():
+    if not _safe_is_dir(root):
         return out
-    if kind == "yostar" and root.name.upper() == "AZUPRO_JP" and (
+    if kind == "yostar" and root.name.upper() == "AZUPRO_JP" and _safe_is_dir(
         root / "AzurPromiliaJP_Data"
-    ).is_dir():
+    ):
         return [root]
-    for child in root.iterdir():
-        if not child.is_dir():
-            continue
+    for child in _safe_iterdir(root):
         if kind == "yostar":
-            if child.name.upper() == "AZUPRO_JP" and (child / "AzurPromiliaJP_Data").is_dir():
+            if (
+                child.name.upper() == "AZUPRO_JP"
+                and _safe_is_dir(child)
+                and _safe_is_dir(child / "AzurPromiliaJP_Data")
+            ):
                 out.append(child)
             continue
-        if child.name.lower().endswith("_game") and any(
-            (child / n).exists() for n in ("AzurPromilia.exe", "AzurPromilia_Data")
+        if (
+            child.name.lower().endswith("_game")
+            and _safe_is_dir(child)
+            and any(_safe_exists(child / n) for n in ("AzurPromilia.exe", "AzurPromilia_Data"))
         ):
             out.append(child)
     return sorted(out)
@@ -155,8 +201,8 @@ def _game_dirs_for(root: Path, launcher_exe: Path, kind: str,
         game = registered.get(parent)
         if game is None and _is_version_dir(parent.name):
             game = registered.get(parent.parent)
-        if game and ((game / "AzurPromilia.exe").is_file()
-                     or (game / "AzurPromilia_Data").is_dir()):
+        if game and (_safe_is_file(game / "AzurPromilia.exe")
+                     or _safe_is_dir(game / "AzurPromilia_Data")):
             return [game]
     elif kind == "yostar":
         candidates.extend((launcher_exe.parent, launcher_exe.parent.parent,
@@ -165,7 +211,7 @@ def _game_dirs_for(root: Path, launcher_exe: Path, kind: str,
     seen: set[Path] = set()
     for candidate in candidates:
         for game in _game_dirs_in(candidate, kind):
-            resolved = game.resolve()
+            resolved = _safe_resolve(game)
             if resolved not in seen:
                 seen.add(resolved)
                 out.append(game)
@@ -173,25 +219,19 @@ def _game_dirs_for(root: Path, launcher_exe: Path, kind: str,
 
 
 def _launchers_in(root: Path) -> list[Path]:
-    if not root.is_dir():
+    if not _safe_is_dir(root):
         return []
-    out = [root / "launcher.exe"] if (root / "launcher.exe").is_file() else []
-    out += sorted(p for p in root.glob("*amelauncher.exe") if p.is_file())
-    try:
-        children = [child for child in root.iterdir() if child.is_dir()]
-    except OSError:
-        return out
+    out = [root / "launcher.exe"] if _safe_is_file(root / "launcher.exe") else []
+    out += [p for p in _safe_glob(root, "*amelauncher.exe") if _safe_is_file(p)]
+    children = [child for child in _safe_iterdir(root) if _safe_is_dir(child)]
     for child in children:
         exe = child / "launcher.exe"
-        if exe.is_file():
+        if _safe_is_file(exe):
             out.append(exe)
-        out += sorted(p for p in child.glob("*amelauncher.exe") if p.is_file())
-        try:
-            grandchildren = [item for item in child.iterdir() if item.is_dir()]
-        except OSError:
-            continue
+        out += [p for p in _safe_glob(child, "*amelauncher.exe") if _safe_is_file(p)]
+        grandchildren = [item for item in _safe_iterdir(child) if _safe_is_dir(item)]
         for grandchild in grandchildren:
-            out += sorted(p for p in grandchild.glob("*amelauncher.exe") if p.is_file())
+            out += [p for p in _safe_glob(grandchild, "*amelauncher.exe") if _safe_is_file(p)]
     return out
 
 
@@ -241,7 +281,7 @@ def _install_root_of(path: Path) -> Path:
     """注册表里可能是游戏目录，也可能直接是安装根；统一成安装根再扫。"""
     p = path
     if p.name.lower().endswith("_game") or any(
-        (p / n).exists() for n in ("AzurPromilia.exe", "AzurPromilia_Data", "AzurPromiliaJP_Data")
+        _safe_exists(p / n) for n in ("AzurPromilia.exe", "AzurPromilia_Data", "AzurPromiliaJP_Data")
     ):
         return p.parent
     return p
@@ -333,25 +373,17 @@ SCAN_PARENTS = ("program files", "program files (x86)", "playstation", "games", 
 def _scan_roots(base: Path) -> list[Path]:
     """盘符根或 Program Files 下，名字像启动器安装目录的目录。"""
     out: list[Path] = []
-    if not base.is_dir():
+    if not _safe_is_dir(base):
         return out
-    try:
-        children = list(base.iterdir())
-    except OSError:
-        return out
-    for child in children:
-        if not child.is_dir():
-            continue
+    for child in _safe_iterdir(base):
         low = child.name.lower()
         if low.startswith(HINTS):
-            out.append(child)
-        elif low in SCAN_PARENTS:
-            try:
-                for sub in child.iterdir():
-                    if sub.is_dir() and sub.name.lower().startswith(HINTS):
-                        out.append(sub)
-            except OSError:
-                pass
+            if _safe_is_dir(child):
+                out.append(child)
+        elif low in SCAN_PARENTS and _safe_is_dir(child):
+            for sub in _safe_iterdir(child):
+                if sub.name.lower().startswith(HINTS) and _safe_is_dir(sub):
+                    out.append(sub)
     return out
 
 
@@ -369,9 +401,9 @@ def _manual_paths() -> list[Path]:
 def add_manual(raw: str | Path) -> Install:
     path = Path(raw).expanduser()
     install = from_path(path)
-    resolved = str(path.resolve())
+    resolved = str(_safe_resolve(path))
     paths = _manual_paths()
-    if all(str(item.resolve()).lower() != resolved.lower() for item in paths):
+    if all(str(_safe_resolve(item)).lower() != resolved.lower() for item in paths):
         paths.append(path)
     MANUAL_FILE.parent.mkdir(parents=True, exist_ok=True)
     temp = MANUAL_FILE.with_suffix(MANUAL_FILE.suffix + ".tmp")
@@ -389,7 +421,7 @@ def find_installs(extra_roots: list[str] | None = None) -> list[Install]:
     roots.extend(_running_process_roots())
     for drive in string.ascii_uppercase:
         base = Path(f"{drive}:/")
-        if not base.exists():
+        if not _safe_exists(base):
             continue
         roots.extend(_scan_roots(base))
     roots.extend(_manual_paths())
@@ -406,25 +438,25 @@ def find_installs(extra_roots: list[str] | None = None) -> list[Install]:
         if resolved in seen:
             continue
         seen.add(resolved)
-        if root.is_file():
+        if _safe_is_file(root):
             try:
                 installs.append(from_path(root, registered=registered))
             except (OSError, ValueError):
                 continue
-        else:
+        elif resolved.parent != resolved:
             installs.extend(_installs_in(root, registered))
 
     # 去重：同 root 只保留版本号最大的启动器
     best: dict[str, Install] = {}
     for inst in installs:
-        key = str(inst.root.resolve()).lower()
+        key = str(_safe_resolve(inst.root)).lower()
         cur = best.get(key)
         if cur is None or _version_key(inst.version) > _version_key(cur.version):
             best[key] = inst
     ordered = sorted(best.values(), key=lambda i: str(i.root).lower())
     unique: dict[str, Install] = {}
     for inst in ordered:
-        unique.setdefault(str(inst.launcher_exe.resolve()).lower(), inst)
+        unique.setdefault(str(_safe_resolve(inst.launcher_exe)).lower(), inst)
     return sorted(unique.values(), key=lambda i: str(i.root).lower())
 
 

@@ -138,15 +138,33 @@ def _installer_region(name: str) -> str:
     return "cn"
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _scan_installers(dirs: list[Path],
                      min_bytes: int = INSTALLER_MIN_BYTES) -> dict[str, str]:
     """在常见位置找启动器安装包，按文件名判断属于哪个区服。"""
     found: dict[str, str] = {}
     for folder in dirs:
-        if not folder.is_dir():
+        if not _safe_is_dir(folder):
             continue
         for pattern in INSTALLER_PATTERNS:
-            for path in folder.glob(pattern):
+            try:
+                matches = list(folder.glob(pattern))
+            except OSError:
+                continue
+            for path in matches:
                 try:
                     if not path.is_file() or path.stat().st_size < min_bytes:
                         continue
@@ -184,7 +202,7 @@ def _read_local_version(game_dir: Path, kind: str) -> str:
     """仅从启动器索引文件读取当前本地版本，不扫描游戏目录。"""
     if kind == "yostar":
         fp = game_dir / "manifest.json"
-        if fp.is_file():
+        if _safe_is_file(fp):
             try:
                 doc = json.loads(fp.read_text("utf-8"))
                 return str(doc.get("version") or "")
@@ -192,7 +210,7 @@ def _read_local_version(game_dir: Path, kind: str) -> str:
                 return ""
         return ""
     fp = game_dir / "_index" / "version"
-    if fp.is_file():
+    if _safe_is_file(fp):
         try:
             doc = json.loads(fp.read_text("utf-8"))
             return str(doc.get("version") or "")
@@ -204,10 +222,10 @@ def _read_local_version(game_dir: Path, kind: str) -> str:
 def _quick_dirs_for(game_dir: Path) -> list[dict]:
     """返回客户端常用目录（游戏根目录 + 解析 _index/paths 中的截图与日志目录）。"""
     items: list[dict] = [
-        {"id": "game", "label": "游戏目录", "path": str(game_dir), "exists": game_dir.is_dir()},
+        {"id": "game", "label": "游戏目录", "path": str(game_dir), "exists": _safe_is_dir(game_dir)},
     ]
     paths_file = game_dir / "_index" / "paths"
-    if not paths_file.is_file():
+    if not _safe_is_file(paths_file):
         return items
     try:
         raw = json.loads(paths_file.read_text("utf-8"))
@@ -243,7 +261,7 @@ def _quick_dirs_for(game_dir: Path) -> list[dict]:
             "id": key,
             "label": label,
             "path": resolved,
-            "exists": Path(resolved).is_dir(),
+            "exists": _safe_is_dir(Path(resolved)),
         })
     return items
 
@@ -478,23 +496,40 @@ def plan_preview(payload: dict) -> dict:
 
 
 _PICK_DIR_SCRIPT = (
+    "$ErrorActionPreference = 'Stop';"
     "Add-Type -AssemblyName System.Windows.Forms;"
     "[System.Windows.Forms.Application]::EnableVisualStyles();"
     "$owner = New-Object System.Windows.Forms.Form;"
+    "$owner.StartPosition = 'CenterScreen';"
+    "$owner.ShowInTaskbar = $true;"
+    "$owner.Opacity = 0;"
     "$owner.TopMost = $true;"
-    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;"
-    "$dlg.ShowNewFolderButton = $true;"
-    "if ($env:AZP_PICK_TITLE) { $dlg.Description = $env:AZP_PICK_TITLE };"
-    "if ($env:AZP_PICK_INITIAL -and (Test-Path -LiteralPath $env:AZP_PICK_INITIAL -PathType Container)) {"
-    "  $dlg.SelectedPath = $env:AZP_PICK_INITIAL"
-    "};"
-    "$res = $dlg.ShowDialog($owner);"
-    "$owner.Dispose();"
-    "if ($res -eq [System.Windows.Forms.DialogResult]::OK) {"
-    "  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);"
-    "  [Console]::Out.Write($dlg.SelectedPath)"
+    "$owner.Size = New-Object System.Drawing.Size(1, 1);"
+    "try {"
+    "  $owner.Show();"
+    "  $owner.Activate();"
+    "  $dlg = New-Object System.Windows.Forms.FolderBrowserDialog;"
+    "  $dlg.ShowNewFolderButton = $true;"
+    "  if ($env:AZP_PICK_TITLE) { $dlg.Description = $env:AZP_PICK_TITLE };"
+    "  if ($env:AZP_PICK_INITIAL -and (Test-Path -LiteralPath $env:AZP_PICK_INITIAL -PathType Container)) {"
+    "    $dlg.SelectedPath = $env:AZP_PICK_INITIAL"
+    "  };"
+    "  $res = $dlg.ShowDialog($owner);"
+    "  if ($res -eq [System.Windows.Forms.DialogResult]::OK) {"
+    "    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);"
+    "    [Console]::Out.Write($dlg.SelectedPath)"
+    "  }"
+    "} finally {"
+    "  $owner.Dispose()"
     "}"
 )
+
+_PICK_LOCK = threading.Lock()
+_ACTIVE_PICK_HWND = 0
+
+
+class _PickDialogBusyError(RuntimeError):
+    """已有目录选择弹窗处于打开状态。"""
 
 
 def _resolve_initial_dir(raw: str) -> str:
@@ -515,16 +550,301 @@ def _resolve_initial_dir(raw: str) -> str:
         return ""
 
 
-def _run_pick_dir_dialog(initial: str, title: str, timeout: float = 180.0) -> tuple[bool, str]:
-    if os.name != "nt":
-        raise RuntimeError("当前系统不支持原生目录选择弹窗")
+def _raise_win32_window(hwnd: int) -> None:
+    if os.name != "nt" or not hwnd:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+    HWND_TOPMOST = ctypes.c_void_p(-1)
+    HWND_NOTOPMOST = ctypes.c_void_p(-2)
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_SHOWWINDOW = 0x0040
+    SWP_NOACTIVATE = 0x0010
+    SW_RESTORE = 9
+
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetWindowPos(
+            hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        )
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        if user32.GetForegroundWindow() == hwnd:
+            user32.SetWindowPos(
+                hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+    except OSError:
+        pass
+
+
+def _run_pick_dir_dialog_native(initial: str, title: str, timeout: float = 180.0) -> tuple[bool, str]:
+    """通过 Windows 原生 COM IFileOpenDialog (FOS_PICKFOLDERS) 选择目录。"""
+    import ctypes
+    from ctypes import wintypes
+
+    global _ACTIVE_PICK_HWND
+
+    COINIT_APARTMENTTHREADED = 0x2
+    COINIT_DISABLE_OLE1DDE = 0x4
+    CLSCTX_INPROC_SERVER = 0x1
+    FOS_NOCHANGEDIR = 0x00000008
+    FOS_PICKFOLDERS = 0x00000020
+    FOS_FORCEFILESYSTEM = 0x00000040
+    FOS_PATHMUSTEXIST = 0x00000800
+    SIGDN_FILESYSPATH = 0x80058000
+    HRESULT_ERROR_CANCELLED = -2147023673  # 0x800704C7
+    GW_OWNER = 4
+    WM_CLOSE = 0x0010
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    ole32 = ctypes.WinDLL("ole32")
+    shell32 = ctypes.WinDLL("shell32")
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+
+    ole32.CLSIDFromString.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(GUID)]
+    ole32.CLSIDFromString.restype = ctypes.c_long
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumThreadWindows.argtypes = [wintypes.DWORD, enum_proc_type, wintypes.LPARAM]
+    user32.EnumThreadWindows.restype = wintypes.BOOL
+
+    def _make_guid(text: str) -> GUID:
+        g = GUID()
+        hr = ole32.CLSIDFromString(text, ctypes.byref(g))
+        if hr < 0:
+            raise OSError(f"CLSIDFromString failed: 0x{hr & 0xFFFFFFFF:08X}")
+        return g
+
+    def _vcall(ptr: ctypes.c_void_p, index: int, restype, *argtypes):
+        vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+        return lambda *args: fn(ptr, *args)
+
+    def _release(ptr: ctypes.c_void_p) -> None:
+        if ptr and ptr.value:
+            _vcall(ptr, 2, wintypes.ULONG)()
+            ptr.value = None
+
+    result_box: dict[str, object] = {}
+    stop_focus = threading.Event()
+    hwnd_box = [0]
+
+    def _watch_and_focus(tid: int) -> None:
+        deadline = time.monotonic() + 4.0
+        while not stop_focus.is_set() and time.monotonic() < deadline:
+            found = [0]
+
+            def _cb(hwnd, _lparam):
+                if user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, GW_OWNER):
+                    found[0] = int(hwnd)
+                    return False
+                return True
+
+            user32.EnumThreadWindows(tid, enum_proc_type(_cb), 0)
+            if found[0]:
+                global _ACTIVE_PICK_HWND
+                hwnd_box[0] = found[0]
+                _ACTIVE_PICK_HWND = found[0]
+                _raise_win32_window(found[0])
+                return
+            stop_focus.wait(0.03)
+
+    def _worker() -> None:
+        hr_init = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        need_uninit = hr_init in (0, 1)
+        if hr_init < 0 and hr_init != -2147417850:  # RPC_E_CHANGED_MODE
+            result_box["error"] = RuntimeError(f"COM 初始化失败 (0x{hr_init & 0xFFFFFFFF:08X})")
+            return
+        dlg = ctypes.c_void_p()
+        psi_init = ctypes.c_void_p()
+        psi_res = ctypes.c_void_p()
+        focus_thread: threading.Thread | None = None
+        try:
+            clsid = _make_guid("{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}")
+            iid_dlg = _make_guid("{42f85136-db7e-439c-85f1-e4075d135fc8}")
+            iid_item = _make_guid("{43826d1e-e718-42ee-bc55-a1e261c37bfe}")
+
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(clsid), None, CLSCTX_INPROC_SERVER,
+                ctypes.byref(iid_dlg), ctypes.byref(dlg),
+            )
+            if hr < 0 or not dlg.value:
+                raise RuntimeError(f"创建系统目录选择器失败 (0x{hr & 0xFFFFFFFF:08X})")
+
+            opts = wintypes.DWORD(0)
+            hr = _vcall(dlg, 10, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(ctypes.byref(opts))
+            if hr < 0:
+                raise RuntimeError(f"读取选择器选项失败 (0x{hr & 0xFFFFFFFF:08X})")
+            new_opts = (
+                opts.value
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_PATHMUSTEXIST
+            )
+            hr = _vcall(dlg, 9, ctypes.c_long, wintypes.DWORD)(new_opts)
+            if hr < 0:
+                raise RuntimeError(f"设置选择器选项失败 (0x{hr & 0xFFFFFFFF:08X})")
+
+            if title:
+                _vcall(dlg, 17, ctypes.c_long, wintypes.LPCWSTR)(title)
+            if initial and _safe_is_dir(Path(initial)):
+                hr_item = shell32.SHCreateItemFromParsingName(
+                    initial, None, ctypes.byref(iid_item), ctypes.byref(psi_init),
+                )
+                if hr_item >= 0 and psi_init.value:
+                    _vcall(dlg, 12, ctypes.c_long, ctypes.c_void_p)(psi_init)
+                    _vcall(dlg, 11, ctypes.c_long, ctypes.c_void_p)(psi_init)
+
+            tid = int(kernel32.GetCurrentThreadId())
+            focus_thread = threading.Thread(target=_watch_and_focus, args=(tid,), daemon=True)
+            focus_thread.start()
+
+            hr = _vcall(dlg, 3, ctypes.c_long, wintypes.HWND)(0)
+            if hr == HRESULT_ERROR_CANCELLED:
+                result_box["value"] = (True, "")
+                return
+            if hr < 0:
+                raise RuntimeError(f"显示目录选择窗口失败 (0x{hr & 0xFFFFFFFF:08X})")
+
+            hr = _vcall(dlg, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(psi_res))
+            if hr < 0 or not psi_res.value:
+                result_box["value"] = (True, "")
+                return
+
+            psz = ctypes.c_void_p()
+            hr = _vcall(
+                psi_res, 5, ctypes.c_long, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+            )(SIGDN_FILESYSPATH, ctypes.byref(psz))
+            if hr < 0 or not psz.value:
+                raise RuntimeError(f"读取选中目录失败 (0x{hr & 0xFFFFFFFF:08X})")
+            try:
+                picked = ctypes.wstring_at(psz.value).strip()
+            finally:
+                ole32.CoTaskMemFree(psz)
+            result_box["value"] = (False, picked) if picked else (True, "")
+        except Exception as exc:  # noqa: BLE001
+            result_box["error"] = exc
+        finally:
+            stop_focus.set()
+            if focus_thread is not None:
+                focus_thread.join(timeout=0.5)
+            _release(psi_res)
+            _release(psi_init)
+            _release(dlg)
+            if need_uninit:
+                ole32.CoUninitialize()
+
+    if not _PICK_LOCK.acquire(blocking=False):
+        if _ACTIVE_PICK_HWND:
+            _raise_win32_window(_ACTIVE_PICK_HWND)
+        raise _PickDialogBusyError("目录选择窗口已打开，请先完成或关闭当前窗口")
+    try:
+        worker = threading.Thread(target=_worker, name="azp-pick-dir", daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+        if worker.is_alive():
+            if hwnd_box[0]:
+                try:
+                    user32.PostMessageW(hwnd_box[0], WM_CLOSE, 0, 0)
+                except OSError:
+                    pass
+            return True, ""
+        if "error" in result_box:
+            raise result_box["error"]  # type: ignore[misc]
+        return result_box.get("value", (True, ""))  # type: ignore[return-value]
+    finally:
+        _ACTIVE_PICK_HWND = 0
+        _PICK_LOCK.release()
+
+
+def _powershell_exe() -> str:
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    full = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(full) if _safe_is_file(full) else "powershell.exe"
+
+
+def _run_pick_dir_dialog_powershell(initial: str, title: str, timeout: float = 180.0) -> tuple[bool, str]:
     env = dict(os.environ)
+    for key in ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_ARCHIVE_FILE"):
+        env.pop(key, None)
     env["AZP_PICK_INITIAL"] = initial
     env["AZP_PICK_TITLE"] = title
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", _PICK_DIR_SCRIPT],
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-STA", "-Command", _PICK_DIR_SCRIPT],
             env=env,
             capture_output=True,
             timeout=timeout,
@@ -535,12 +855,27 @@ def _run_pick_dir_dialog(initial: str, title: str, timeout: float = 180.0) -> tu
     except FileNotFoundError as exc:
         raise RuntimeError("未找到 PowerShell，无法打开原生目录选择窗口") from exc
     if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raw_err = proc.stderr or b""
+        try:
+            err = raw_err.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            err = raw_err.decode("mbcs", errors="replace").strip()
         raise RuntimeError(f"打开目录选择窗口失败：{err or proc.returncode}")
     picked = proc.stdout.decode("utf-8", errors="replace").strip()
     if not picked:
         return True, ""
     return False, picked
+
+
+def _run_pick_dir_dialog(initial: str, title: str, timeout: float = 180.0) -> tuple[bool, str]:
+    if os.name != "nt":
+        raise RuntimeError("当前系统不支持原生目录选择弹窗")
+    try:
+        return _run_pick_dir_dialog_native(initial, title, timeout=timeout)
+    except _PickDialogBusyError:
+        raise
+    except Exception:  # noqa: BLE001
+        return _run_pick_dir_dialog_powershell(initial, title, timeout=timeout)
 
 
 def pick_dir(payload: dict | None = None) -> dict:

@@ -2620,6 +2620,91 @@ class DetectMoreTest(unittest.TestCase):
             self.assertEqual(found[0].launcher_exe, launcher)
             self.assertEqual(found[0].game_dir, game)
 
+    def test_scan_roots_skips_access_denied_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive = Path(tmp)
+            denied = drive / "Documents and Settings"
+            denied.mkdir()
+            azp_root = drive / "AzurPromilia"
+            azp_root.mkdir()
+            pf = drive / "Program Files"
+            pf_denied = pf / "WindowsApps"
+            pf_denied.mkdir(parents=True)
+            pf_yostar = pf / "YostarGames"
+            pf_yostar.mkdir(parents=True)
+
+            orig_is_dir = Path.is_dir
+
+            def guarded_is_dir(self_path: Path) -> bool:
+                if self_path.name in ("Documents and Settings", "WindowsApps"):
+                    raise PermissionError(13, "拒绝访问。", str(self_path))
+                return orig_is_dir(self_path)
+
+            with mock.patch.object(Path, "is_dir", guarded_is_dir):
+                roots = detect._scan_roots(drive)
+            self.assertIn(azp_root, roots)
+            self.assertIn(pf_yostar, roots)
+
+    def test_launchers_and_game_dirs_skip_access_denied_children(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "AzurPromilia"
+            denied_sub = root / "0.0.0-denied"
+            denied_sub.mkdir(parents=True)
+            ok_ver = root / "1.1.1.1"
+            ok_ver.mkdir(parents=True)
+            exe = ok_ver / "launcher.exe"
+            exe.write_bytes(b"")
+            game = root / "AzurPromilia_Game"
+            (game / "AzurPromilia_Data").mkdir(parents=True)
+
+            orig_is_dir = Path.is_dir
+            orig_iterdir = Path.iterdir
+
+            def guarded_is_dir(self_path: Path) -> bool:
+                if self_path.name == "0.0.0-denied":
+                    raise PermissionError(13, "拒绝访问。", str(self_path))
+                return orig_is_dir(self_path)
+
+            def guarded_iterdir(self_path: Path):
+                if self_path.name == "0.0.0-denied":
+                    raise PermissionError(13, "拒绝访问。", str(self_path))
+                return orig_iterdir(self_path)
+
+            with mock.patch.object(Path, "is_dir", guarded_is_dir), \
+                 mock.patch.object(Path, "iterdir", guarded_iterdir):
+                installs = detect._installs_in(root)
+            self.assertEqual(len(installs), 1)
+            self.assertEqual(installs[0].launcher_exe, exe)
+            self.assertEqual(installs[0].game_dir, game)
+
+    def test_find_installs_ignores_drive_root_from_registry(self):
+        with mock.patch.object(detect, "_registry_game_dirs", return_value={Path("C:/"): None}), \
+             mock.patch.object(detect, "_running_process_roots", return_value=[]), \
+             mock.patch.object(detect, "_manual_paths", return_value=[]), \
+             mock.patch.object(detect.string, "ascii_uppercase", ""), \
+             mock.patch.object(detect, "_installs_in", side_effect=AssertionError("不应扫描盘符根目录")):
+            self.assertEqual(detect.find_installs(), [])
+
+    def test_scan_installers_ignores_permission_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            denied = Path(tmp) / "Documents"
+            denied.mkdir()
+            ok_dir = Path(tmp) / "Downloads"
+            ok_dir.mkdir()
+            inst = ok_dir / "AzurPromilia_installer.exe"
+            inst.write_bytes(b"0" * 16)
+
+            orig_is_dir = Path.is_dir
+
+            def guarded_is_dir(self_path: Path) -> bool:
+                if self_path == denied:
+                    raise PermissionError(13, "拒绝访问。", str(self_path))
+                return orig_is_dir(self_path)
+
+            with mock.patch.object(Path, "is_dir", guarded_is_dir):
+                found = backend._scan_installers([denied, ok_dir], min_bytes=8)
+            self.assertEqual(found, {"cn": str(inst)})
+
     def test_version_key_ordering(self):
         self.assertEqual(detect._version_key("1.2.3"), (1, 2, 3))
         self.assertEqual(detect._version_key(""), (0,))

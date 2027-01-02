@@ -380,10 +380,31 @@ class PickDirAndServerAuthTest(unittest.TestCase):
                 {"cancelled": False, "path": r"D:\Games\AZP"},
             )
 
+    def test_pick_dir_dialog_prefers_native_and_propagates_busy(self):
+        with mock.patch.object(backend.os, "name", "nt"), \
+             mock.patch.object(backend, "_run_pick_dir_dialog_native", return_value=(False, r"E:\AzurPromilia")) as native, \
+             mock.patch.object(backend, "_run_pick_dir_dialog_powershell", side_effect=AssertionError("不应回退")) as ps:
+            cancelled, path = backend._run_pick_dir_dialog(r"E:\AzurPromilia", "选择启动器安装目录")
+        self.assertFalse(cancelled)
+        self.assertEqual(path, r"E:\AzurPromilia")
+        native.assert_called_once()
+        ps.assert_not_called()
+
+        with mock.patch.object(backend.os, "name", "nt"), \
+             mock.patch.object(
+                 backend,
+                 "_run_pick_dir_dialog_native",
+                 side_effect=backend._PickDialogBusyError("目录选择窗口已打开"),
+             ), \
+             mock.patch.object(backend, "_run_pick_dir_dialog_powershell", side_effect=AssertionError("繁忙时不应回退")):
+            with self.assertRaises(backend._PickDialogBusyError):
+                backend._run_pick_dir_dialog("", "选择目录")
+
     def test_pick_dir_dialog_passes_initial_only_via_env(self):
         tricky = r"C:\Games\$(calc);'test'"
         fake_proc = mock.Mock(returncode=0, stdout=b"", stderr=b"")
         with mock.patch.object(backend.os, "name", "nt"), \
+             mock.patch.object(backend, "_run_pick_dir_dialog_native", side_effect=RuntimeError("com unavailable")), \
              mock.patch.object(subprocess, "run", return_value=fake_proc) as mocked_run:
             cancelled, path = backend._run_pick_dir_dialog(tricky, "选择目标目录")
         self.assertTrue(cancelled)
@@ -391,8 +412,17 @@ class PickDirAndServerAuthTest(unittest.TestCase):
         cmd = mocked_run.call_args.args[0]
         env = mocked_run.call_args.kwargs["env"]
         self.assertNotIn(tricky, " ".join(cmd))
+        self.assertIn("$ErrorActionPreference = 'Stop'", cmd[-1])
         self.assertEqual(env["AZP_PICK_INITIAL"], tricky)
         self.assertEqual(env["AZP_PICK_TITLE"], "选择目标目录")
+
+    def test_pick_dir_powershell_fallback_reports_nonzero_exit(self):
+        fake_proc = mock.Mock(returncode=1, stdout=b"", stderr="权限受限".encode("utf-8"))
+        with mock.patch.object(backend.os, "name", "nt"), \
+             mock.patch.object(backend, "_run_pick_dir_dialog_native", side_effect=RuntimeError("com unavailable")), \
+             mock.patch.object(subprocess, "run", return_value=fake_proc):
+            with self.assertRaisesRegex(RuntimeError, "权限受限"):
+                backend._run_pick_dir_dialog("", "选择目录")
 
     def test_server_pick_dir_requires_token(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)

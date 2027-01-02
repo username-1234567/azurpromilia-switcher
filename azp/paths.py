@@ -53,14 +53,13 @@ def legacy_out_dir() -> Path:
 def _looks_like_azp_out(folder: Path) -> bool:
     for name in _LEGACY_MARKERS:
         cand = folder / name
-        if cand.is_file():
-            return True
-        if cand.is_dir():
-            try:
-                if any(cand.iterdir()):
-                    return True
-            except OSError:
-                continue
+        try:
+            if cand.is_file():
+                return True
+            if cand.is_dir() and any(cand.iterdir()):
+                return True
+        except OSError:
+            continue
     try:
         if any(folder.glob("plan_*.csv")):
             return True
@@ -72,7 +71,10 @@ def _looks_like_azp_out(folder: Path) -> bool:
 def find_legacy_out(target_dir: Path | None = None) -> Path | None:
     """检查程序旁是否存在包含有效数据的旧版 out/ 目录；与目标目录相同时返回 None。"""
     legacy = legacy_out_dir()
-    if not legacy.is_dir():
+    try:
+        if not legacy.is_dir():
+            return None
+    except OSError:
         return None
     dest = target_dir if target_dir is not None else default_data_dir()
     try:

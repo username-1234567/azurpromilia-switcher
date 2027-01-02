@@ -112,13 +112,13 @@
         <details class="fold launcher-details">
           <summary data-i18n="launcher_elsewhere">启动器装在其他位置？</summary>
           <div class="launcher-form">
-            <label class="field">
-              <span data-i18n="launcher_path">启动器路径</span>
+            <div class="field">
+              <label for="launcherPath" data-i18n="launcher_path">启动器路径</label>
               <div class="input-row">
                 <input id="launcherPath" data-i18n-placeholder="launcher_path_ph" placeholder="启动器 exe 或安装目录" spellcheck="false">
                 <button class="ghost" id="pickLauncher" type="button" data-i18n="browse">浏览…</button>
               </div>
-            </label>
+            </div>
             <button class="ghost" id="addLauncher" type="button" data-i18n="add_launcher">添加启动器</button>
           </div>
         </details>
@@ -136,13 +136,13 @@
             <span data-i18n="target_region">目标区</span>
             <select id="target"></select>
           </label>
-          <label class="field">
-            <span data-i18n="target_dir">目标目录</span>
+          <div class="field">
+            <label for="targetDir" data-i18n="target_dir">目标目录</label>
             <div class="input-row">
               <input id="targetDir" data-i18n-placeholder="target_dir_ph" placeholder="留空使用默认目录" spellcheck="false">
               <button class="ghost" id="pickTargetDir" type="button" data-i18n="browse">浏览…</button>
             </div>
-          </label>
+          </div>
           <button class="primary" id="calc" data-i18n="calc_plan">计算计划</button>
         </div>
         <p class="hint" id="targetHint"></p>
@@ -296,13 +296,13 @@
                   <span data-i18n="lan_pin_label">6 位口令</span>
                   <input id="lanPin" maxlength="8" inputmode="numeric" data-i18n-placeholder="lan_pin_ph" placeholder="如 482916" spellcheck="false">
                 </label>
-                <label class="field lan-target-field">
-                  <span data-i18n="lan_target_label">接收目录</span>
+                <div class="field lan-target-field">
+                  <label for="lanTargetDir" data-i18n="lan_target_label">接收目录</label>
                   <div class="input-row">
                     <input id="lanTargetDir" data-i18n-placeholder="lan_target_ph" placeholder="留空按发送端目录名建在源区同盘" spellcheck="false">
                     <button class="ghost" id="pickLanTargetDir" type="button" data-i18n="browse">浏览…</button>
                   </div>
-                </label>
+                </div>
               </div>
               <div class="tool-row lan-recv-actions">
                 <button class="ghost small" id="btnLanProbe" type="button" data-i18n="btn_lan_probe">校验连接</button>
