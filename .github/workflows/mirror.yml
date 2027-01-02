@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch main branch and all tags
-        run: git fetch --force origin +refs/heads/main:refs/heads/main +refs/tags/*:refs/tags/*
+        run: git fetch --force origin +refs/heads/main:refs/remotes/origin/main +refs/tags/*:refs/tags/*
 
       - name: Push mirror to Gitee
         env:
@@ -48,7 +48,7 @@ jobs:
           ssh-keyscan -H gitee.com > "$TMP_DIR/known_hosts" 2>/dev/null
 
           GIT_SSH_COMMAND="ssh -i $TMP_DIR/id_mirror -o UserKnownHostsFile=$TMP_DIR/known_hosts -o StrictHostKeyChecking=yes" \
-            git push --force "$MIRROR_URL" refs/heads/main:refs/heads/main
+            git push --force "$MIRROR_URL" refs/remotes/origin/main:refs/heads/main
           GIT_SSH_COMMAND="ssh -i $TMP_DIR/id_mirror -o UserKnownHostsFile=$TMP_DIR/known_hosts -o StrictHostKeyChecking=yes" \
             git push --force --tags "$MIRROR_URL"
 
@@ -74,7 +74,7 @@ jobs:
           ssh-keyscan -H codeberg.org > "$TMP_DIR/known_hosts" 2>/dev/null
 
           GIT_SSH_COMMAND="ssh -i $TMP_DIR/id_mirror -o UserKnownHostsFile=$TMP_DIR/known_hosts -o StrictHostKeyChecking=yes" \
-            git push --force "$MIRROR_URL" refs/heads/main:refs/heads/main
+            git push --force "$MIRROR_URL" refs/remotes/origin/main:refs/heads/main
           GIT_SSH_COMMAND="ssh -i $TMP_DIR/id_mirror -o UserKnownHostsFile=$TMP_DIR/known_hosts -o StrictHostKeyChecking=yes" \
             git push --force --tags "$MIRROR_URL"
 
