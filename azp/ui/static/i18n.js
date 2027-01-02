@@ -122,7 +122,6 @@
       net_probe_bad_item: "{host} 不可用",
 
       step3_title: "核对计划并执行",
-      step3_sub: "确认后开始；写入会记入账本，可回滚。",
       env_check: "环境检查",
       start_exec: "开始执行",
       plan_ok: "环境检查通过",
@@ -700,7 +699,6 @@
       net_probe_bad_item: "{host} 不可用",
 
       step3_title: "核對計畫並執行",
-      step3_sub: "確認後開始；寫入會記入帳本，可回溯。",
       env_check: "環境檢查",
       start_exec: "開始執行",
       plan_ok: "環境檢查通過",
@@ -1278,7 +1276,6 @@
       net_probe_bad_item: "{host} 到達不可",
 
       step3_title: "計画を確認して実行",
-      step3_sub: "確定後に開始します。書き込みはジャーナルに記録され、ロールバック可能です。",
       env_check: "環境チェック",
       start_exec: "実行開始",
       plan_ok: "環境チェック通過",
