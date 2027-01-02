@@ -2127,6 +2127,125 @@ class ChannelSwapTest(unittest.TestCase):
             self.assertEqual(channels_swap.current(official), "bilibili")
             self.assertTrue((bak / "official").is_dir())
 
+    def test_fetch_source_from_manifest_reuses_identical_and_downloads_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            official = self._client(root / "official", False)
+            common_data = b"same-dll-bytes"
+            diff_old = b"official-diff"
+            diff_new = b"bilibili-diff"
+            bl_exe = b"bl-platform-exe"
+            bili_cfg = b"bili-config-dat"
+
+            sdk = channels_swap.sdk_dir(official)
+            (sdk / "common.dll").write_bytes(common_data)
+            (sdk / "diff.dll").write_bytes(diff_old)
+
+            def md5_hex(blob: bytes) -> str:
+                return hashlib.md5(blob).hexdigest()
+
+            bili_manifest = {
+                "cdn_host": "https://cdn.invalid",
+                "files": {
+                    "mj_sdk/res/app_config.dat": {
+                        "size": len(bili_cfg), "md5": md5_hex(bili_cfg), "url": "rel/cfg",
+                    },
+                    "AzurPromilia_Data/Plugins/mj_sdk/common.dll": {
+                        "size": len(common_data), "md5": md5_hex(common_data), "url": "rel/common",
+                    },
+                    "AzurPromilia_Data/Plugins/mj_sdk/diff.dll": {
+                        "size": len(diff_new), "md5": md5_hex(diff_new), "url": "rel/diff",
+                    },
+                    "AzurPromilia_Data/Plugins/mj_sdk/BLPlatform64/PCGamePlatform.exe": {
+                        "size": len(bl_exe), "md5": md5_hex(bl_exe), "url": "rel/bl",
+                    },
+                    "AzurPromilia_Data/other_huge.pak": {
+                        "size": 999999, "md5": "0" * 32, "url": "rel/huge",
+                    },
+                },
+            }
+            payloads = {
+                "app_config.dat": bili_cfg,
+                "Plugins_mj_sdk/diff.dll": diff_new,
+                "Plugins_mj_sdk/BLPlatform64/PCGamePlatform.exe": bl_exe,
+            }
+            downloaded_paths: list[str] = []
+
+            def fake_fetch_run(rows, target, **kwargs):
+                for row in rows:
+                    self.assertTrue(row["src_or_url"].startswith("https://cdn.invalid/"))
+                    downloaded_paths.append(row["path"])
+                    dest = Path(target) / row["path"]
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(payloads[row["path"]])
+                return fetch.Stats(len(rows), sum(r["size"] for r in rows))
+
+            src = root / "src"
+            with mock.patch.object(channels_swap.fetch, "run", side_effect=fake_fetch_run):
+                summary = channels_swap.fetch_source_from_manifest(
+                    bili_manifest,
+                    "bilibili",
+                    source_dir=src,
+                    local_game_dir=official,
+                )
+            self.assertEqual(summary["reused_files"], 1)
+            self.assertEqual(summary["download_files"], 3)
+            self.assertEqual(set(downloaded_paths), set(payloads.keys()))
+            self.assertTrue(channels_swap.source_ready("bilibili", src))
+            self.assertEqual((src / "bilibili" / "Plugins_mj_sdk" / "common.dll").read_bytes(), common_data)
+            self.assertEqual((src / "bilibili" / "app_config.dat").read_bytes(), bili_cfg)
+
+            with mock.patch.object(channels_swap.preflight, "running_games", return_value=[]):
+                channels_swap.switch(official, "official", "bilibili", source_dir=src, backup_dir=root / "bak")
+            self.assertEqual(channels_swap.current(official), "bilibili")
+            self.assertEqual((sdk / "diff.dll").read_bytes(), diff_new)
+
+    def test_fetch_source_rejects_mismatched_channel_manifest(self):
+        official_manifest = {
+            "files": {
+                "mj_sdk/res/app_config.dat": {"size": 3, "md5": "0" * 32, "url": "https://cdn.invalid/c"},
+                "AzurPromilia_Data/Plugins/mj_sdk/union_pcsdk.dll": {"size": 3, "md5": "0" * 32, "url": "https://cdn.invalid/u"},
+            },
+        }
+        bili_manifest = {
+            "files": {
+                "mj_sdk/res/app_config.dat": {"size": 3, "md5": "0" * 32, "url": "https://cdn.invalid/c"},
+                "AzurPromilia_Data/Plugins/mj_sdk/BLPlatform64/PCGamePlatform.exe": {"size": 3, "md5": "0" * 32, "url": "https://cdn.invalid/b"},
+            },
+        }
+        with self.assertRaises(channels_swap.ChannelError):
+            channels_swap.extract_manifest_channel_files(official_manifest, "bilibili")
+        with self.assertRaises(channels_swap.ChannelError):
+            channels_swap.extract_manifest_channel_files(bili_manifest, "official")
+
+    def test_detect_all_merges_dual_cn_bili_and_channel_info_reports_launchers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = self._client(root / "official", False)
+            cn_row = {
+                "key": "cn", "label": "国服", "root": str(root / "official"),
+                "game": str(game), "installed": True, "kind": "manjuu", "homepage": "",
+            }
+            bili_row_shared = {
+                "key": "bili", "label": "哔哩哔哩服", "root": str(root / "bili"),
+                "game": str(game), "installed": True, "kind": "manjuu", "homepage": "",
+            }
+            with mock.patch.object(backend, "_install_rows", return_value=[cn_row, bili_row_shared]), \
+                 mock.patch.object(backend, "find_installers", return_value={}):
+                data = backend.detect_all({"out": str(root / "out")})
+                cn_cards = [r for r in data["installs"] if r["key"] in ("cn", "bili")]
+                self.assertEqual(len(cn_cards), 1)
+                self.assertEqual(cn_cards[0]["key"], "cn")
+                self.assertEqual(len(cn_cards[0]["launchers"]), 2)
+                self.assertEqual({l["key"] for l in cn_cards[0]["launchers"]}, {"cn", "bili"})
+                backend.validate_maintenance_key(game, "cn")
+                backend.validate_maintenance_key(game, "bili")
+
+            with mock.patch.object(backend, "_api_for", side_effect=lambda k: object() if k in ("cn", "bili") else None):
+                info = backend.channel_info({"target": str(game), "out": str(root / "out")})
+            self.assertEqual(info["current"], "official")
+            self.assertEqual(info["launchers"], {"official": True, "bilibili": True})
+
 
 class InstallerScanTest(unittest.TestCase):
     def test_maps_installer_names(self):

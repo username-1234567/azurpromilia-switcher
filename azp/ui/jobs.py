@@ -75,6 +75,7 @@ def _capture_job_stdout(job: "Job"):
 
 _CANCELLABLE_ACTIONS = {
     "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests", "lan-receive",
+    "channel-fetch", "channel-switch",
 }
 
 _PHASE_KEYS = {
@@ -114,6 +115,7 @@ _PHASE_KEYS = {
     "核对本地可复用文件": "lan_scan",
     "局域网接收": "lan_receive",
     "提取渠道源": "channel_extract",
+    "拉取渠道源": "channel_fetch",
     "切换渠道": "channel_switch",
     "还原渠道备份": "channel_restore",
     "完成": "done",
@@ -709,6 +711,76 @@ def _apply_stage_progress(
             job.update_rate(done_b, total_b)
         job.message = msg
 
+def _fetch_channel_source(
+    job: Job,
+    target: Path,
+    server: str,
+    out: Path,
+    payload: dict,
+) -> dict:
+    region_key = channels_swap.SERVER_TO_REGION.get(server)
+    if not region_key:
+        raise channels_swap.ChannelError("只支持 official / bilibili")
+    label = channels_swap.LABELS.get(server, server)
+    job.set_state(
+        phase="获取最新清单",
+        phase_key="fetch_manifest",
+        indeterminate=True,
+        cancellable=True,
+    )
+    manifest_data, _ = backend._manifest_for(region_key, out, bool(payload.get("force")))
+    if _stop_if_cancelled(job):
+        raise channels_swap.ChannelError("已取消拉取渠道源")
+
+    workers, max_bps = _resolve_download_options(payload)
+    job.set_state(
+        phase="拉取渠道源",
+        phase_key="channel_fetch",
+        indeterminate=True,
+        cancellable=True,
+        done_files=0,
+        total_files=0,
+        done_bytes=0,
+        total_bytes=0,
+        reset_rate=True,
+    )
+
+    def _on_dl(stats: fetch.Stats) -> None:
+        cur_bytes = stats.current_bytes
+        net_bytes = stats.net_bytes
+        remain_bytes = max(stats.total_bytes - cur_bytes, 0)
+        with job._lock:
+            job.done_files = stats.done_files
+            job.total_files = stats.total_files
+            job.done_bytes = cur_bytes
+            job.total_bytes = stats.total_bytes
+            job.indeterminate = (stats.total_bytes <= 0 and stats.total_files <= 0)
+            job.update_rate(net_bytes, stats.total_bytes, remain_bytes=remain_bytes)
+            job.phase_args = {
+                "kind": "download",
+                "done": stats.done_files,
+                "total": stats.total_files,
+            }
+            job.message = f"下载 {stats.done_files:,}/{stats.total_files:,}"
+
+    summary = channels_swap.fetch_source_from_manifest(
+        manifest_data,
+        server,
+        source_dir=out / "cn_sources",
+        local_game_dir=target if target.is_dir() else None,
+        workers=workers,
+        max_bps=max_bps,
+        on_download_progress=_on_dl,
+        cancel_event=job.cancel_event,
+    )
+    dl_mib = summary["download_bytes"] / (1 << 20)
+    job.log(
+        f"已拉取{label}渠道源：本地复用 {summary['reused_files']} 个，"
+        f"下载 {summary['download_files']} 个（{dl_mib:.1f} MiB）→ {summary['path']}"
+    )
+    return summary
+
+
 def _execute_maintenance(job: Job, payload: dict) -> None:
     action = str(payload.get("action") or "")
     out = Path(payload.get("out") or paths.default_data_dir())
@@ -725,10 +797,20 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         job.set_state(result={"channel_extract": {"server": server, "path": str(dest)}})
         job.log(f"已提取{channels_swap.LABELS.get(server, server)}渠道源：{dest}")
         code = 0
+    elif action == "channel-fetch":
+        server = str(payload.get("server") or "")
+        summary = _fetch_channel_source(job, target, server, out, payload)
+        job.set_state(result={"channel_fetch": summary})
+        code = 0
     elif action == "channel-switch":
-        job.set_state(phase="切换渠道", phase_key="channel_switch", indeterminate=True, cancellable=False)
         from_server = str(payload.get("from") or "")
         to_server = str(payload.get("to") or "")
+        fetched_summary: dict | None = None
+        if not channels_swap.source_ready(to_server, out / "cn_sources") and payload.get("fetch_missing"):
+            fetched_summary = _fetch_channel_source(job, target, to_server, out, payload)
+            if _stop_if_cancelled(job):
+                return
+        job.set_state(phase="切换渠道", phase_key="channel_switch", indeterminate=True, cancellable=False)
         entry = journal.Entry("channel", target)
         details: dict = {}
         backup = channels_swap.switch(
@@ -740,11 +822,14 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             entry.save()
         mode = "极速差异同步（跳过 CefView）" if details.get("incremental") else "全量同步"
         refresh_note = "，已自动刷新当前渠道源" if details.get("refreshed_source") else ""
-        job.set_state(result={"channel_switch": {
+        res_payload = {
             "from": from_server, "to": to_server, "backup": str(backup),
             "incremental": bool(details.get("incremental")),
             "refreshed_source": bool(details.get("refreshed_source")),
-        }})
+        }
+        if fetched_summary is not None:
+            res_payload["fetched_source"] = fetched_summary
+        job.set_state(result={"channel_switch": res_payload})
         job.log(
             f"已切换到{channels_swap.LABELS.get(to_server, to_server)}"
             f"（{mode}{refresh_note}），原文件备份在 {backup}"

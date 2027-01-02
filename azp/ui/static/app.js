@@ -944,9 +944,10 @@ function renderCards() {
     box.innerHTML = `<p class="empty">${escapeHtml(t("no_launcher_empty"))}</p>`;
     return;
   }
+  const cnCardCount = state.installs.filter((x) => x.key === "cn" || x.key === "bili").length;
   for (const item of state.installs) {
     const group = item.key === "bili" ? "cn" : item.key;
-    const active = group === "cn"
+    const active = group === "cn" && cnCardCount <= 1
       ? state.base === "cn" || state.base === "bili"
       : state.base === item.key;
     const card = document.createElement("article");
@@ -967,10 +968,13 @@ function renderCards() {
     let channelHint = "";
     if (item.variants && item.variants.length && state.channel) {
       const src = state.channel.sources || {};
+      const lch = state.channel.launchers || {};
+      const offStatus = src.official ? t("ready_short") : (lch.official ? t("fetchable_short") : t("missing_short"));
+      const biliStatus = src.bilibili ? t("ready_short") : (lch.bilibili ? t("fetchable_short") : t("missing_short"));
       channelHint = `<p class="hint">${escapeHtml(t("channel_line", {
         current: channelLabel(state.channel.current, state.channel.current_label),
-        off: src.official ? t("ready_short") : t("missing_short"),
-        bili: src.bilibili ? t("ready_short") : t("missing_short"),
+        off: offStatus,
+        bili: biliStatus,
       }))}</p>`;
       if (state.channel.consistent === false && state.channel.mismatch) {
         channelHint += `<p class="hint warn-text">${escapeHtml(state.channel.mismatch)}</p>`;
@@ -1043,7 +1047,9 @@ async function switchChannel(to) {
   const labels = info.labels || {};
   const fromLabel = channelLabel(info.current, labels[info.current] || info.current);
   const toLabel = channelLabel(to, labels[to] || to);
-  if (!info.sources || !info.sources[to]) {
+  const hasSource = Boolean(info.sources && info.sources[to]);
+  const hasLauncher = Boolean(info.launchers && info.launchers[to]);
+  if (!hasSource && !hasLauncher) {
     if (to === "bilibili") {
       $("maintHint").innerHTML = t("channel_missing_bili_html");
       log(t("channel_missing_bili_log"));
@@ -1053,14 +1059,17 @@ async function switchChannel(to) {
     return;
   }
   const repairing = info.consistent === false;
-  const text = repairing
-    ? t("channel_repair_warn", { to: toLabel })
-    : t("channel_switch_warn", { from: fromLabel, to: toLabel });
-  runMaint(
+  const fetchMissing = !hasSource && hasLauncher;
+  const text = fetchMissing
+    ? t("channel_fetch_switch_warn", { from: fromLabel, to: toLabel })
+    : (repairing
+      ? t("channel_repair_warn", { to: toLabel })
+      : t("channel_switch_warn", { from: fromLabel, to: toLabel }));
+  return runMaint(
     "channel-switch",
-    t(repairing ? "channel_repair_title" : "channel_switch_title"),
+    t(repairing && !fetchMissing ? "channel_repair_title" : "channel_switch_title"),
     text,
-    { from: info.current, to },
+    { from: info.current, to, fetch_missing: fetchMissing, target: info.target || "" },
   );
 }
 
@@ -1485,6 +1494,7 @@ async function runJob() {
 
 const CANCELLABLE_ACTIONS = new Set([
   "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests", "lan-receive",
+  "channel-fetch",
 ]);
 
 function isActionCancellable(action) {
@@ -1634,6 +1644,7 @@ const ACTION_PHASE_KEYS = {
   "lan-receive": "phase_lan_receive",
   remove: "grp_remove",
   "channel-extract": "phase_channel_extract",
+  "channel-fetch": "phase_channel_fetch",
   "channel-switch": "phase_channel_switch",
   "channel-restore": "phase_channel_restore",
 };
@@ -1856,6 +1867,10 @@ function formatJobOutcomeSummary(s) {
   if (res.channel_extract) {
     const c = res.channel_extract;
     return `${t("phase_channel_extract")}：${channelLabel(c.server, c.server)}`;
+  }
+  if (res.channel_fetch) {
+    const c = res.channel_fetch;
+    return `${t("phase_channel_fetch")}：${channelLabel(c.server, c.server)}`;
   }
   if (res.channel_switch) {
     const c = res.channel_switch;
@@ -2327,7 +2342,14 @@ async function ensureGameNotRunning() {
 
 function renderLaunchOptions() {
   const select = $("launchDir");
-  const installed = state.installs.filter((x) => x.installed && x.game);
+  const seenGames = new Set();
+  const installed = state.installs.filter((x) => {
+    if (!x.installed || !x.game) return false;
+    const norm = String(x.game).toLowerCase();
+    if (seenGames.has(norm)) return false;
+    seenGames.add(norm);
+    return true;
+  });
   let saved = "";
   try { saved = localStorage.getItem("azp-launch-dir") || ""; } catch (e) {}
   const prev = select.value || saved;
@@ -2920,14 +2942,17 @@ function renderMaintDirs() {
   const items = new Map();
   for (const item of state.installs) {
     if (item.installed && item.game) {
-      items.set(item.game, {
-        dir: item.game, key: item.key, base: "", label: regionLabel(item.key, item.label),
-      });
+      const norm = String(item.game).toLowerCase();
+      if (!items.has(norm)) {
+        items.set(norm, {
+          dir: item.game, key: item.key, base: "", label: regionLabel(item.key, item.label),
+        });
+      }
     }
   }
   if (state.lastPlan && state.lastPlan.target.dir) {
     const p = state.lastPlan;
-    items.set(p.target.dir, {
+    items.set(String(p.target.dir).toLowerCase(), {
       dir: p.target.dir,
       key: p.target.key,
       base: p.base.game,
@@ -3251,7 +3276,7 @@ async function runJournalClean() {
 async function runMaint(action, title, warning, extra) {
   if (isWriteMaintAction(action, extra) && !await ensureGameNotRunning()) return;
   const context = maintContext();
-  const dir = context.dir;
+  const dir = (extra && extra.target) || context.dir;
   if (!dir) {
     log(t("maint_need_dir"));
     return;
@@ -3263,7 +3288,12 @@ async function runMaint(action, title, warning, extra) {
   }
 
   let dlOpts = {};
-  if (action === "repair" || action === "game-update") {
+  if (
+    action === "repair"
+    || action === "game-update"
+    || action === "channel-fetch"
+    || (action === "channel-switch" && extra && extra.fetch_missing)
+  ) {
     try {
       dlOpts = readDownloadOptions();
     } catch (err) {
@@ -3435,7 +3465,7 @@ $("btnChannelExtract").addEventListener("click", () => {
   }
   runMaint("channel-extract", t("channel_extract_title"),
     t("channel_extract_warn", { dir: cnSourcesDirLabel() }),
-    { server: info.current });
+    { server: info.current, target: info.target || "" });
 });
 $("clear").addEventListener("click", () => { $("log").textContent = ""; });
 if ($("logFold")) {

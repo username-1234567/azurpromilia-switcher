@@ -71,9 +71,15 @@ def _group(key: str) -> str:
 
 
 def _game_dir(key: str) -> Path | None:
-    for row in _install_rows():
+    rows = _install_rows()
+    for row in rows:
         if row["key"] == key and row["installed"]:
             return Path(row["game"])
+    if key in ("cn", "bili"):
+        other = "bili" if key == "cn" else "cn"
+        for row in rows:
+            if row["key"] == other and row["installed"]:
+                return Path(row["game"])
     return None
 
 
@@ -94,11 +100,21 @@ def validate_maintenance_key(target: Path, key: str) -> None:
     if not key:
         raise ValueError("无法识别维护目录的区服，请重新计算计划")
     resolved = target.resolve()
-    for row in _install_rows():
-        if row["installed"] and row["game"] and Path(row["game"]).resolve() == resolved:
-            if row["key"] != key:
-                raise ValueError(f"目录属于 {row['label']}，不能使用 {key} 的清单")
+    matching = [
+        row for row in _install_rows()
+        if row["installed"] and row["game"] and Path(row["game"]).resolve() == resolved
+    ]
+    if not matching:
+        return
+    matched_keys = {row["key"] for row in matching}
+    if key in matched_keys:
+        return
+    if any(_group(k) == "cn" for k in matched_keys) and _group(key) == "cn":
+        actual = channels_swap.inspect(target)["current"]
+        if channels_swap.SERVER_TO_REGION.get(actual or "") == key:
             return
+    first = matching[0]
+    raise ValueError(f"目录属于 {first['label']}，不能使用 {key} 的清单")
 
 
 def _manifest_for(key: str, out: Path, force: bool) -> tuple[dict, list[str]]:
@@ -311,8 +327,81 @@ def _check_version_changes(rows: list[dict], out: Path) -> list[dict]:
     return changes
 
 
+def _merge_cn_rows(rows: list[dict], source_dir: Path) -> list[dict]:
+    """合并共用同一客户端目录（或仅装有启动器）的官服/B 服卡片，保留各自启动器路径。"""
+    cn_rows = [row for row in rows if _group(str(row.get("key") or "")) == "cn"]
+    if not cn_rows:
+        return rows
+
+    def _launcher_entry(row: dict) -> dict:
+        k = str(row.get("key") or "")
+        return {
+            "key": k,
+            "server": channels_swap.REGION_TO_SERVER.get(k, ""),
+            "label": row.get("label") or k,
+            "root": str(row.get("root") or ""),
+        }
+
+    all_launchers = [_launcher_entry(r) for r in cn_rows if r.get("root")]
+    if len(cn_rows) == 1:
+        single = dict(cn_rows[0])
+        single["launchers"] = all_launchers
+        return [single if row is cn_rows[0] else row for row in rows]
+
+    installed_groups: dict[str, list[dict]] = {}
+    for row in cn_rows:
+        if row.get("installed") and row.get("game"):
+            try:
+                norm = os.path.normcase(os.path.normpath(str(Path(row["game"]).resolve())))
+            except OSError:
+                norm = os.path.normcase(os.path.normpath(str(row["game"])))
+            installed_groups.setdefault(norm, []).append(row)
+
+    merged_cn: list[dict] = []
+    if len(installed_groups) <= 1:
+        if installed_groups:
+            inst_list = next(iter(installed_groups.values()))
+            game_path = str(inst_list[0]["game"])
+            actual_srv = channels_swap.inspect(Path(game_path), source_dir=source_dir)["current"]
+            desired_key = channels_swap.SERVER_TO_REGION.get(actual_srv or "", "")
+            primary = next((r for r in cn_rows if r["key"] == desired_key), None)
+            if primary is None:
+                primary = next((r for r in cn_rows if r["key"] == "cn"), inst_list[0])
+            merged = dict(primary)
+            merged["installed"] = True
+            merged["game"] = game_path
+            merged["launchers"] = all_launchers
+            merged_cn.append(merged)
+        else:
+            primary = next((r for r in cn_rows if r["key"] == "cn"), cn_rows[0])
+            merged = dict(primary)
+            merged["launchers"] = all_launchers
+            merged_cn.append(merged)
+    else:
+        for group_rows in installed_groups.values():
+            game_path = str(group_rows[0]["game"])
+            actual_srv = channels_swap.inspect(Path(game_path), source_dir=source_dir)["current"]
+            desired_key = channels_swap.SERVER_TO_REGION.get(actual_srv or "", "")
+            primary = next((r for r in group_rows if r["key"] == desired_key), group_rows[0])
+            merged = dict(primary)
+            merged["launchers"] = [_launcher_entry(r) for r in group_rows if r.get("root")]
+            merged_cn.append(merged)
+
+    out_rows: list[dict] = []
+    inserted = False
+    for row in rows:
+        if _group(str(row.get("key") or "")) == "cn":
+            if not inserted:
+                out_rows.extend(merged_cn)
+                inserted = True
+        else:
+            out_rows.append(row)
+    return out_rows
+
+
 def detect_all(payload: dict | None = None) -> dict:
-    rows = _install_rows()
+    out = Path((payload or {}).get("out") or paths.default_data_dir())
+    rows = _merge_cn_rows(_install_rows(), out / "cn_sources")
     installers = find_installers()
     defaults: dict[str, str] = {}
     base = next((row for row in rows if row["installed"]), None)
@@ -330,6 +419,7 @@ def detect_all(payload: dict | None = None) -> dict:
         group = _group(row["key"])
         row["installer"] = installers.get(row["key"]) or installers.get(group) or ""
         row["variants"] = _variants_for(row["key"])
+        row.setdefault("launchers", [])
         if row.get("installed") and row.get("game"):
             gdir = Path(row["game"])
             row["local_version"] = _read_local_version(gdir, str(row.get("kind") or ""))
@@ -353,7 +443,6 @@ def detect_all(payload: dict | None = None) -> dict:
             }))
     from . import jobs
 
-    out = Path((payload or {}).get("out") or paths.default_data_dir())
     legacy = paths.find_legacy_out(out)
     version_changes = _check_version_changes(rows, out)
     return {
@@ -1301,7 +1390,7 @@ def launch_game(payload: dict) -> dict:
 
 
 def channel_info(payload: dict) -> dict:
-    """当前客户端的渠道（官服 / B 服）、一致性校验结果与已有渠道源。"""
+    """当前客户端的渠道（官服 / B 服）、一致性校验结果、已有渠道源与已装启动器状态。"""
     raw = str(payload.get("target") or "").strip()
     if not raw:
         raise ValueError("没有指定目录")
@@ -1309,6 +1398,10 @@ def channel_info(payload: dict) -> dict:
     source_dir = Path(payload["out"]) / "cn_sources" if payload.get("out") else channels_swap.SOURCE_DIR
     info = channels_swap.inspect(root, source_dir=source_dir)
     current = info["current"]
+    launchers = {
+        "official": _api_for("cn") is not None,
+        "bilibili": _api_for("bili") is not None,
+    }
     return {
         "target": raw,
         "current": current,
@@ -1316,6 +1409,7 @@ def channel_info(payload: dict) -> dict:
         "consistent": info["consistent"],
         "mismatch": info["mismatch"],
         "sources": channels_swap.sources(source_dir),
+        "launchers": launchers,
         "labels": channels_swap.LABELS,
     }
 

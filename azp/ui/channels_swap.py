@@ -15,18 +15,23 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import threading
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from .. import paths, preflight
+from .. import fetch, hashes, paths, preflight
 
 SERVERS = ("official", "bilibili")
 LABELS = {"official": "官服", "bilibili": "哔哩哔哩服"}
+SERVER_TO_REGION = {"official": "cn", "bilibili": "bili"}
+REGION_TO_SERVER = {"cn": "official", "bili": "bilibili"}
 SOURCE_DIR = paths.default_data_dir() / "cn_sources"
 BACKUP_DIR = paths.default_data_dir() / "backup" / "channel"
 _CEF_DIR_NAME = "CefView"
 _SWITCH_MARKER = ".azp_switching"
+_CONFIG_MANIFEST_PATH = "mj_sdk/res/app_config.dat"
+_SDK_MANIFEST_PREFIX = "azurpromilia_data/plugins/mj_sdk/"
 
 
 class ChannelError(RuntimeError):
@@ -50,6 +55,17 @@ def _file_sha256(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 
 def _dir_files_map(root: Path) -> dict[str, tuple[int, Path]]:
@@ -283,6 +299,189 @@ def _stage_and_commit_source(cfg: Path, sdk: Path, dest: Path) -> None:
                     pass
             raise
         shutil.rmtree(backup_old, ignore_errors=True)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def extract_manifest_channel_files(
+    manifest_data: dict,
+    server: str,
+) -> tuple[tuple[str, dict], list[tuple[str, str, dict]]]:
+    """从官方清单中筛出渠道配置与 Plugins/mj_sdk 文件条目，并做渠道特征校验。"""
+    if server not in SERVERS:
+        raise ChannelError("只支持 official / bilibili")
+    files = manifest_data.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ChannelError("清单缺少有效文件列表，无法拉取渠道源")
+
+    cfg_entry: tuple[str, dict] | None = None
+    sdk_entries: list[tuple[str, str, dict]] = []
+    for raw_path, meta in files.items():
+        if not isinstance(raw_path, str) or not isinstance(meta, dict):
+            continue
+        norm = raw_path.replace("\\", "/").lstrip("/")
+        low = norm.lower()
+        if low == _CONFIG_MANIFEST_PATH:
+            cfg_entry = (norm, meta)
+            continue
+        if low.startswith(_SDK_MANIFEST_PREFIX):
+            sub_rel = norm[len(_SDK_MANIFEST_PREFIX):]
+            if not sub_rel:
+                continue
+            parts = PurePosixPath(sub_rel).parts
+            if not parts or any(p in ("", ".", "..") for p in parts) or sub_rel.startswith("/"):
+                raise ChannelError(f"清单包含非法渠道文件路径：{raw_path}")
+            sdk_entries.append((norm, sub_rel, meta))
+
+    if cfg_entry is None or not sdk_entries:
+        raise ChannelError("清单中缺少 mj_sdk 渠道组件，确认该启动器属于国服或 B 服")
+
+    has_bl = any(sub.lower().startswith("blplatform64/") for _, sub, _ in sdk_entries)
+    if server == "bilibili" and not has_bl:
+        raise ChannelError("该清单不包含 B 服登录组件（BLPlatform64），确认选择了 B 服启动器")
+    if server == "official" and has_bl:
+        raise ChannelError("该清单包含 B 服登录组件（BLPlatform64），不是官服清单")
+
+    sdk_entries.sort(key=lambda item: item[1].lower())
+    return cfg_entry, sdk_entries
+
+
+def _manifest_url(manifest_data: dict, meta: dict) -> str:
+    raw = str(meta.get("url") or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://")):
+        return raw
+    host = str(manifest_data.get("cdn_host") or "").rstrip("/")
+    if not host:
+        cdn_hosts = manifest_data.get("cdn_hosts")
+        if isinstance(cdn_hosts, list) and cdn_hosts:
+            host = str(cdn_hosts[0] or "").rstrip("/")
+    return f"{host}/{raw.lstrip('/')}" if host else raw
+
+
+def _find_reusable_file(
+    candidates: list[Path],
+    expected_size: int,
+    expected_md5: str,
+) -> Path | None:
+    want_md5 = expected_md5.strip().lower()
+    for cand in candidates:
+        try:
+            if not cand.is_file() or cand.stat().st_size != expected_size:
+                continue
+            if want_md5 and _file_md5(cand) != want_md5:
+                continue
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def fetch_source_from_manifest(
+    manifest_data: dict,
+    server: str,
+    *,
+    source_dir: Path = SOURCE_DIR,
+    local_game_dir: Path | None = None,
+    workers: int = fetch.DEFAULT_WORKERS,
+    max_bps: int = 0,
+    on_download_progress=None,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """按官方启动器清单拉取渠道源到 source_dir/<server>，MD5 一致文件优先本地复用。"""
+    cfg_entry, sdk_entries = extract_manifest_channel_files(manifest_data, server)
+    dest = source_dir / server
+    other_server = "official" if server == "bilibili" else "bilibili"
+    other_dir = source_dir / other_server
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = dest.parent / f".{dest.name}.fetch.{uuid.uuid4().hex[:8]}"
+
+    items: list[tuple[str, str, dict]] = [(cfg_entry[0], "app_config.dat", cfg_entry[1])]
+    for manifest_rel, sub_rel, meta in sdk_entries:
+        items.append((manifest_rel, f"Plugins_mj_sdk/{sub_rel}", meta))
+
+    reused_files = 0
+    reused_bytes = 0
+    dl_rows: list[dict] = []
+    try:
+        (staging / "Plugins_mj_sdk").mkdir(parents=True, exist_ok=True)
+        for manifest_rel, dst_rel, meta in items:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChannelError("已取消拉取渠道源")
+            size = int(meta.get("size") or 0)
+            md5 = str(meta.get("md5") or "").strip().lower()
+            url = _manifest_url(manifest_data, meta)
+            cands: list[Path] = [dest / dst_rel]
+            if local_game_dir is not None and local_game_dir.is_dir():
+                cands.append(local_game_dir / manifest_rel)
+            cands.append(other_dir / dst_rel)
+
+            reused = _find_reusable_file(cands, size, md5)
+            if reused is not None:
+                out_path = staging / dst_rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(reused, out_path)
+                reused_files += 1
+                reused_bytes += size
+                continue
+            if not url:
+                raise ChannelError(f"清单条目缺少下载地址：{manifest_rel}")
+            dl_rows.append({
+                "action": "download",
+                "path": dst_rel,
+                "size": size,
+                "md5": md5,
+                "hash_kind": hashes.MD5,
+                "src_or_url": url,
+            })
+
+        dl_bytes = sum(int(r["size"]) for r in dl_rows)
+        if dl_rows:
+            stats = fetch.run(
+                dl_rows,
+                staging,
+                workers=workers,
+                kind=hashes.MD5,
+                on_change=on_download_progress,
+                cancel_event=cancel_event,
+                max_bps=max_bps,
+                cdn_hosts=manifest_data.get("cdn_hosts") if isinstance(manifest_data.get("cdn_hosts"), list) else None,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise ChannelError("已取消拉取渠道源")
+            if stats.failed:
+                first_path, first_err = stats.failed[0]
+                raise ChannelError(f"有 {len(stats.failed)} 个渠道组件下载失败：{first_path}（{first_err}）")
+
+        if not (staging / "app_config.dat").is_file() or not (staging / "Plugins_mj_sdk").is_dir():
+            raise ChannelError("拉取结果不完整，缺少必要渠道组件")
+
+        if not dest.exists():
+            os.replace(staging, dest)
+        else:
+            backup_old = dest.parent / f".{dest.name}.old.{uuid.uuid4().hex[:8]}"
+            os.replace(dest, backup_old)
+            try:
+                os.replace(staging, dest)
+            except Exception:
+                if backup_old.exists() and not dest.exists():
+                    try:
+                        os.replace(backup_old, dest)
+                    except OSError:
+                        pass
+                raise
+            shutil.rmtree(backup_old, ignore_errors=True)
+
+        return {
+            "server": server,
+            "path": str(dest),
+            "reused_files": reused_files,
+            "reused_bytes": reused_bytes,
+            "download_files": len(dl_rows),
+            "download_bytes": dl_bytes,
+        }
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)

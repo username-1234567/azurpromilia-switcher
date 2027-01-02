@@ -1084,6 +1084,31 @@ async function main() {
   assert.strictEqual(context.__streamClosed, true);
   assert.strictEqual(replacedUrl, "http://127.0.0.1:59999/?token=next-token");
 
+  // 官服/B服自动按已装启动器拉取缺失渠道源并切换
+  vm.runInContext(`
+    state.gameRunning = false;
+    state.launching = false;
+    state.stopping = false;
+    state.channel = {
+      target: "D:/CN/AzurPromilia_Game",
+      current: "official",
+      current_label: "官服",
+      consistent: true,
+      sources: { official: true, bilibili: false },
+      launchers: { official: true, bilibili: true },
+      labels: { official: "官服", bilibili: "哔哩哔哩服" },
+    };
+  `, context);
+  const prevReqCount = requests.length;
+  await context.switchChannel("bilibili");
+  assert.strictEqual(requests.length, prevReqCount + 1);
+  const chReq = requests[requests.length - 1];
+  assert.strictEqual(chReq.action, "channel-switch");
+  assert.strictEqual(chReq.from, "official");
+  assert.strictEqual(chReq.to, "bilibili");
+  assert.strictEqual(chReq.fetch_missing, true);
+  assert.strictEqual(chReq.target, "D:/CN/AzurPromilia_Game");
+
   console.log("UI runtime OK");
 }
 
