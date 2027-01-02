@@ -9,11 +9,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import stat
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -161,24 +163,45 @@ def read_installed_state(
     return old_version, old_files
 
 
+def _md5_file_cancellable(path: Path, cancel_event: threading.Event | None) -> str | None:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            block = fh.read(hashes.CHUNK)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
 def _hashes_for(
     root: Path,
     rels: list[str],
     kind: str,
     cache: Path | None,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_progress=None,
 ) -> dict[str, str]:
-    """批量计算目录下指定相对路径的校验值（利用本地 mtime+size 缓存提速）。"""
+    """批量计算目录下指定相对路径的校验值（利用本地 mtime+size 缓存提速，支持进度与取消）。"""
     if not rels:
         return {}
     unique = list(dict.fromkeys(rels))
     if kind == hashes.CRC64:
+        if on_progress is not None:
+            on_progress(0, 0, 0, 0)
         table: dict[str, int] = {}
         try:
             table = native.crc64_for(root, unique, cache)
         except native.NativeError as exc:
             print(f"  {exc}")
         out: dict[str, str] = {}
-        for rel in unique:
+        total_f = len(unique)
+        for idx, rel in enumerate(unique, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if rel in table:
                 out[rel] = str(table[rel])
             else:
@@ -186,8 +209,95 @@ def _hashes_for(
                     out[rel] = hashes.digest(root / rel, kind)
                 except OSError:
                     continue
+            if on_progress is not None and (idx % 50 == 0 or idx == total_f):
+                on_progress(idx, total_f, 0, 0)
         return out
-    return plan._md5_for(root, unique, cache)
+
+    md5_cache = cache.with_name("md5.json") if cache is not None else None
+    stored: dict[str, list] = {}
+    if md5_cache is not None and md5_cache.exists():
+        try:
+            raw = json.loads(md5_cache.read_text("utf-8"))
+            if isinstance(raw, dict):
+                stored = raw
+        except (OSError, ValueError):
+            stored = {}
+
+    root_key = os.path.normcase(str(root.resolve()))
+    result: dict[str, str] = {}
+    todo: list[tuple[str, str, int, int]] = []
+    for rel in unique:
+        if cancel_event is not None and cancel_event.is_set():
+            return result
+        key = f"{root_key}|{rel.lower()}"
+        try:
+            st = (root / rel).stat()
+        except OSError:
+            continue
+        hit = stored.get(key)
+        if hit and len(hit) == 3 and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+            result[rel] = str(hit[2])
+        else:
+            todo.append((rel, key, st.st_size, st.st_mtime_ns))
+
+    if not todo:
+        if on_progress is not None:
+            on_progress(len(unique), len(unique), 0, 0)
+        return result
+
+    total_files = len(todo)
+    total_bytes = sum(sz for _, _, sz, _ in todo)
+    done_files = 0
+    done_bytes = 0
+    lock = threading.Lock()
+    last_emit = 0.0
+    dirty = False
+
+    def _emit(force: bool = False) -> None:
+        nonlocal last_emit
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit) < 0.2:
+            return
+        last_emit = now
+        on_progress(done_files, total_files, done_bytes, total_bytes)
+
+    _emit(force=True)
+    workers = min(8, os.cpu_count() or 4, len(todo))
+
+    def _one(item: tuple[str, str, int, int]) -> None:
+        nonlocal done_files, done_bytes, dirty
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        rel, key, size, mtime_ns = item
+        digest: str | None = None
+        try:
+            digest = _md5_file_cancellable(root / rel, cancel_event)
+        except OSError:
+            digest = None
+        with lock:
+            if digest is not None:
+                result[rel] = digest
+                stored[key] = [size, mtime_ns, digest]
+                dirty = True
+            done_files += 1
+            done_bytes += size
+            _emit(force=(done_files == total_files))
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            list(pool.map(_one, todo))
+    finally:
+        if dirty and md5_cache is not None:
+            try:
+                md5_cache.parent.mkdir(parents=True, exist_ok=True)
+                tmp = md5_cache.with_suffix(".tmp")
+                tmp.write_text(json.dumps(stored, separators=(",", ":")), "utf-8")
+                os.replace(tmp, md5_cache)
+            except OSError:
+                pass
+    return result
 
 
 def _atomic_link(src: Path, dst: Path) -> bool:
@@ -237,6 +347,7 @@ def run(
     journal: Entry | None = None,
     cancel_event: threading.Event | None = None,
     on_progress=None,
+    on_rate=None,
 ) -> dict:
     """检查并原地更新 target 到 manifest 对应的最新启动器版本。
 
@@ -306,16 +417,28 @@ def run(
 
     up_to_date: list[str] = []
     if same_size and not (cancel_event is not None and cancel_event.is_set()):
-        notify("核对本地文件", 0, len(same_size), 0, 0, f"正在校验 {len(same_size):,} 个本地文件…")
-        target_hashes = _hashes_for(target, same_size, kind, cache)
+        notify("校验文件内容", 0, 0, 0, 0, f"正在校验 {len(same_size):,} 个本地文件…")
+        target_hashes = _hashes_for(
+            target,
+            same_size,
+            kind,
+            cache,
+            cancel_event=cancel_event,
+            on_progress=lambda df, tf, db, tb: notify(
+                "校验文件内容",
+                df,
+                tf,
+                db,
+                tb,
+                f"正在校验 {len(same_size):,} 个本地文件…" if tf <= 0 else f"已校验 {df:,}/{tf:,}",
+            ),
+        )
         for rel in same_size:
             expect = str(files[rel]["md5"])
             if target_hashes.get(rel) == expect:
                 up_to_date.append(rel)
             else:
                 need_update.append(rel)
-        notify("核对本地文件", len(same_size), len(same_size), 0, 0,
-               f"已校验 {len(same_size):,}/{len(same_size):,}")
 
     # 2. 从同卷其他已装区寻找可共享的硬链接来源（更新复用 + 重复副本去重）
     already_shared = 0
@@ -324,7 +447,7 @@ def run(
     to_download: list[str] = []
 
     if peers and not (cancel_event is not None and cancel_event.is_set()):
-        notify("比对同卷共享", 0, len(files), 0, 0, "正在检查同卷其他区可共享的硬链接…")
+        notify("比对同卷共享", 0, 0, 0, 0, "正在检查同卷其他区可共享的硬链接…")
         # peer_candidates[peer_idx] = [(target_rel, peer_rel, is_dedup)]
         peer_cands: dict[int, list[tuple[str, str, bool]]] = {i: [] for i in range(len(peers))}
 
@@ -348,9 +471,13 @@ def run(
             return False
 
         for rel in up_to_date:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if _collect_peer(rel, is_dedup=True):
                 already_shared += 1
         for rel in need_update:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             _collect_peer(rel, is_dedup=False)
 
         matched_update: dict[str, Path] = {}
@@ -365,7 +492,21 @@ def run(
             ]
             if not items:
                 continue
-            p_hashes = _hashes_for(peer, [p_rel for _, p_rel, _ in items], kind, cache)
+            p_hashes = _hashes_for(
+                peer,
+                [p_rel for _, p_rel, _ in items],
+                kind,
+                cache,
+                cancel_event=cancel_event,
+                on_progress=lambda df, tf, db, tb: notify(
+                    "比对同卷共享",
+                    df,
+                    tf,
+                    db,
+                    tb,
+                    "正在比对同卷共享文件…" if tf <= 0 else f"比对共享 {df:,}/{tf:,}",
+                ),
+            )
             for t_rel, p_rel, is_dedup in items:
                 expect = str(files[t_rel]["md5"])
                 if p_hashes.get(p_rel) == expect:
@@ -446,6 +587,11 @@ def run(
         "dry": dry,
     }
 
+    if cancel_event is not None and cancel_event.is_set():
+        result["cancelled"] = True
+        print("已取消游戏更新。")
+        return result
+
     if dry:
         print("预览结束，未改动任何文件。")
         return result
@@ -456,10 +602,6 @@ def run(
             f"当前仅剩 {free_bytes / 2**30:.2f} GiB"
         )
 
-    total_work_files = len(to_link_update) + len(to_dedup) + len(to_download)
-    total_work_bytes = update_link_bytes + dedup_bytes + download_bytes
-    done_files = 0
-    done_bytes = 0
     failed: list[tuple[str, str]] = []
     linked_update = 0
     linked_dedup = 0
@@ -470,8 +612,10 @@ def run(
         link_jobs = [(rel, src, sz, False) for rel, src, sz in to_link_update] + [
             (rel, src, sz, True) for rel, src, sz in to_dedup
         ]
+        total_link_bytes = update_link_bytes + dedup_bytes
+        done_link_bytes = 0
         if link_jobs:
-            notify("更新硬链接", done_files, total_work_files, done_bytes, total_work_bytes,
+            notify("更新硬链接", 0, len(link_jobs), 0, total_link_bytes,
                    f"正在建立/替换 {len(link_jobs):,} 个硬链接…")
             for idx, (rel, src, sz, is_dedup) in enumerate(link_jobs, 1):
                 if cancel_event is not None and cancel_event.is_set():
@@ -490,18 +634,16 @@ def run(
                             journal.add_created(dst, sz)
                 except OSError as exc:
                     failed.append((rel, str(exc)))
-                done_files += 1
-                done_bytes += sz
+                done_link_bytes += sz
                 if idx % 20 == 0 or idx == len(link_jobs):
-                    notify("更新硬链接", done_files, total_work_files, done_bytes, total_work_bytes,
+                    notify("更新硬链接", idx, len(link_jobs), done_link_bytes, total_link_bytes,
                            f"硬链接 {idx:,}/{len(link_jobs):,}")
 
         # 5. 下载剩余缺失或已过期的文件（.part 校验通过后 os.replace，不备份大文件）
         downloaded = 0
         dl_bytes_done = 0
+        resumed_total = 0
         if to_download and not (cancel_event is not None and cancel_event.is_set()):
-            import time as _time
-
             best_cdn = ""
             cand_set: set[str] = set()
             cand_hosts = network.cdn_candidates(manifest)
@@ -514,28 +656,31 @@ def run(
             limiter = fetch.RateLimiter(max_bps) if max_bps and max_bps > 0 else None
 
             def _download_batch(batch: list[str], n_workers: int) -> list[tuple[str, str]]:
-                nonlocal done_files, done_bytes, downloaded, dl_bytes_done
+                nonlocal downloaded, dl_bytes_done, resumed_total
                 lock = threading.Lock()
                 batch_failed: list[tuple[str, str]] = []
                 inflight_bytes = 0
                 last_emit = 0.0
 
-                def _emit_locked(force: bool = False) -> tuple[int, int, int] | None:
+                def _emit_locked(force: bool = False) -> tuple[int, int, int, int] | None:
                     nonlocal last_emit
-                    now = _time.monotonic()
+                    now = time.monotonic()
                     if not force and (now - last_emit) < 0.2:
                         return None
                     last_emit = now
-                    return done_files, min(done_bytes + inflight_bytes, total_work_bytes), downloaded
+                    cur_b = min(dl_bytes_done + inflight_bytes, download_bytes)
+                    net_b = max(dl_bytes_done + inflight_bytes - resumed_total, 0)
+                    return downloaded, cur_b, net_b, max(download_bytes - cur_b, 0)
 
                 def _one(rel: str) -> None:
-                    nonlocal done_files, done_bytes, downloaded, dl_bytes_done, inflight_bytes
+                    nonlocal downloaded, dl_bytes_done, inflight_bytes, resumed_total
                     if cancel_event is not None and cancel_event.is_set():
                         return
                     info = files[rel]
                     dest = target / rel
                     existed = dest.exists()
                     local_reported = 0
+                    local_resumed = 0
 
                     def _on_chunk(delta: int) -> None:
                         nonlocal inflight_bytes, local_reported
@@ -548,9 +693,19 @@ def run(
                             if delta > 0:
                                 snap = _emit_locked(force=False)
                         if snap is not None:
-                            cur_f, cur_b, cur_dl = snap
-                            notify("下载更新", cur_f, total_work_files, cur_b, total_work_bytes,
+                            cur_dl, cur_b, net_b, rem_b = snap
+                            notify("下载更新", cur_dl, len(to_download), cur_b, download_bytes,
                                    f"下载 {cur_dl:,}/{len(to_download):,}")
+                            if on_rate is not None:
+                                on_rate(net_b, download_bytes, rem_b)
+
+                    def _on_resume(delta: int) -> None:
+                        nonlocal resumed_total, local_resumed
+                        if not delta:
+                            return
+                        with lock:
+                            local_resumed = max(0, local_resumed + delta)
+                            resumed_total = max(0, resumed_total + delta)
 
                     orig_url = _url(manifest, info)
                     dl_url = (
@@ -563,6 +718,7 @@ def run(
                         journal=None,
                         cancel_event=cancel_event,
                         on_progress=_on_chunk,
+                        on_resume=_on_resume,
                         limiter=limiter,
                         release_progress=False,
                     )
@@ -572,19 +728,23 @@ def run(
                         if ok:
                             downloaded += 1
                             dl_bytes_done += info["size"]
-                            done_files += 1
-                            done_bytes += info["size"]
+                            if msg == "skip":
+                                resumed_total += info["size"]
                             if msg == "ok" and not existed and journal is not None:
                                 journal.add_created(dest, info["size"])
                         else:
+                            if local_resumed:
+                                resumed_total = max(0, resumed_total - local_resumed)
                             batch_failed.append((rel, msg))
                         snap = _emit_locked(force=True)
                     if snap is not None:
-                        cur_f, cur_b, cur_dl = snap
-                        notify("下载更新", cur_f, total_work_files, cur_b, total_work_bytes,
+                        cur_dl, cur_b, net_b, rem_b = snap
+                        notify("下载更新", cur_dl, len(to_download), cur_b, download_bytes,
                                f"下载 {cur_dl:,}/{len(to_download):,}")
+                        if on_rate is not None:
+                            on_rate(net_b, download_bytes, rem_b)
 
-                notify("下载更新", done_files, total_work_files, done_bytes, total_work_bytes,
+                notify("下载更新", downloaded, len(to_download), dl_bytes_done, download_bytes,
                        f"开始下载 {len(batch):,} 个文件（并发 {n_workers}）")
                 with ThreadPoolExecutor(max_workers=max(1, n_workers)) as executor:
                     list(executor.map(_one, batch))
@@ -611,9 +771,9 @@ def run(
         written: list[Path] = []
         if not failed and not cancelled and not blocked:
             if obsolete_paths:
-                notify("清理废弃包", done_files, total_work_files, done_bytes, total_work_bytes,
+                notify("清理废弃包", 0, len(obsolete_paths), 0, 0,
                        f"清理 {len(obsolete_paths):,} 个旧版启动器废弃文件…")
-                for rel, sz in obsolete_paths:
+                for idx, (rel, sz) in enumerate(obsolete_paths, 1):
                     p = target / rel
                     try:
                         p.unlink(missing_ok=True)
@@ -621,8 +781,11 @@ def run(
                         removed_obsolete_bytes += sz
                     except OSError:
                         continue
+                    if idx % 20 == 0 or idx == len(obsolete_paths):
+                        notify("清理废弃包", idx, len(obsolete_paths), 0, 0,
+                               f"清理废弃包 {idx:,}/{len(obsolete_paths):,}")
 
-            notify("更新启动器索引", done_files, total_work_files, done_bytes, total_work_bytes,
+            notify("更新启动器索引", 0, 0, 0, 0,
                    "正在写入启动器版本索引…")
             if kind == hashes.CRC64:
                 for name in ("manifest.json", "game-launcher-config.json"):

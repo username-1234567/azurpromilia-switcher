@@ -342,9 +342,24 @@ def _merge_cn_rows(rows: list[dict], source_dir: Path) -> list[dict]:
             "root": str(row.get("root") or ""),
         }
 
+    def _apply_actual_channel(base_row: dict, game_path: str) -> dict:
+        merged = dict(base_row)
+        if not game_path:
+            return merged
+        actual_srv = channels_swap.inspect(Path(game_path), source_dir=source_dir)["current"]
+        desired_key = channels_swap.SERVER_TO_REGION.get(actual_srv or "", "")
+        if desired_key and desired_key != merged.get("key"):
+            reg = regions.find(desired_key)
+            merged["key"] = desired_key
+            merged["label"] = reg.label if reg else channels_swap.LABELS.get(actual_srv or "", desired_key)
+        return merged
+
     all_launchers = [_launcher_entry(r) for r in cn_rows if r.get("root")]
     if len(cn_rows) == 1:
-        single = dict(cn_rows[0])
+        single = _apply_actual_channel(
+            cn_rows[0],
+            str(cn_rows[0]["game"]) if cn_rows[0].get("installed") and cn_rows[0].get("game") else "",
+        )
         single["launchers"] = all_launchers
         return [single if row is cn_rows[0] else row for row in rows]
 
@@ -367,7 +382,7 @@ def _merge_cn_rows(rows: list[dict], source_dir: Path) -> list[dict]:
             primary = next((r for r in cn_rows if r["key"] == desired_key), None)
             if primary is None:
                 primary = next((r for r in cn_rows if r["key"] == "cn"), inst_list[0])
-            merged = dict(primary)
+            merged = _apply_actual_channel(primary, game_path)
             merged["installed"] = True
             merged["game"] = game_path
             merged["launchers"] = all_launchers
@@ -383,7 +398,7 @@ def _merge_cn_rows(rows: list[dict], source_dir: Path) -> list[dict]:
             actual_srv = channels_swap.inspect(Path(game_path), source_dir=source_dir)["current"]
             desired_key = channels_swap.SERVER_TO_REGION.get(actual_srv or "", "")
             primary = next((r for r in group_rows if r["key"] == desired_key), group_rows[0])
-            merged = dict(primary)
+            merged = _apply_actual_channel(primary, game_path)
             merged["launchers"] = [_launcher_entry(r) for r in group_rows if r.get("root")]
             merged_cn.append(merged)
 
@@ -499,7 +514,15 @@ def prepare(payload: dict) -> dict:
     plan.validate_dirs(base_dir, target_dir)
 
     notes: list[str] = []
-    base_man, lines = _manifest_for(base_key, out, force)
+    try:
+        base_man, lines = _manifest_for(base_key, out, force)
+    except ValueError:
+        if base_key not in ("cn", "bili"):
+            raise
+        sibling = "bili" if base_key == "cn" else "cn"
+        if _api_for(sibling) is None:
+            raise
+        base_man, lines = _manifest_for(sibling, out, force)
     notes += lines
     target_man, lines = _manifest_for(target_key, out, force)
     notes += lines
@@ -1527,6 +1550,31 @@ def journal_list(payload: dict) -> dict:
         if len(entries) >= 50:
             break
     return {"target": raw, "entries": entries}
+
+
+def journal_clean_preview(payload: dict) -> dict:
+    """预览按范围将要清理的账本与关联覆盖备份数量（只读，不删文件）。"""
+    scope = str(payload.get("scope") or "invalid").strip().lower()
+    raw_target = str(payload.get("target") or "").strip()
+    ident = str(payload.get("id") or "").strip() or None
+    jdir = Path(payload["out"]) / "journal" if payload.get("out") else None
+    bdir = Path(payload["out"]) / "backup" if payload.get("out") else None
+    res = journal.clean(
+        scope,
+        target=Path(raw_target) if (scope == "target" and raw_target) else None,
+        ident=ident if scope == "id" else None,
+        journal_dir=jdir,
+        backup_dir=bdir,
+        dry=True,
+    )
+    return {
+        "scope": res["scope"],
+        "matched": res["matched"],
+        "backups_matched": res["backups_matched"],
+        "channel_backups_matched": res["channel_backups_matched"],
+        "bytes": res["bytes"],
+        "names": res["names"][:30],
+    }
 
 
 def network_config(payload: dict) -> dict:

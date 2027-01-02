@@ -50,6 +50,8 @@ const profileRequests = [];
 const networkRequests = [];
 const shortcutRequests = [];
 const lanRequests = [];
+const journalPreviewRequests = [];
+let journalPreviewResponse = { ok: true, scope: "invalid", matched: 2, backups_matched: 3, channel_backups_matched: 2, bytes: 4096, names: ["20260101-gui.json", "20260102-gui.json"] };
 let statusRequests = 0;
 let stopRequests = 0;
 let migrateRequests = 0;
@@ -196,6 +198,11 @@ const fetch = (path, options) => {
   }
   if (path === "/api/detect") {
     return Promise.resolve({ json: async () => ({ ok: true, installs: [], defaults: {}, legacy_out: "", data_dir: "C:/AppData/azp", version_changes: [] }) });
+  }
+  if (path === "/api/journal-clean-preview") {
+    const body = JSON.parse(options.body);
+    journalPreviewRequests.push(body);
+    return Promise.resolve({ json: async () => ({ ...journalPreviewResponse, scope: body.scope || "invalid" }) });
   }
   if (path === "/api/launch-game") {
     const body = JSON.parse(options.body);
@@ -495,6 +502,8 @@ async function main() {
   // 只读预览仍允许执行
   await context.runMaint("verify", "校验", "", { full: false });
   assert.strictEqual(requests.length, reqCountBeforeBlocked + 1);
+  elements.route.dataset.busy = "";
+  vm.runInContext(`state.jobId = ""; state.jobKind = "";`, context);
 
   // 点击停止按钮后调用 /api/stop-game 并恢复启动与写入按钮
   launchStatusResp = { ok: true, running: false, games: [] };
@@ -1108,6 +1117,190 @@ async function main() {
   assert.strictEqual(chReq.to, "bilibili");
   assert.strictEqual(chReq.fetch_missing, true);
   assert.strictEqual(chReq.target, "D:/CN/AzurPromilia_Game");
+
+  // 回归：renderMaintDirs 必须保留 Windows 含大写字母的已选维护目录，不被重置回第 1 项
+  vm.runInContext(`
+    state.lastPlan = null;
+    state.installs = [
+      { key: "cn", label: "国服", game: "D:\\\\Games\\\\AzurPromilia_Game", installed: true },
+      { key: "global", label: "台服", game: "D:\\\\Games\\\\AzurPromilia_TC_game", installed: true },
+    ];
+  `, context);
+  elements.maintDir.options = [];
+  elements.maintDir.value = "D:\\Games\\AzurPromilia_TC_game";
+  context.renderMaintDirs();
+  assert.strictEqual(elements.maintDir.value, "D:\\Games\\AzurPromilia_TC_game");
+
+  // 回归：日志超过 400 行滚动截断后，依赖 log_offset 持续增量追加，不丢日志
+  elements.log.textContent = "";
+  vm.runInContext(`state.jobLogCount = 400;`, context);
+  const rolledLogs = Array.from({ length: 400 }, (_, i) => `line-${i + 4}`);
+  context.appendJobLogs(rolledLogs, 3);
+  assert.strictEqual(elements.log.textContent, "line-401\nline-402\nline-403");
+  assert.strictEqual(vm.runInContext("state.jobLogCount", context), 403);
+
+  // 回归：主任务运行期间所有维护按钮禁用；即使并发触发 runAudit 失败也不得破坏运行中进度与取消按钮
+  elements.route.dataset.busy = "";
+  vm.runInContext(`
+    state.gameRunning = false;
+    state.launching = false;
+    state.stopping = false;
+    state.jobId = "active-dl-1";
+    state.jobKind = "switch";
+    state.jobLogCount = 12;
+    state.lastJobSnap = {
+      id: "active-dl-1",
+      kind: "switch",
+      action: "switch",
+      status: "running",
+      phase: "下载差异",
+      phase_key: "download",
+      done_files: 5,
+      total_files: 10,
+      done_bytes: 512 * 2 ** 20,
+      total_bytes: 1024 * 2 ** 20,
+      indeterminate: false,
+      cancellable: true,
+    };
+  `, context);
+  context.setBusy(true);
+  assert.strictEqual(elements.btnAudit.disabled, true);
+  assert.strictEqual(elements.btnVerify.disabled, true);
+  runErrorOnce = "已有任务在运行";
+  jobPollHandler = () => Promise.resolve({
+    json: async () => ({
+      ok: true,
+      id: "active-dl-1",
+      kind: "switch",
+      action: "switch",
+      status: "running",
+      phase: "下载差异",
+      phase_key: "download",
+      done_files: 5,
+      total_files: 10,
+      done_bytes: 512 * 2 ** 20,
+      total_bytes: 1024 * 2 ** 20,
+      indeterminate: false,
+      cancellable: true,
+    }),
+  });
+  await context.runAudit();
+  jobPollHandler = null;
+  assert.strictEqual(vm.runInContext("state.jobId", context), "active-dl-1");
+  assert.strictEqual(vm.runInContext("state.jobKind", context), "switch");
+  assert.strictEqual(elements.progressBox.dataset.status, "running");
+  assert.strictEqual(elements.cancel.hidden, false);
+  assert.strictEqual(elements.cancel.disabled, false);
+
+  // 回归：官服切换为 B 服后 key 变为 bili，renderRoute 仍能识别源区而非显示「未选择」
+  vm.runInContext(`
+    state.base = "cn";
+    state.installs = [
+      { key: "bili", label: "哔哩哔哩服", root: "D:/Bili", game: "D:/Games/AzurPromilia_Game", installed: true },
+      { key: "global", label: "台服", root: "D:/GL", game: "", installed: false },
+    ];
+  `, context);
+  context.renderRoute();
+  assert.strictEqual(elements.routeSource.dataset.empty, "");
+  assert.strictEqual(elements.routeSourcePath.textContent, "D:/Games/AzurPromilia_Game");
+
+  // 回归：openUpdateDialog 在弹窗已打开时不重复调用 showModal，且自更新进度条更新 ARIA
+  let modalOpenCount = 0;
+  elements.updateDlg.open = true;
+  elements.updateDlg.showModal = () => { modalOpenCount += 1; };
+  context.openUpdateDialog({ status: "update", current: "0.5.0", latest: "v0.7.0", can_self_update: true }, { force: true });
+  assert.strictEqual(modalOpenCount, 0);
+  elements.updateDlg.open = false;
+  context.renderSelfUpdateProgress({ status: "downloading", downloaded: 2048, total: 4096, pct: 50, speed: 1024 });
+  assert.strictEqual(elements.updateProgressBar.getAttribute("aria-valuenow"), "50");
+
+  // 回归：日语结果摘要按顿号「、」分段渲染
+  context.setLang("ja", false);
+  const jaHtml = context.formatJobOutcomeHtml({
+    status: "done",
+    result: { lan_receive: { linked: 10, downloaded: 2, downloaded_bytes: 2 ** 30, skipped: 1 } },
+  });
+  assert.match(jaHtml, /job-msg-items/);
+  context.setLang("zh-CN", false);
+
+  // 回归：B 服启动项标签不重复拼接「哔哩哔哩服 · 哔哩哔哩服」
+  vm.runInContext(`
+    state.channel = { current: "bilibili", current_label: "哔哩哔哩服" };
+    state.installs = [{ key: "bili", label: "哔哩哔哩服", game: "D:/CN/AzurPromilia_Game", installed: true }];
+  `, context);
+  elements.launchDir.options = [];
+  elements.launchDir.value = "";
+  context.renderLaunchOptions();
+  assert.strictEqual(elements.launchDir.options[0].textContent, "哔哩哔哩服");
+
+  // 清理账本弹窗预览、范围切换、确认提交与结果摘要
+  elements.maintDir.value = "D:/Games/AzurPromilia_TC_game";
+  elements.journalList.value = "20260101-gui.json";
+  elements.journalCleanScope.options = [
+    { value: "invalid", disabled: false },
+    { value: "id", disabled: false },
+    { value: "target", disabled: false },
+    { value: "all", disabled: false },
+  ];
+  let jcleanOpened = 0;
+  elements.journalCleanDlg.open = false;
+  elements.journalCleanDlg.showModal = () => { jcleanOpened += 1; elements.journalCleanDlg.open = true; };
+  elements.journalCleanDlg.close = () => { elements.journalCleanDlg.open = false; };
+  await context.openJournalCleanDialog();
+  assert.strictEqual(jcleanOpened, 1);
+  assert.strictEqual(elements.journalCleanScope.value, "invalid");
+  assert.strictEqual(journalPreviewRequests[journalPreviewRequests.length - 1].scope, "invalid");
+  assert.strictEqual(elements.journalCleanConfirm.disabled, false);
+  assert.match(elements.journalCleanPreviewSummary.textContent, /2 条账本、3 个覆盖备份、2 份渠道备份/);
+
+  // 仅有多余渠道备份时仍允许确认清理
+  journalPreviewResponse = { ok: true, scope: "invalid", matched: 0, backups_matched: 0, channel_backups_matched: 4, bytes: 1024 * 1024, names: [] };
+  await context.refreshJournalCleanPreview();
+  assert.strictEqual(elements.journalCleanConfirm.disabled, false);
+  assert.match(elements.journalCleanPreviewSummary.textContent, /4 份渠道备份/);
+
+  // 切换到 target 范围且无匹配时禁用确认按钮
+  elements.journalCleanScope.value = "target";
+  journalPreviewResponse = { ok: true, scope: "target", matched: 0, backups_matched: 0, channel_backups_matched: 0, bytes: 0, names: [] };
+  await context.refreshJournalCleanPreview();
+  assert.strictEqual(journalPreviewRequests[journalPreviewRequests.length - 1].scope, "target");
+  assert.strictEqual(journalPreviewRequests[journalPreviewRequests.length - 1].target, "D:/Games/AzurPromilia_TC_game");
+  assert.strictEqual(elements.journalCleanConfirm.disabled, true);
+
+  // 直接触发 runJournalClean(all / id) 发送正确的 /api/run 载荷
+  const beforeCleanReq = requests.length;
+  await context.runJournalClean({ scope: "all", skipConfirm: true });
+  assert.strictEqual(requests.length, beforeCleanReq + 1);
+  assert.strictEqual(requests[requests.length - 1].action, "journal-clean");
+  assert.strictEqual(requests[requests.length - 1].scope, "all");
+
+  await context.runJournalClean({ scope: "id", id: "20260101-gui.json", skipConfirm: true });
+  assert.strictEqual(requests[requests.length - 1].scope, "id");
+  assert.strictEqual(requests[requests.length - 1].id, "20260101-gui.json");
+
+  // 多范围与多语言结果摘要（含覆盖备份与渠道备份）
+  const jcZh = context.formatJobOutcomeSummary({
+    status: "done",
+    result: { journal_clean: { scope: "target", removed: 3, backups_removed: 2, channel_backups_removed: 0, failed: 0, dry: false } },
+  });
+  assert.strictEqual(jcZh, "已删除 3 条当前目录账本、2 个覆盖备份");
+  const jcCh = context.formatJobOutcomeSummary({
+    status: "done",
+    result: { journal_clean: { scope: "invalid", removed: 0, backups_removed: 1, channel_backups_removed: 5, failed: 0, dry: false } },
+  });
+  assert.strictEqual(jcCh, "已删除 1 个覆盖备份、5 份渠道备份");
+  const jcFail = context.formatJobOutcomeSummary({
+    status: "done",
+    result: { journal_clean: { scope: "all", removed: 4, backups_removed: 0, channel_backups_removed: 0, failed: 1, dry: false } },
+  });
+  assert.strictEqual(jcFail, "已删除 4 条历史账本，失败 1 项");
+  context.setLang("ja", false);
+  const jcJa = context.formatJobOutcomeSummary({
+    status: "done",
+    result: { journal_clean: { scope: "id", removed: 1, backups_removed: 2, channel_backups_removed: 0, failed: 0, dry: false } },
+  });
+  assert.strictEqual(jcJa, "選択ジャーナル 1 件・退避バックアップ 2 件 削除済み");
+  context.setLang("zh-CN", false);
 
   console.log("UI runtime OK");
 }

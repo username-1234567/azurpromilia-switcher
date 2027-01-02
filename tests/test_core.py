@@ -2246,6 +2246,38 @@ class ChannelSwapTest(unittest.TestCase):
             self.assertEqual(info["current"], "official")
             self.assertEqual(info["launchers"], {"official": True, "bilibili": True})
 
+    def test_detect_all_reflects_actual_channel_for_single_bili_launcher_switched_to_official(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 模拟仅安装 B 服启动器，但游戏目录已热切换为官服（无 BLPlatform64）
+            game = self._client(root / "bili_root", False)
+            bili_only = {
+                "key": "bili", "label": "哔哩哔哩服", "root": str(root / "bili_root"),
+                "game": str(game), "installed": True, "kind": "manjuu", "homepage": "",
+            }
+            with mock.patch.object(backend, "_install_rows", return_value=[bili_only]), \
+                 mock.patch.object(backend, "find_installers", return_value={}):
+                data = backend.detect_all({"out": str(root / "out")})
+            cn_cards = [r for r in data["installs"] if r["key"] in ("cn", "bili")]
+            self.assertEqual(len(cn_cards), 1)
+            self.assertEqual(cn_cards[0]["key"], "cn")
+            self.assertEqual(cn_cards[0]["label"], "国服")
+            self.assertEqual(cn_cards[0]["game"], str(game))
+
+            # 反向：仅安装官服启动器，但游戏目录已热切换为 B 服（含 BLPlatform64）
+            game_bili = self._client(root / "cn_root", True)
+            cn_only = {
+                "key": "cn", "label": "国服", "root": str(root / "cn_root"),
+                "game": str(game_bili), "installed": True, "kind": "manjuu", "homepage": "",
+            }
+            with mock.patch.object(backend, "_install_rows", return_value=[cn_only]), \
+                 mock.patch.object(backend, "find_installers", return_value={}):
+                data_bili = backend.detect_all({"out": str(root / "out")})
+            bili_cards = [r for r in data_bili["installs"] if r["key"] in ("cn", "bili")]
+            self.assertEqual(len(bili_cards), 1)
+            self.assertEqual(bili_cards[0]["key"], "bili")
+            self.assertEqual(bili_cards[0]["label"], "哔哩哔哩服")
+
 
 class InstallerScanTest(unittest.TestCase):
     def test_maps_installer_names(self):

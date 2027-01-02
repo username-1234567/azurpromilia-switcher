@@ -10,7 +10,7 @@
 
 - **源区只读**。所有写入必须指向目标区；`--base`、`--base-dir` 和源目录只用于读取。
 - **不猜测路径**。先运行 `detect`，仍无法确定时向用户询问，不要通过反复尝试目录来猜测。
-- **删除、回滚、去重与解绑先预览**。`remove`、`rollback`、`dedupe`、`detach` 必须先执行 `--dry-run`，报告影响与空间变化并取得明确同意后才能正式执行。
+- **删除、回滚、清理账本、去重与解绑先预览**。`remove`、`rollback`、`journal-clean`、`dedupe`、`detach` 必须先执行 `--dry-run`，报告影响与空间变化并取得明确同意后才能正式执行。
 - **不绕过确认**。非交互终端要求 `--yes` 时，不得通过管道输入或其他方式规避确认。
 - **不修改游戏程序或注入进程**。不得改 `GameAssembly.dll` 或游戏资源包，不得进行 ACE 对抗操作。
 - **不泄露敏感信息**。不得在日志、聊天或 Issue 中暴露账号、cookie、token、密钥、盐、`app_config.dat` 内容、本地配置快照（`profiles/`）或未经脱敏的数据目录文件。
@@ -136,6 +136,13 @@
     azp.exe rollback --target "%TGT%" --out "%OUT%" --dry-run
 
 若此前通过 GUI、`quickstart`、`update-game` 或其他命令传入了自定义 `--out`，预览与执行 `rollback` 时传入同一 `--out`（或设置 `AZP_DATA_DIR`）即可命中同一份账本。报告将删除、还原和保留的数量，用户明确同意后才能加 `--yes` 正式执行。部分文件无法处理时保留账本，不要强行删除。
+
+`journal-clean`（清理 `journal/*.json` 并一并清理对应备份，绝不动客户端文件与渠道源 `cn_sources/`；默认清理失效账本、无主覆盖备份及多余旧渠道备份并每渠道保留最新 1 份，也可指定 `--id`、`--target` 或 `--all`）：
+
+    azp.exe journal-clean --out "%OUT%" --dry-run
+    azp.exe journal-clean --target "%TGT%" --out "%OUT%" --dry-run
+
+报告匹配条数与文件名并取得用户明确同意后，才能加 `--yes` 正式执行。
 
 `remove`：
 

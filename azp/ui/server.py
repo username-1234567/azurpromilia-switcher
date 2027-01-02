@@ -111,6 +111,7 @@ ROUTES = {
     "/api/lan-probe": backend.lan_probe,
     "/api/channel-info": backend.channel_info,
     "/api/journals": backend.journal_list,
+    "/api/journal-clean-preview": backend.journal_clean_preview,
     "/api/regions": backend.regions_info,
     "/api/run": jobs.start,
     "/api/job": jobs.get,

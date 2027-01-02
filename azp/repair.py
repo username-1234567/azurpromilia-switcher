@@ -91,10 +91,10 @@ def scan(target: Path, manifest: dict, sample: int = 0, full: bool = False,
     if need_hash:
         total_hash = len(need_hash)
         total_hash_bytes = sum(int(info.get("size") or 0) for _, info in need_hash)
-        _notify("校验目录", 0, total_hash, 0, total_hash_bytes, f"校验哈希 0/{total_hash:,}")
         # 日服的 CRC64 交给 7za 批量算，Python 逐字节跑 78 GiB 要几十分钟
         table: dict[str, int] = {}
         if kind == hashes.CRC64:
+            _notify("校验文件内容", 0, 0, 0, 0, f"正在用 7-Zip 校验 {total_hash:,} 个文件…")
             try:
                 table = native.crc64_for(target, [p for p, _ in need_hash], cache)
             except native.NativeError as exc:
@@ -115,9 +115,10 @@ def scan(target: Path, manifest: dict, sample: int = 0, full: bool = False,
                 done_h += 1
                 done_hb += int(info.get("size") or 0)
                 if done_h % 20 == 0 or done_h == total_hash:
-                    _notify("校验目录", done_h, total_hash, done_hb, total_hash_bytes,
+                    _notify("校验文件内容", done_h, total_hash, done_hb, total_hash_bytes,
                             f"校验哈希 {done_h:,}/{total_hash:,}")
         else:
+            _notify("校验文件内容", 0, total_hash, 0, total_hash_bytes, f"校验哈希 0/{total_hash:,}")
             hash_lock = threading.Lock()
             done_h = 0
             done_hb = 0
@@ -138,7 +139,7 @@ def scan(target: Path, manifest: dict, sample: int = 0, full: bool = False,
                         last_emit = now
                         snap = (done_h, done_hb)
                 if snap is not None:
-                    _notify("校验目录", snap[0], total_hash, snap[1], total_hash_bytes,
+                    _notify("校验文件内容", snap[0], total_hash, snap[1], total_hash_bytes,
                             f"校验哈希 {snap[0]:,}/{total_hash:,}")
                 return failed_path
 
@@ -193,12 +194,15 @@ def _partition_broken(
     map_path,
     cache: Path | None,
     workers: int,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[tuple[str, Path]], list[str]]:
     if base is None or not broken:
         return [], list(broken)
     candidates: list[tuple[str, Path, str, dict]] = []
     no_cand: set[str] = set()
     for path in broken:
+        if cancel_event is not None and cancel_event.is_set():
+            return [], list(broken)
         info = files[path]
         file_path = _base_path(base, path, map_path)
         if file_path is None:
@@ -215,7 +219,7 @@ def _partition_broken(
         candidates.append((path, file_path, rel, info))
 
     matched: dict[str, Path] = {}
-    if candidates:
+    if candidates and not (cancel_event is not None and cancel_event.is_set()):
         if kind == hashes.CRC64:
             table: dict[str, int] = {}
             try:
@@ -223,6 +227,8 @@ def _partition_broken(
             except native.NativeError:
                 table = {}
             for path, file_path, rel, info in candidates:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 got = table.get(rel)
                 if got is not None:
                     if str(got) == str(info["md5"]):
@@ -235,6 +241,8 @@ def _partition_broken(
                         pass
         else:
             def _verify_cand(item: tuple[str, Path, str, dict]) -> tuple[str, Path] | None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 path, file_path, _rel, info = item
                 try:
                     if hashes.digest(file_path, kind) == info["md5"]:
@@ -269,7 +277,7 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
         sample: int = 20, full: bool = False, dry: bool = False,
         cache: Path | None = None, journal: Entry | None = None,
         max_bps: int = 0, cancel_event: threading.Event | None = None,
-        on_progress=None) -> dict:
+        on_progress=None, on_rate=None) -> dict:
     files = manifest.get("files") or {}
     kind = hashes.kind_of(manifest)
     map_path, _prefixes = plan.path_mapper(manifest)
@@ -305,11 +313,13 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
         print("  没有需要修的")
         return {"linked": 0, "downloaded": 0, "failed": [], "bytes": 0}
 
-    to_link, to_fetch = _partition_broken(broken, base, files, kind, map_path, cache, workers)
+    to_link, to_fetch = _partition_broken(
+        broken, base, files, kind, map_path, cache, workers, cancel_event=cancel_event
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        return {"linked": 0, "downloaded": 0, "failed": [], "bytes": 0, "cancelled": True}
     link_bytes_total = sum(files[p]["size"] for p, _ in to_link)
     need = sum(files[p]["size"] for p in to_fetch)
-    total_work_files = len(to_link) + len(to_fetch)
-    total_work_bytes = link_bytes_total + need
     print(f"  可重建硬链接 {len(to_link):,} 个{'' if base else '（没给 --base，全部走下载）'}")
     print(f"  需要下载 {len(to_fetch):,} 个 / {need / 2**30:.2f} GiB")
 
@@ -318,14 +328,13 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
         return {"linked": 0, "downloaded": 0, "failed": [], "bytes": need}
 
     linked = 0
-    done_files = 0
-    done_bytes = 0
+    done_link_bytes = 0
     link_failed: list[tuple[str, str]] = []
     link_save_every = max(100, len(to_link) // 10) if to_link else 100
     pool = fetch.Connections()
     try:
         if to_link:
-            _notify("重建硬链接", 0, total_work_files, 0, total_work_bytes,
+            _notify("重建硬链接", 0, len(to_link), 0, link_bytes_total,
                     f"重建硬链接 0/{len(to_link):,}")
         for idx, (path, src) in enumerate(to_link, 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -356,27 +365,29 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                         journal.save()
             except OSError as exc:
                 link_failed.append((path, str(exc)))
-            done_files += 1
-            done_bytes += sz
+            done_link_bytes += sz
             if idx % 20 == 0 or idx == len(to_link):
-                _notify("重建硬链接", done_files, total_work_files, done_bytes, total_work_bytes,
+                _notify("重建硬链接", idx, len(to_link), done_link_bytes, link_bytes_total,
                         f"重建硬链接 {idx:,}/{len(to_link):,}")
 
         limiter = fetch.RateLimiter(max_bps) if max_bps and max_bps > 0 else None
         done = 0
+        dl_done_bytes = 0
         inflight_bytes = 0
+        resumed_total = 0
         last_emit = 0.0
         counter = threading.Lock()
         failed: list[tuple[str, str]] = list(link_failed)
         fetch_save_every = max(100, len(to_fetch) // 10) if to_fetch else 100
 
         def one(path: str) -> None:
-            nonlocal done, done_files, done_bytes, inflight_bytes, last_emit
+            nonlocal done, dl_done_bytes, inflight_bytes, resumed_total, last_emit
             if cancel_event is not None and cancel_event.is_set():
                 return
             info = files[path]
             dest = target / path
             local_reported = 0
+            local_resumed = 0
 
             def _on_chunk(delta: int) -> None:
                 nonlocal inflight_bytes, last_emit, local_reported
@@ -389,10 +400,22 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                     now = time.monotonic()
                     if delta > 0 and (now - last_emit) >= 0.2:
                         last_emit = now
-                        snap = (done_files, min(done_bytes + inflight_bytes, total_work_bytes), done)
+                        cur_b = min(dl_done_bytes + inflight_bytes, need)
+                        net_b = max(dl_done_bytes + inflight_bytes - resumed_total, 0)
+                        snap = (done, cur_b, net_b, max(need - cur_b, 0))
                 if snap is not None:
-                    _notify("下载修复", snap[0], total_work_files, snap[1], total_work_bytes,
-                            f"下载 {snap[2]:,}/{len(to_fetch):,}")
+                    _notify("下载修复", snap[0], len(to_fetch), snap[1], need,
+                            f"下载 {snap[0]:,}/{len(to_fetch):,}")
+                    if on_rate is not None:
+                        on_rate(snap[2], need, snap[3])
+
+            def _on_resume(delta: int) -> None:
+                nonlocal resumed_total, local_resumed
+                if not delta:
+                    return
+                with counter:
+                    local_resumed = max(0, local_resumed + delta)
+                    resumed_total = max(0, resumed_total + delta)
 
             orig_url = _url(manifest, info)
             dl_url = (
@@ -403,6 +426,7 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                 pool, dl_url, dest,
                 info["size"], info["md5"], kind, journal=journal,
                 cancel_event=cancel_event, on_progress=_on_chunk,
+                on_resume=_on_resume,
                 limiter=limiter, release_progress=False,
             )
             hit_save = False
@@ -412,18 +436,26 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
                 if local_reported:
                     inflight_bytes = max(0, inflight_bytes - local_reported)
                 done += 1
-                done_files += 1
                 if ok:
-                    done_bytes += info["size"]
+                    dl_done_bytes += info["size"]
+                    if msg == "skip":
+                        resumed_total += info["size"]
+                else:
+                    if local_resumed:
+                        resumed_total = max(0, resumed_total - local_resumed)
                 current = done
                 if not ok:
                     failed.append((path, msg))
                 elif journal is not None and current % fetch_save_every == 0:
                     hit_save = True
                 last_emit = time.monotonic()
-                snap = (done_files, min(done_bytes + inflight_bytes, total_work_bytes), current)
-            _notify("下载修复", snap[0], total_work_files, snap[1], total_work_bytes,
-                    f"下载 {snap[2]:,}/{len(to_fetch):,}")
+                cur_b = min(dl_done_bytes + inflight_bytes, need)
+                net_b = max(dl_done_bytes + inflight_bytes - resumed_total, 0)
+                snap = (current, cur_b, net_b, max(need - cur_b, 0))
+            _notify("下载修复", snap[0], len(to_fetch), snap[1], need,
+                    f"下载 {snap[0]:,}/{len(to_fetch):,}")
+            if on_rate is not None:
+                on_rate(snap[2], need, snap[3])
             if hit_save and journal is not None:
                 journal.save()
             if ok and (current % 20 == 0 or current == len(to_fetch)):
@@ -436,7 +468,7 @@ def run(target: Path, manifest: dict, base: Path | None = None, workers: int = 1
             if len(cand_hosts) >= 2 and network.get_config().get("auto_cdn", True):
                 best_cdn, _ = network.select_fastest_cdn(manifest, sample_url=_url(manifest, files[to_fetch[0]]))
                 cand_set = {h.lower() for h in cand_hosts}
-            _notify("下载修复", done_files, total_work_files, done_bytes, total_work_bytes,
+            _notify("下载修复", 0, len(to_fetch), 0, need,
                     f"开始下载 {len(to_fetch):,} 个文件")
             with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
                 list(executor.map(one, to_fetch))

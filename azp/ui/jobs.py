@@ -103,6 +103,7 @@ _PHASE_KEYS = {
     "预览删除": "remove_preview",
     "移入回收站": "remove",
     "清理失效账本": "journal_clean",
+    "清理账本": "journal_clean",
     "硬链接体检": "audit",
     "读取启动器清单": "dedupe_manifest",
     "扫描清单文件": "dedupe_scan",
@@ -149,6 +150,7 @@ class Job:
         self._rate_time = 0.0
         self._rate_bytes = 0
         self.logs: list[str] = []
+        self._log_total = 0
         self.error = ""
         self.result: dict = {}
         self.cancel_event = threading.Event()
@@ -225,6 +227,7 @@ class Job:
     def log(self, text: str) -> None:
         with self._lock:
             self.logs.append(text)
+            self._log_total += 1
             if len(self.logs) > 400:
                 self.logs = self.logs[-400:]
 
@@ -262,6 +265,15 @@ class Job:
                 self.status == "running"
                 and (self.indeterminate or (self.total_bytes <= 0 and self.total_files <= 0))
             )
+            speed_bps = self.speed_bps
+            eta_sec = self.eta_sec
+            if (
+                self.status == "running"
+                and self._rate_time > 0.0
+                and (time.monotonic() - self._rate_time) >= 5.0
+            ):
+                speed_bps = 0.0
+                eta_sec = 0.0
             return {
                 "id": self.id,
                 "kind": self.kind,
@@ -277,9 +289,11 @@ class Job:
                 "total_bytes": self.total_bytes,
                 "indeterminate": indeterminate,
                 "cancellable": bool(self.status == "running" and self.cancellable),
-                "speed_bps": round(self.speed_bps, 1),
-                "eta_sec": round(self.eta_sec, 1),
+                "speed_bps": round(speed_bps, 1),
+                "eta_sec": round(eta_sec, 1),
                 "logs": list(self.logs),
+                "log_total": self._log_total,
+                "log_offset": self._log_total - len(self.logs),
                 "error": self.error,
                 "result": dict(self.result),
             }
@@ -422,7 +436,15 @@ def start(payload: dict) -> dict:
     elif action == "switch":
         if not payload.get("plan_id"):
             raise ValueError("请先计算并确认计划")
-    elif action not in ("journal-clean", "audit", "dedupe") and not payload.get("target"):
+    elif action == "journal-clean":
+        scope = str(payload.get("scope") or "invalid").strip().lower()
+        if scope not in journal.CLEAN_SCOPES:
+            raise ValueError(f"不支持的账本清理范围：{scope}")
+        if scope == "id" and not str(payload.get("id") or "").strip():
+            raise ValueError("请先选择要清理的账本")
+        if scope == "target" and not str(payload.get("target") or "").strip():
+            raise ValueError("没有指定目标目录")
+    elif action not in ("audit", "dedupe", "manifests") and not payload.get("target"):
         raise ValueError("没有指定目标目录")
     if _is_blocked_while_game_running(payload):
         running = backend._active_game_names()
@@ -580,7 +602,11 @@ def _execute(job: Job, payload: dict) -> None:
     job.set_state(
         phase="建立硬链接",
         phase_key="link",
-        indeterminate=(total_files == 0 and total_bytes == 0),
+        done_files=0,
+        total_files=stats.link_files,
+        done_bytes=0,
+        total_bytes=stats.link_bytes,
+        indeterminate=(stats.link_files == 0 and stats.link_bytes == 0),
         cancellable=True,
     )
     link.run(rows, base_dir=base_dir, target_dir=target_dir, local_dir=None,
@@ -591,10 +617,19 @@ def _execute(job: Job, payload: dict) -> None:
     if _stop_if_cancelled(job):
         return
 
+    with job._lock:
+        job.link_done = 0
+        job.link_bytes = 0
+        job.fetch_base_files = 0
+        job.fetch_base_bytes = 0
     job.set_state(
         phase="下载差异",
         phase_key="download",
-        indeterminate=(total_files == 0 and total_bytes == 0),
+        done_files=0,
+        total_files=stats.download_files,
+        done_bytes=0,
+        total_bytes=stats.download_bytes,
+        indeterminate=(stats.download_files == 0 and stats.download_bytes == 0),
         cancellable=True,
         reset_rate=True,
     )
@@ -620,7 +655,7 @@ def _execute(job: Job, payload: dict) -> None:
                            workers=workers, journal=entry,
                            on_change=lambda s: _on_fetch(job, s, total_dl_files),
                            cancel_event=job.cancel_event,
-                           max_bps=max_bps)
+                           max_bps=max_bps, cdn_hosts=cdn_hosts)
     if _stop_if_cancelled(job):
         return
     if result.failed:
@@ -650,22 +685,33 @@ def _execute(job: Job, payload: dict) -> None:
     cache = out / "cache" / "crc64.json"
     sample = int(data["sample"])
     if not _verify_dir(target_man, target_dir, sample, cache):
+        if _stop_if_cancelled(job):
+            return
         job.log("校验不一致，按清单修复")
 
         def _on_switch_repair(phase: str, done_f: int, total_f: int,
                               done_b: int, total_b: int, msg: str) -> None:
-            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg, rate_phases=("下载修复",))
+            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg)
+
+        def _on_switch_rate(net_b: int, total_b: int, remain_b: int) -> None:
+            with job._lock:
+                job.update_rate(net_b, total_b, remain_bytes=remain_b)
 
         fixed = repair.run(target_dir, target_man, base=base_dir, workers=workers,
                            sample=sample, cache=cache, journal=entry,
                            max_bps=max_bps, cancel_event=job.cancel_event,
-                           on_progress=_on_switch_repair)
+                           on_progress=_on_switch_repair,
+                           on_rate=_on_switch_rate)
         if _stop_if_cancelled(job):
             return
         if fixed["failed"]:
             raise RuntimeError(f"{len(fixed['failed'])} 个文件修复失败，可运行 repair --full")
         if not _verify_dir(target_man, target_dir, sample, cache):
+            if _stop_if_cancelled(job):
+                return
             raise RuntimeError("复查仍未通过，可运行 repair --full")
+    if _stop_if_cancelled(job):
+        return
 
     if entry.created:
         entry.save()
@@ -820,19 +866,22 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         )
         if entry.backups:
             entry.save()
+            journal.prune_cmd("channel", target, keep=1, journal_dir=out / "journal", backup_dir=out / "backup")
         mode = "极速差异同步（跳过 CefView）" if details.get("incremental") else "全量同步"
         refresh_note = "，已自动刷新当前渠道源" if details.get("refreshed_source") else ""
+        bak_note = f"复用已有备份 {backup}" if details.get("reused_backup") else f"原文件备份在 {backup}"
         res_payload = {
             "from": from_server, "to": to_server, "backup": str(backup),
             "incremental": bool(details.get("incremental")),
             "refreshed_source": bool(details.get("refreshed_source")),
+            "reused_backup": bool(details.get("reused_backup")),
         }
         if fetched_summary is not None:
             res_payload["fetched_source"] = fetched_summary
         job.set_state(result={"channel_switch": res_payload})
         job.log(
             f"已切换到{channels_swap.LABELS.get(to_server, to_server)}"
-            f"（{mode}{refresh_note}），原文件备份在 {backup}"
+            f"（{mode}{refresh_note}），{bak_note}"
         )
         code = 0
     elif action == "channel-restore":
@@ -860,6 +909,8 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
                 )
         prev_manifest = manifest_mod.read_cache(out / key / "manifest.json")
         manifest_data, _ = backend._manifest_for(key, out, True)
+        if _stop_if_cancelled(job):
+            return
         workers, max_bps = _resolve_download_options(payload)
         share_dirs: list[Path] = []
         if not payload.get("no_share"):
@@ -872,7 +923,11 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
 
         def _on_update_progress(phase: str, done_f: int, total_f: int,
                                 done_b: int, total_b: int, msg: str) -> None:
-            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg, rate_phases=("下载更新",))
+            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg)
+
+        def _on_update_rate(net_b: int, total_b: int, remain_b: int) -> None:
+            with job._lock:
+                job.update_rate(net_b, total_b, remain_bytes=remain_b)
 
         res = game_update.run(
             target,
@@ -888,6 +943,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             journal=entry,
             cancel_event=job.cancel_event,
             on_progress=_on_update_progress,
+            on_rate=_on_update_rate,
         )
         if _stop_if_cancelled(job):
             return
@@ -906,12 +962,18 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             raise ValueError("缺少区服代号")
         backend.validate_maintenance_key(target, key)
         manifest_data, _ = backend._manifest_for(key, out, bool(payload.get("force")))
+        if _stop_if_cancelled(job):
+            return
         workers, max_bps = _resolve_download_options(payload)
         entry = journal.Entry("repair", target)
 
         def _on_repair_progress(phase: str, done_f: int, total_f: int,
                                 done_b: int, total_b: int, msg: str) -> None:
-            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg, rate_phases=("下载修复",))
+            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg)
+
+        def _on_repair_rate(net_b: int, total_b: int, remain_b: int) -> None:
+            with job._lock:
+                job.update_rate(net_b, total_b, remain_bytes=remain_b)
 
         fixed = repair.run(
             target, manifest_data, base=base,
@@ -923,6 +985,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             max_bps=max_bps,
             cancel_event=job.cancel_event,
             on_progress=_on_repair_progress,
+            on_rate=_on_repair_rate,
         )
         if _stop_if_cancelled(job):
             return
@@ -945,6 +1008,8 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             raise ValueError("缺少区服代号")
         backend.validate_maintenance_key(target, key)
         manifest_data, _ = backend._manifest_for(key, out, False)
+        if _stop_if_cancelled(job):
+            return
 
         def _on_verify_progress(phase: str, done_f: int, total_f: int,
                                 done_b: int, total_b: int, msg: str) -> None:
@@ -997,30 +1062,56 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
         job.set_state(result={"manifests": keys})
         code = 0
     elif action == "journal-clean":
-        job.set_state(phase="清理失效账本", phase_key="journal_clean", indeterminate=True, cancellable=False)
+        scope = str(payload.get("scope") or "invalid").strip().lower()
+        phase_label = "清理失效账本" if scope == "invalid" else "清理账本"
+        job.set_state(phase=phase_label, phase_key="journal_clean", indeterminate=True, cancellable=False)
         dry = bool(payload.get("dry"))
-        names: list[str] = []
-        for path in journal.available(None):
-            try:
-                data = journal.load(path)
-                dest = Path(data["target"])
-            except (OSError, ValueError, KeyError):
-                dest = None
-            if dest is not None and dest.exists():
-                continue
-            names.append(path.name)
-            if not dry:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as exc:
-                    job.log(f"删不掉 {path.name}：{exc}")
+        ident = str(payload.get("id") or "").strip() or None
+        res = journal.clean(
+            scope,
+            target=target if scope == "target" else None,
+            ident=ident if scope == "id" else None,
+            journal_dir=out / "journal",
+            backup_dir=out / "backup",
+            dry=dry,
+        )
+        for err in res["errors"]:
+            job.log(err)
+        for name in res["names"][:10]:
+            job.log(f"{'将删除' if dry else '已删除'}：{name}")
+        if res["removed"] > 10:
+            job.log(f"… 其余 {res['removed'] - 10} 条")
         job.set_state(result={"journal_clean": {
-            "removed": len(names),
-            "names": names[:30],
+            "scope": res["scope"],
+            "matched": res["matched"],
+            "removed": res["removed"],
+            "backups_matched": res["backups_matched"],
+            "backups_removed": res["backups_removed"],
+            "channel_backups_matched": res["channel_backups_matched"],
+            "channel_backups_removed": res["channel_backups_removed"],
+            "failed": res["failed"],
+            "bytes": res["bytes"],
+            "names": res["names"][:30],
+            "errors": res["errors"][:10],
             "dry": dry,
         }})
-        job.log(f"{'将删除' if dry else '已删除'} {len(names)} 条失效账本")
-        code = 0
+        scope_names = {
+            "invalid": "失效账本",
+            "id": "选中账本",
+            "target": "当前目录账本",
+            "all": "历史账本",
+        }
+        noun = scope_names.get(res["scope"], "账本")
+        parts: list[str] = []
+        if res["removed"] or (res["backups_removed"] == 0 and res["channel_backups_removed"] == 0):
+            parts.append(f"{res['removed']} 条{noun}")
+        if res["backups_removed"]:
+            parts.append(f"{res['backups_removed']} 个覆盖备份")
+        if res["channel_backups_removed"]:
+            parts.append(f"{res['channel_backups_removed']} 份渠道备份")
+        fail_note = f"，失败 {res['failed']} 项" if res["failed"] else ""
+        job.log(f"{'将删除' if dry else '已删除'} {'、'.join(parts)}{fail_note}")
+        code = 2 if res["failed"] else 0
     elif action == "rollback":
         job.set_state(phase="回滚账本", phase_key="rollback", indeterminate=True, cancellable=False)
         dry = bool(payload.get("dry"))
@@ -1185,7 +1276,11 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
 
         def _on_lan_progress(phase: str, done_f: int, total_f: int,
                              done_b: int, total_b: int, msg: str) -> None:
-            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg, rate_phases=("局域网接收",))
+            _apply_stage_progress(job, phase, done_f, total_f, done_b, total_b, msg)
+
+        def _on_lan_rate(net_b: int, total_b: int, remain_b: int) -> None:
+            with job._lock:
+                job.update_rate(net_b, total_b, remain_bytes=remain_b)
 
         res = lan.receive_from_lan(
             url,
@@ -1197,6 +1292,7 @@ def _execute_maintenance(job: Job, payload: dict) -> None:
             cache=out / "cache" / "crc64.json",
             cancel_event=job.cancel_event,
             on_progress=_on_lan_progress,
+            on_rate=_on_lan_rate,
         )
         if _stop_if_cancelled(job):
             return

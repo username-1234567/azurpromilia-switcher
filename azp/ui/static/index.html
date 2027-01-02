@@ -269,7 +269,7 @@
               <button class="ghost" id="btnJournalPreview" data-i18n="btn_journal_preview">预览回滚</button>
               <button class="ghost" id="btnJournalRollback" data-i18n="btn_journal_rollback">回滚选中</button>
               <button class="ghost" id="btnRollback" data-i18n="btn_rollback_latest">回滚最近一次</button>
-              <button class="ghost" id="btnJournalClean" data-i18n="btn_journal_clean">清理失效账本</button>
+              <button class="ghost" id="btnJournalClean" data-i18n="btn_journal_clean">清理账本</button>
             </div>
             <p class="hint" id="journalHint"></p>
           </div>
@@ -440,7 +440,7 @@
           <span class="update-progress-stage" id="updateStage"></span>
           <span class="update-progress-meta" id="updateMeta"></span>
         </div>
-        <div class="update-progress-track" aria-hidden="true">
+        <div class="update-progress-track" id="updateProgressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-i18n-aria="progress_aria" aria-label="任务进度">
           <div class="update-progress-fill" id="updateFill"></div>
         </div>
         <p class="update-progress-error" id="updateError" hidden></p>
@@ -485,6 +485,32 @@
         <button class="ghost" type="button" id="fbExport" data-i18n="fb_export">导出诊断文件</button>
         <button class="ghost" value="cancel" data-i18n="dlg_close">关闭</button>
         <button class="primary" type="button" id="fbSubmit" data-i18n="fb_submit">提交到 GitHub</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="journalCleanDlg" aria-labelledby="journalCleanTitle">
+    <form method="dialog" id="journalCleanForm">
+      <h3 id="journalCleanTitle" data-i18n="dlg_jclean_title">清理账本</h3>
+      <p class="dialog-body" data-i18n="dlg_jclean_desc">将一并删除对应备份（不改动客户端文件与渠道源 cn_sources/）；删除后无法回滚。</p>
+      <div class="feedback-form">
+        <label class="field">
+          <span data-i18n="jclean_scope_label">清理范围</span>
+          <select id="journalCleanScope">
+            <option value="invalid" data-i18n="jclean_scope_invalid">失效账本与冗余备份（每渠道保留最新 1 份）</option>
+            <option value="id" data-i18n="jclean_scope_id">当前选中账本</option>
+            <option value="target" data-i18n="jclean_scope_target">当前目录全部账本</option>
+            <option value="all" data-i18n="jclean_scope_all">全部历史账本与备份</option>
+          </select>
+        </label>
+        <div class="jclean-preview" id="journalCleanPreviewBox">
+          <p class="jclean-preview-summary" id="journalCleanPreviewSummary"></p>
+          <ul class="jclean-preview-list" id="journalCleanPreviewList" hidden></ul>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button class="ghost" value="cancel" id="journalCleanCancel" data-i18n="dlg_cancel">取消</button>
+        <button class="danger" type="button" id="journalCleanConfirm" data-i18n="jclean_confirm_ok">确认清理</button>
       </div>
     </form>
   </dialog>

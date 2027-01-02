@@ -500,6 +500,7 @@ def _download_lan_one(
     retries: int = 3,
     cancel_event: threading.Event | None = None,
     on_chunk=None,
+    on_resume=None,
 ) -> tuple[bool, str]:
     if cancel_event is not None and cancel_event.is_set():
         return False, "已取消"
@@ -511,6 +512,8 @@ def _download_lan_one(
     part = dest.with_suffix(dest.suffix + ".part")
 
     last_err = ""
+    reported = 0
+    resumed_reported = 0
     for attempt in range(retries):
         if cancel_event is not None and cancel_event.is_set():
             return False, "已取消"
@@ -520,6 +523,10 @@ def _download_lan_one(
             offset = 0
         if size > 0 and part.exists() and offset == size:
             if _match_hash(part, expect_hash, kind):
+                if on_resume is not None and resumed_reported < size:
+                    diff = size - resumed_reported
+                    on_resume(diff)
+                    resumed_reported += diff
                 hardlinks.replace_file(part, dest)
                 return True, "ok"
             part.unlink(missing_ok=True)
@@ -553,6 +560,21 @@ def _download_lan_one(
                 return True, "ok"
 
             mode = "ab" if (offset > 0 and resp.status == 206) else "wb"
+            if mode == "wb":
+                offset = 0
+                if on_chunk is not None and reported:
+                    on_chunk(-reported)
+                    reported = 0
+                if on_resume is not None and resumed_reported:
+                    on_resume(-resumed_reported)
+                    resumed_reported = 0
+            elif offset > 0 and reported == 0:
+                if on_resume is not None:
+                    on_resume(offset)
+                    resumed_reported += offset
+                if on_chunk is not None:
+                    on_chunk(offset)
+                    reported += offset
             hasher = hashlib.md5() if (mode == "wb" and kind == hashes.MD5) else None
             with part.open(mode) as fh:
                 while True:
@@ -566,6 +588,7 @@ def _download_lan_one(
                         hasher.update(block)
                     if on_chunk is not None:
                         on_chunk(len(block))
+                        reported += len(block)
             if part.stat().st_size != size:
                 last_err = f"大小不符 {part.stat().st_size}/{size}"
                 continue
@@ -607,6 +630,7 @@ def receive_from_lan(
     cache: Path | None = None,
     cancel_event: threading.Event | None = None,
     on_progress=None,
+    on_rate=None,
 ) -> dict:
     """从局域网发送端拉取客户端（优先复用同盘本机硬链接，只传差异文件并补齐索引）。"""
     running = preflight.running_games()
@@ -662,39 +686,47 @@ def receive_from_lan(
     to_link: list[tuple[str, Path, int]] = []
     to_pull: list[str] = []
 
+    last_scan_emit = 0.0
+    total_scan = len(files_map)
     for idx, (rel, meta) in enumerate(files_map.items(), 1):
         if cancel_event is not None and cancel_event.is_set():
             break
         sz = int(meta["size"])
         expect = str(meta["hash"])
         dst = target / rel
+        already_ok = False
         if dst.is_file():
             try:
                 if dst.stat().st_size == sz and _match_hash(dst, expect, kind):
                     skipped_files += 1
-                    continue
+                    already_ok = True
             except OSError:
                 pass
-        linked_src: Path | None = None
-        if peers:
-            cands = _candidates_for_rel(rel)
-            for peer in peers:
-                for p_rel in cands:
-                    cand = peer / p_rel
-                    try:
-                        if cand.is_file() and cand.stat().st_size == sz and _match_hash(cand, expect, kind):
-                            linked_src = cand
-                            break
-                    except OSError:
-                        continue
-                if linked_src is not None:
-                    break
-        if linked_src is not None:
-            to_link.append((rel, linked_src, sz))
-        else:
-            to_pull.append(rel)
-        if idx % 200 == 0 or idx == len(files_map):
-            _notify("核对本地可复用文件", idx, len(files_map), 0, 0, f"已比对 {idx:,}/{len(files_map):,}")
+        if not already_ok:
+            linked_src: Path | None = None
+            if peers:
+                cands = _candidates_for_rel(rel)
+                for peer in peers:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    for p_rel in cands:
+                        cand = peer / p_rel
+                        try:
+                            if cand.is_file() and cand.stat().st_size == sz and _match_hash(cand, expect, kind):
+                                linked_src = cand
+                                break
+                        except OSError:
+                            continue
+                    if linked_src is not None:
+                        break
+            if linked_src is not None:
+                to_link.append((rel, linked_src, sz))
+            else:
+                to_pull.append(rel)
+        now = time.monotonic()
+        if idx == total_scan or idx % 200 == 0 or (now - last_scan_emit) >= 0.25:
+            last_scan_emit = now
+            _notify("核对本地可复用文件", idx, total_scan, 0, 0, f"已比对 {idx:,}/{total_scan:,}")
 
     if cancel_event is not None and cancel_event.is_set():
         return {"cancelled": True, "linked": 0, "downloaded": 0, "skipped": skipped_files, "failed": 0}
@@ -714,105 +746,135 @@ def receive_from_lan(
 
     linked = 0
     failed: list[tuple[str, str]] = []
-    if to_link:
-        _notify("建立硬链接", 0, len(to_link), 0, 0, f"正在复用 {len(to_link):,} 个本地硬链接…")
-        for idx, (rel, src, sz) in enumerate(to_link, 1):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            dst = target / rel
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists():
-                    dst.unlink()
-                os.link(src, dst)
-                linked += 1
-                if journal is not None:
-                    journal.add_created(dst, sz)
-            except OSError:
-                to_pull.append(rel)
-            if idx % 50 == 0 or idx == len(to_link):
-                _notify("建立硬链接", idx, len(to_link), 0, 0, f"硬链接 {idx:,}/{len(to_link):,}")
-
-    # 局域网并发拉取差异文件
-    pull_total_bytes = sum(int(files_map[r]["size"]) for r in to_pull)
     downloaded = 0
     done_bytes = 0
-    inflight = 0
-    lock = threading.Lock()
-    last_emit = 0.0
-
-    def _emit_pull(force: bool = False) -> None:
-        nonlocal last_emit
-        now = time.monotonic()
-        if not force and (now - last_emit) < 0.2:
-            return
-        last_emit = now
-        _notify(
-            "局域网接收",
-            downloaded,
-            len(to_pull),
-            min(done_bytes + inflight, pull_total_bytes),
-            pull_total_bytes,
-            f"已接收 {downloaded:,}/{len(to_pull):,}",
-        )
-
-    def _pull_one(rel: str) -> None:
-        nonlocal downloaded, done_bytes, inflight
-        if cancel_event is not None and cancel_event.is_set():
-            return
-        meta = files_map[rel]
-        sz = int(meta["size"])
-        dest = target / rel
-        existed = dest.exists()
-        local_rep = 0
-
-        def _on_chunk(delta: int) -> None:
-            nonlocal inflight, local_rep
-            with lock:
-                local_rep += delta
-                inflight += delta
-                _emit_pull(force=False)
-
-        ok, msg = _download_lan_one(
-            url, clean_pin, rel, dest, sz, str(meta["hash"]), kind,
-            cancel_event=cancel_event, on_chunk=_on_chunk,
-        )
-        with lock:
-            inflight = max(0, inflight - local_rep)
-            if ok:
-                downloaded += 1
-                done_bytes += sz
-                if not existed and journal is not None:
-                    journal.add_created(dest, sz)
-            else:
-                failed.append((rel, msg))
-            _emit_pull(force=True)
-
-    if to_pull and not (cancel_event is not None and cancel_event.is_set()):
-        _emit_pull(force=True)
-        with ThreadPoolExecutor(max_workers=max(1, min(32, workers))) as pool:
-            list(pool.map(_pull_one, to_pull))
-
-    # 全部成功且未取消时拉取启动器索引文件
     index_written = 0
-    if not failed and not (cancel_event is not None and cancel_event.is_set()):
-        for rel, meta in index_map.items():
-            dest = target / rel
-            if journal is not None and dest.exists():
-                journal.backup(dest)
-            ok, msg = _download_lan_one(
-                url, clean_pin, rel, dest, int(meta["size"]), str(meta["hash"]), hashes.MD5,
-                cancel_event=cancel_event,
-            )
-            if ok:
-                index_written += 1
-                if journal is not None:
-                    journal.add_created(dest, int(meta["size"]))
-            else:
-                failed.append((rel, msg))
+    try:
+        if to_link:
+            _notify("建立硬链接", 0, len(to_link), 0, 0, f"正在复用 {len(to_link):,} 个本地硬链接…")
+            for idx, (rel, src, sz) in enumerate(to_link, 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                dst = target / rel
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists():
+                        dst.unlink()
+                    os.link(src, dst)
+                    linked += 1
+                    if journal is not None:
+                        journal.add_created(dst, sz)
+                except OSError:
+                    to_pull.append(rel)
+                if idx % 50 == 0 or idx == len(to_link):
+                    _notify("建立硬链接", idx, len(to_link), 0, 0, f"硬链接 {idx:,}/{len(to_link):,}")
 
-    if journal is not None and (journal.created or journal.backups):
-        journal.save()
+        # 局域网并发拉取差异文件
+        pull_total_bytes = sum(int(files_map[r]["size"]) for r in to_pull)
+        inflight = 0
+        resumed_total = 0
+        lock = threading.Lock()
+        last_emit = 0.0
+
+        def _emit_pull_locked(force: bool = False) -> tuple[int, int, int, int] | None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if not force and (now - last_emit) < 0.2:
+                return None
+            last_emit = now
+            cur_b = min(done_bytes + inflight, pull_total_bytes)
+            net_b = max(done_bytes + inflight - resumed_total, 0)
+            return downloaded, cur_b, net_b, max(pull_total_bytes - cur_b, 0)
+
+        def _send_pull(snap: tuple[int, int, int, int] | None) -> None:
+            if snap is None:
+                return
+            _notify(
+                "局域网接收",
+                snap[0],
+                len(to_pull),
+                snap[1],
+                pull_total_bytes,
+                f"已接收 {snap[0]:,}/{len(to_pull):,}",
+            )
+            if on_rate is not None:
+                on_rate(snap[2], pull_total_bytes, snap[3])
+
+        def _pull_one(rel: str) -> None:
+            nonlocal downloaded, done_bytes, inflight, resumed_total
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            meta = files_map[rel]
+            sz = int(meta["size"])
+            dest = target / rel
+            existed = dest.exists()
+            local_rep = 0
+            local_resumed = 0
+
+            def _on_chunk(delta: int) -> None:
+                nonlocal inflight, local_rep
+                if not delta:
+                    return
+                snap = None
+                with lock:
+                    local_rep = max(0, local_rep + delta)
+                    inflight = max(0, inflight + delta)
+                    if delta > 0:
+                        snap = _emit_pull_locked(force=False)
+                _send_pull(snap)
+
+            def _on_resume(delta: int) -> None:
+                nonlocal resumed_total, local_resumed
+                if not delta:
+                    return
+                with lock:
+                    local_resumed = max(0, local_resumed + delta)
+                    resumed_total = max(0, resumed_total + delta)
+
+            ok, msg = _download_lan_one(
+                url, clean_pin, rel, dest, sz, str(meta["hash"]), kind,
+                cancel_event=cancel_event, on_chunk=_on_chunk, on_resume=_on_resume,
+            )
+            with lock:
+                inflight = max(0, inflight - local_rep)
+                if ok:
+                    downloaded += 1
+                    done_bytes += sz
+                    if not existed and journal is not None:
+                        journal.add_created(dest, sz)
+                else:
+                    if local_resumed:
+                        resumed_total = max(0, resumed_total - local_resumed)
+                    failed.append((rel, msg))
+                snap = _emit_pull_locked(force=True)
+            _send_pull(snap)
+
+        if to_pull and not (cancel_event is not None and cancel_event.is_set()):
+            with lock:
+                init_snap = _emit_pull_locked(force=True)
+            _send_pull(init_snap)
+            with ThreadPoolExecutor(max_workers=max(1, min(32, workers))) as pool:
+                list(pool.map(_pull_one, to_pull))
+
+        # 全部成功且未取消时拉取启动器索引文件
+        if not failed and not (cancel_event is not None and cancel_event.is_set()):
+            for rel, meta in index_map.items():
+                dest = target / rel
+                if journal is not None and dest.exists():
+                    journal.backup(dest)
+                ok, msg = _download_lan_one(
+                    url, clean_pin, rel, dest, int(meta["size"]), str(meta["hash"]), hashes.MD5,
+                    cancel_event=cancel_event,
+                )
+                if ok:
+                    index_written += 1
+                    if journal is not None:
+                        journal.add_created(dest, int(meta["size"]))
+                else:
+                    failed.append((rel, msg))
+    finally:
+        if journal is not None and (journal.created or journal.backups):
+            journal.save()
 
     return {
         "target": str(target),

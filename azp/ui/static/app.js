@@ -663,6 +663,7 @@ function _configureUpdateDialogIdle(result) {
 function renderSelfUpdateProgress(snap) {
   const st = (snap && snap.status) || "idle";
   const box = $("updateProgress");
+  const trackEl = $("updateProgressBar");
   const stageEl = $("updateStage");
   const metaEl = $("updateMeta");
   const fillEl = $("updateFill");
@@ -692,24 +693,44 @@ function renderSelfUpdateProgress(snap) {
     if (total > 0) {
       fillEl.style.width = `${pct.toFixed(1)}%`;
       metaEl.textContent = `${pct.toFixed(0)}% · ${formatBytes(dl)} / ${formatBytes(total)}${speed ? ` · ${speed}` : ""}`;
+      if (trackEl) {
+        trackEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+        trackEl.setAttribute("aria-valuetext", metaEl.textContent);
+      }
     } else {
       box.classList.add("is-indeterminate");
       metaEl.textContent = dl > 0 ? `${formatBytes(dl)}${speed ? ` · ${speed}` : ""}` : "";
+      if (trackEl) {
+        if (typeof trackEl.removeAttribute === "function") trackEl.removeAttribute("aria-valuenow");
+        trackEl.setAttribute("aria-valuetext", stageEl.textContent);
+      }
     }
   } else if (st === "preparing" || st === "verifying" || st === "replacing" || st === "restarting") {
     stageEl.textContent = t(`upd_stage_${st}`);
     metaEl.textContent = "";
     box.classList.add("is-indeterminate");
     fillEl.style.width = "";
+    if (trackEl) {
+      if (typeof trackEl.removeAttribute === "function") trackEl.removeAttribute("aria-valuenow");
+      trackEl.setAttribute("aria-valuetext", stageEl.textContent);
+    }
   } else if (st === "restarted") {
     box.classList.add("is-done");
     stageEl.textContent = t(snap.handoff_url ? "upd_stage_restarted" : "upd_stage_restarted_tab");
     metaEl.textContent = "100%";
     fillEl.style.width = "100%";
+    if (trackEl) {
+      trackEl.setAttribute("aria-valuenow", "100");
+      trackEl.setAttribute("aria-valuetext", "100%");
+    }
   } else if (st === "cancelled") {
     stageEl.textContent = t("upd_stage_cancelled");
     metaEl.textContent = "";
     fillEl.style.width = "0%";
+    if (trackEl) {
+      trackEl.setAttribute("aria-valuenow", "0");
+      trackEl.setAttribute("aria-valuetext", stageEl.textContent);
+    }
   } else if (st === "error") {
     box.classList.add("is-error");
     stageEl.textContent = t("upd_stage_error");
@@ -717,6 +738,10 @@ function renderSelfUpdateProgress(snap) {
     fillEl.style.width = "100%";
     errEl.textContent = snap.error || t("upd_stage_error");
     errEl.hidden = false;
+    if (trackEl) {
+      trackEl.setAttribute("aria-valuenow", "0");
+      trackEl.setAttribute("aria-valuetext", errEl.textContent);
+    }
   }
 
   if (active) {
@@ -725,7 +750,8 @@ function renderSelfUpdateProgress(snap) {
     dlBtn.hidden = true;
     applyBtn.hidden = true;
     cancelBtn.hidden = !cancellable;
-    cancelBtn.disabled = !cancellable;
+    if (!cancelBtn.disabled) cancelBtn.textContent = t("dlg_update_cancel");
+    cancelBtn.disabled = !cancellable || cancelBtn.disabled;
   } else if (st === "restarted") {
     skipBtn.hidden = true;
     laterBtn.hidden = true;
@@ -736,6 +762,8 @@ function renderSelfUpdateProgress(snap) {
     skipBtn.hidden = false;
     laterBtn.hidden = false;
     cancelBtn.hidden = true;
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = t("dlg_update_cancel");
     dlBtn.hidden = false;
     dlBtn.className = "ghost";
     dlBtn.textContent = t("dlg_update_manual");
@@ -788,10 +816,12 @@ async function startSelfUpdate() {
 async function cancelSelfUpdate() {
   const btn = $("updateCancelApply");
   btn.disabled = true;
+  btn.textContent = t("btn_cancelling");
   try {
     await call("/api/update-cancel");
   } catch (err) {
     btn.disabled = false;
+    btn.textContent = t("dlg_update_cancel");
   }
 }
 
@@ -806,6 +836,10 @@ function openUpdateDialog(result, opts = {}) {
   }
   const dlg = $("updateDlg");
   if (!dlg || typeof dlg.showModal !== "function") return;
+  if (dlg.open) {
+    if (!_updateApplying && !_updateLocked) _configureUpdateDialogIdle(result);
+    return;
+  }
   _stopUpdatePoll();
   _updateApplying = false;
   _updateLocked = false;
@@ -869,6 +903,9 @@ function ask(message, opts = {}) {
   if (!dlg || typeof dlg.showModal !== "function") {
     return Promise.resolve(confirm(opts.title ? `${opts.title}\n\n${message}` : message));
   }
+  if (dlg.open && typeof dlg.close === "function") {
+    dlg.close("cancel");
+  }
   $("confirmTitle").textContent = opts.title || t("dlg_confirm_title");
   $("confirmBody").textContent = message;
   const ok = $("confirmOk");
@@ -901,8 +938,19 @@ function regionGroup(key) {
   return "other";
 }
 
+function findBaseInstall() {
+  if (!state.base) return null;
+  const exact = state.installs.find((x) => x.key === state.base && x.installed);
+  if (exact) return exact;
+  if (state.base === "cn" || state.base === "bili") {
+    const cnInstalled = state.installs.filter((x) => (x.key === "cn" || x.key === "bili") && x.installed);
+    if (cnInstalled.length === 1) return cnInstalled[0];
+  }
+  return null;
+}
+
 function renderRoute() {
-  const src = state.installs.find((x) => x.key === state.base);
+  const src = findBaseInstall() || state.installs.find((x) => x.key === state.base);
   const tgt = state.installs.find((x) => x.key === state.target);
   const srcNode = $("routeSource");
   const tgtNode = $("routeTarget");
@@ -1158,7 +1206,10 @@ async function detect() {
     if (data.data_dir) state.dataDir = data.data_dir;
     state.installs = data.installs || [];
     state.defaults = data.defaults || {};
-    if (!state.base) {
+    const activeBase = findBaseInstall();
+    if (activeBase) {
+      state.base = activeBase.key;
+    } else {
       const first = state.installs.find((x) => x.installed);
       state.base = first ? first.key : "";
     }
@@ -1320,6 +1371,8 @@ function showPlanError(message) {
   $("planBadge").className = "badge fail";
   $("notes").innerHTML = `<li>${escapeHtml(message)}</li>`;
   $("run").disabled = true;
+  setBusy(false);
+  setMaintDisabled(false);
   setProgressState({
     visible: true,
     status: "error",
@@ -1332,6 +1385,7 @@ function showPlanError(message) {
     instant: true,
   });
   resetCalc();
+  syncLaunchState();
 }
 
 function showPlan(data) {
@@ -1367,6 +1421,40 @@ function showPlan(data) {
   }));
 }
 
+function snapshotRunningJob() {
+  const running = Boolean(
+    state.jobId
+    && ((state.lastJobSnap && state.lastJobSnap.status === "running") || state.timer)
+  );
+  if (!running) return null;
+  return {
+    jobId: state.jobId,
+    jobKind: state.jobKind,
+    jobLogCount: state.jobLogCount,
+    pollErrors: state.pollErrors,
+    cancelling: state.cancelling,
+    lastJobSnap: state.lastJobSnap,
+  };
+}
+
+function restoreRunningJob(saved, errMsg) {
+  if (!saved) return false;
+  state.jobId = saved.jobId;
+  state.jobKind = saved.jobKind;
+  state.jobLogCount = saved.jobLogCount;
+  state.pollErrors = saved.pollErrors;
+  state.cancelling = saved.cancelling;
+  state.lastJobSnap = saved.lastJobSnap;
+  setBusy(true);
+  setMaintDisabled(true);
+  if (saved.lastJobSnap) {
+    renderJobProgress(saved.lastJobSnap);
+  }
+  if (errMsg) toast(errMsg, "fail");
+  pollJob();
+  return true;
+}
+
 async function calc() {
   if (!await ensureGameNotRunning()) return;
   const target = $("target").value;
@@ -1382,6 +1470,7 @@ async function calc() {
     toast(err.message, "fail");
     return;
   }
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.lastPlan = null;
   state.planId = "";
@@ -1390,6 +1479,8 @@ async function calc() {
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
+  setMaintDisabled(true);
   $("calc").disabled = true;
   $("calc").textContent = t("calc_running");
   $("planPanel").hidden = false;
@@ -1421,8 +1512,14 @@ async function calc() {
     log(t("plan_started_log"));
     pollJob();
   } catch (err) {
-    showPlanError(err.message);
     log(t("plan_calc_fail_log", { error: err.message }));
+    if (restoreRunningJob(prevJob, err.message)) {
+      resetCalc();
+      return;
+    }
+    state.jobId = "";
+    state.jobKind = "";
+    showPlanError(err.message);
   }
 }
 
@@ -1450,12 +1547,15 @@ async function runJob() {
     bytes: gib(p.stats.download_bytes),
   });
   if (!await ask(body, { title: t("exec_confirm_title"), okText: t("start_exec") })) return;
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "switch";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
+  setMaintDisabled(true);
   $("run").disabled = true;
   setProgressState({
     visible: true,
@@ -1477,6 +1577,11 @@ async function runJob() {
   } catch (err) {
     const msg = t("job_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
+    setMaintDisabled(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -1489,12 +1594,13 @@ async function runJob() {
       instant: true,
     });
     $("run").disabled = !canRunPlan();
+    syncLaunchState();
   }
 }
 
 const CANCELLABLE_ACTIONS = new Set([
   "switch", "game-update", "repair", "verify", "audit", "dedupe", "detach", "manifests", "lan-receive",
-  "channel-fetch",
+  "channel-fetch", "channel-switch",
 ]);
 
 function isActionCancellable(action) {
@@ -1565,35 +1671,50 @@ function setProgressState(opts = {}) {
 
   state.lastPct = pct;
 
+  const isBrowserDom = typeof document !== "undefined" && typeof document.createDocumentFragment === "function";
+
   if (box) {
     box.hidden = !visible;
     if (box.dataset) box.dataset.status = status;
   }
-  if (phaseEl) phaseEl.textContent = phase;
+  if (phaseEl && phaseEl.textContent !== phase) phaseEl.textContent = phase;
   if (pctEl) {
-    pctEl.innerHTML = renderPctHtml(pct, indeterminate, showPct);
-    pctEl.textContent = indeterminate
+    const nextHtml = renderPctHtml(pct, indeterminate, showPct);
+    const nextText = indeterminate
       ? t("progress_indeterminate")
       : (showPct ? (pct >= 99.95 ? "100%" : (pct <= 0 ? "0%" : `${pct.toFixed(1)}%`)) : "");
-    // 浏览器里用富结构排版整数/小数/单位，Node 简易 DOM 测试环境仍保留 textContent 语义
-    if (typeof document !== "undefined" && typeof document.createDocumentFragment === "function") {
-      pctEl.innerHTML = renderPctHtml(pct, indeterminate, showPct);
+    if (isBrowserDom) {
+      if (pctEl.innerHTML !== nextHtml) pctEl.innerHTML = nextHtml;
+    } else {
+      pctEl.innerHTML = nextHtml;
+      pctEl.textContent = nextText;
     }
   }
   if (metaEl) {
     const hasMeta = Boolean(metaHtml || metaText);
     metaEl.hidden = !hasMeta;
-    metaEl.textContent = metaText;
-    if (metaHtml && typeof document !== "undefined" && typeof document.createDocumentFragment === "function") {
-      metaEl.innerHTML = metaHtml;
-    } else if (!hasMeta) {
-      metaEl.innerHTML = "";
+    if (isBrowserDom) {
+      if (!hasMeta) {
+        if (metaEl.innerHTML !== "") metaEl.innerHTML = "";
+      } else if (metaHtml) {
+        if (metaEl.innerHTML !== metaHtml) metaEl.innerHTML = metaHtml;
+      } else if (metaEl.textContent !== metaText) {
+        metaEl.textContent = metaText;
+      }
+    } else {
+      metaEl.textContent = metaText;
+      if (!hasMeta) metaEl.innerHTML = "";
     }
   }
   if (msgEl) {
-    msgEl.textContent = msg;
-    if (msgHtml && typeof document !== "undefined" && typeof document.createDocumentFragment === "function") {
-      msgEl.innerHTML = msgHtml;
+    if (isBrowserDom) {
+      if (msgHtml) {
+        if (msgEl.innerHTML !== msgHtml) msgEl.innerHTML = msgHtml;
+      } else if (msgEl.textContent !== msg) {
+        msgEl.textContent = msg;
+      }
+    } else {
+      msgEl.textContent = msg;
     }
   }
 
@@ -1736,8 +1857,8 @@ function formatJobOutcomeHtml(s) {
     if (segs.length > 1) return renderOutcomeItemsHtml(segs);
   }
   const summary = formatJobOutcomeSummary(s);
-  if (summary && /[，·]/.test(summary)) {
-    const segs = summary.split(/[，·]/).map((x) => x.trim()).filter(Boolean);
+  if (summary && /[，、·]/.test(summary)) {
+    const segs = summary.split(/[，、·]/).map((x) => x.trim()).filter(Boolean);
     if (segs.length > 1) return renderOutcomeItemsHtml(segs);
   }
   return "";
@@ -1799,7 +1920,18 @@ function formatJobOutcomeSummary(s) {
   if (res.journal_clean) {
     const c = res.journal_clean;
     const verb = t(c.dry ? "jclean_will" : "jclean_done");
-    return t("jclean_summary", { verb, count: c.removed });
+    const noun = journalCleanScopeNoun(c.scope);
+    const removed = Number(c.removed || 0);
+    const backups = Number(c.backups_removed || 0);
+    const chBackups = Number(c.channel_backups_removed || 0);
+    const fail = Number(c.failed || 0) > 0 ? t("jclean_fail_part", { failed: c.failed }) : "";
+    const parts = [];
+    if (removed > 0 || (backups === 0 && chBackups === 0)) {
+      parts.push(t("jclean_item_journals", { count: removed, noun }));
+    }
+    if (backups > 0) parts.push(t("jclean_item_backups", { backups }));
+    if (chBackups > 0) parts.push(t("jclean_item_ch_backups", { count: chBackups }));
+    return t("jclean_summary_joined", { verb, items: parts.join(t("jclean_sep")), fail });
   }
   if (res.remove) {
     return t(res.remove.dry ? "remove_preview_done" : "remove_done");
@@ -2019,11 +2151,17 @@ function formatSpeedEta(s) {
   return ` · ${speed} · ${t("eta_hours", { hours, mins: rem })}`;
 }
 
-function appendJobLogs(logs) {
+function appendJobLogs(logs, logOffset) {
   if (!Array.isArray(logs) || !logs.length) return;
-  const start = logs.length >= state.jobLogCount ? state.jobLogCount : 0;
+  let start = 0;
+  if (typeof logOffset === "number" && Number.isFinite(logOffset) && logOffset >= 0) {
+    start = Math.max(0, state.jobLogCount - logOffset);
+    state.jobLogCount = logOffset + logs.length;
+  } else {
+    start = logs.length >= state.jobLogCount ? state.jobLogCount : 0;
+    state.jobLogCount = logs.length;
+  }
   const fresh = logs.slice(start);
-  state.jobLogCount = logs.length;
   if (!fresh.length) return;
   const el = $("log");
   const chunk = fresh.join("\n");
@@ -2072,24 +2210,37 @@ async function pollJob() {
     if (!state.jobKind && s.kind) state.jobKind = s.kind;
     setBusy(s.status === "running");
     renderJobProgress(s);
-    appendJobLogs(s.logs || []);
+    appendJobLogs(s.logs || [], s.log_offset);
     if (s.status === "running") {
       state.timer = setTimeout(pollJob, 600);
       return;
     }
     stopJobPoll();
     state.cancelling = false;
+    const finishedKind = state.jobKind;
+    state.jobKind = "";
+    state.jobId = "";
+    state.jobLogCount = 0;
     $("run").disabled = !canRunPlan();
     setMaintDisabled(false);
     syncLaunchState();
-    if (state.jobKind === "maint") {
+    const willRedetect = s.status === "done" && (
+      finishedKind === "switch"
+      || (finishedKind === "maint" && s.result && (
+        s.result.channel_switch
+        || s.result.channel_restore
+        || s.result.lan_receive
+        || (s.result.remove && !s.result.remove.dry)
+      ))
+    );
+    if (finishedKind === "maint" && !willRedetect) {
       loadChannelInfo().then(() => { renderCards(); renderLaunchOptions(); });
     }
     if (s.status === "done") {
       const outcomeSummary = formatJobOutcomeSummary(s);
-      if (state.jobKind === "plan" && s.result && s.result.plan) {
+      if (finishedKind === "plan" && s.result && s.result.plan) {
         showPlan(s.result.plan);
-      } else if (state.jobKind === "maint" && s.result && s.result.rollback) {
+      } else if (finishedKind === "maint" && s.result && s.result.rollback) {
         const r = s.result.rollback;
         const verb = t(r.dry ? "rb_preview_verb" : "rb_run_verb");
         $("journalHint").textContent = outcomeSummary;
@@ -2097,49 +2248,61 @@ async function pollJob() {
           verb, deleted: r.deleted, restored: r.restored, kept: r.kept,
         }));
         if (!r.dry) refreshJournals();
-      } else if (state.jobKind === "maint" && s.result && s.result.verify) {
+      } else if (finishedKind === "maint" && s.result && s.result.verify) {
         const v = s.result.verify;
         const tag = t(v.full ? "verify_full_tag" : "verify_sample_tag");
         $("maintHint").textContent = outcomeSummary;
         log(t("verify_done_log", {
           tag, missing: v.missing, wrong: v.wrong, bad: v.bad,
         }));
-      } else if (state.jobKind === "maint" && s.result && s.result.game_update) {
+      } else if (finishedKind === "maint" && s.result && s.result.game_update) {
         const u = s.result.game_update;
         $("maintHint").textContent = outcomeSummary;
         log(outcomeSummary);
         if (!u.dry) refreshJournals();
-      } else if (state.jobKind === "maint" && s.result && s.result.repair) {
+      } else if (finishedKind === "maint" && s.result && s.result.repair) {
         const r = s.result.repair;
         $("maintHint").textContent = outcomeSummary;
         log(t("repair_done_log", {
           linked: r.linked, downloaded: r.downloaded, failed: r.failed,
         }));
-      } else if (state.jobKind === "maint" && s.result && s.result.journal_clean) {
+        refreshJournals();
+      } else if (finishedKind === "maint" && s.result && s.result.journal_clean) {
         const c = s.result.journal_clean;
-        const verb = t(c.dry ? "jclean_will" : "jclean_done");
         $("journalHint").textContent = outcomeSummary;
-        log(t("jclean_log", { verb, count: c.removed }));
+        log(t("jclean_log_summary", { summary: outcomeSummary }));
         if (!c.dry) refreshJournals();
-      } else if (state.jobKind === "maint" && s.result && s.result.remove) {
+      } else if (finishedKind === "maint" && s.result && s.result.remove) {
         const r = s.result.remove;
         $("maintHint").textContent = outcomeSummary;
         log(t(r.dry ? "remove_preview_log" : "remove_done"));
-      } else if (state.jobKind === "maint" && s.result && s.result.manifests) {
+        if (!r.dry) {
+          refreshJournals();
+          detect();
+        }
+      } else if (finishedKind === "maint" && s.result && s.result.manifests) {
         $("maintHint").textContent = outcomeSummary;
         log(t("manifests_done"));
-      } else if (state.jobKind === "maint" && s.result && s.result.audit) {
+      } else if (finishedKind === "maint" && s.result && s.result.audit) {
         $("auditHint").textContent = outcomeSummary;
         log(t("audit_log", { summary: outcomeSummary }));
-      } else if (state.jobKind === "maint" && s.result && s.result.dedupe) {
+      } else if (finishedKind === "maint" && s.result && s.result.dedupe) {
         $("auditHint").textContent = outcomeSummary;
         log(t("dedupe_log", { summary: outcomeSummary }));
-      } else if (state.jobKind === "maint" && s.result && s.result.detach) {
+      } else if (finishedKind === "maint" && s.result && s.result.detach) {
         $("auditHint").textContent = outcomeSummary;
         log(t("detach_log", { summary: outcomeSummary }));
-      } else if (state.jobKind === "maint" && s.result && s.result.lan_receive) {
+      } else if (finishedKind === "maint" && s.result && s.result.lan_receive) {
         if ($("lanHint")) $("lanHint").textContent = outcomeSummary;
         log(t("lan_recv_log", { summary: outcomeSummary }));
+        refreshJournals();
+        detect();
+      } else if (finishedKind === "maint" && s.result && (s.result.channel_switch || s.result.channel_restore)) {
+        log(outcomeSummary);
+        refreshJournals();
+        detect();
+      } else if (finishedKind === "switch") {
+        log(t("job_done_log"));
         refreshJournals();
         detect();
       } else {
@@ -2147,16 +2310,13 @@ async function pollJob() {
       }
     } else {
       const message = formatJobOutcomeSummary(s);
-      if (state.jobKind === "plan") {
+      if (finishedKind === "plan") {
         showPlanError(message);
       } else if ($("jobMsg")) {
         $("jobMsg").textContent = message;
       }
       log(t("job_fail_log", { error: message }));
     }
-    state.jobKind = "";
-    state.jobId = "";
-    state.jobLogCount = 0;
   } catch (err) {
     state.pollErrors = (state.pollErrors || 0) + 1;
     if (state.pollErrors < MAX_POLL_RETRIES && state.jobId) {
@@ -2281,10 +2441,12 @@ function syncLaunchState() {
   stopBtn.disabled = Boolean(state.stopping);
   stopBtn.textContent = t(state.stopping ? "btn_stopping" : "btn_stop");
 
-  // 游戏运行时禁止计算计划、切服、切换渠道与维护写入操作
+  // 任务运行中禁止所有维护按钮；游戏运行时禁止计算计划、切服、切换渠道与维护写入操作
   $("calc").disabled = !canCalc();
   $("run").disabled = !canRunPlan();
-  if (!busy) {
+  if (busy) {
+    setMaintDisabled(true);
+  } else {
     WRITE_MAINT_BUTTONS.forEach((id) => { $(id).disabled = locked; });
   }
   if ($("btnProfileApply")) $("btnProfileApply").disabled = locked || busy || !$("profileList").value;
@@ -2367,12 +2529,13 @@ function renderLaunchOptions() {
   for (const item of installed) {
     const opt = document.createElement("option");
     opt.value = item.game;
-    const chTag = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current
-      ? ` · ${channelLabel(state.channel.current, state.channel.current_label)}` : "";
+    const chLabel = (item.key === "cn" || item.key === "bili") && state.channel && state.channel.current
+      ? channelLabel(state.channel.current, state.channel.current_label) : "";
     const baseLabel = regionLabel(item.key, item.label);
-    opt.textContent = `${baseLabel}${chTag}`;
+    const fullLabel = chLabel && !baseLabel.includes(chLabel) ? `${baseLabel} · ${chLabel}` : baseLabel;
+    opt.textContent = fullLabel;
     opt.dataset.key = item.key || "";
-    opt.dataset.label = `${baseLabel}${chTag}`;
+    opt.dataset.label = fullLabel;
     select.appendChild(opt);
   }
   if (installed.some((x) => x.game === prev)) {
@@ -2823,12 +2986,14 @@ async function startLanReceive() {
   );
   if (!ok) return;
 
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "maint";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
   setMaintDisabled(true);
   setProgressState({
     visible: true,
@@ -2855,6 +3020,10 @@ async function startLanReceive() {
   } catch (err) {
     const msg = t("job_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -2978,7 +3147,10 @@ function renderMaintDirs() {
     opt.dataset.label = item.label;
     select.appendChild(opt);
   }
-  if (items.has(current)) select.value = current;
+  const currentNorm = String(current || "").toLowerCase();
+  if (currentNorm && items.has(currentNorm)) {
+    select.value = items.get(currentNorm).dir;
+  }
   select.onchange = () => {
     updateMaintBadge();
     refreshJournals();
@@ -3084,12 +3256,14 @@ async function runManifests() {
   }
   if (!await ask(t("manifests_confirm_body", { base, target }),
     { title: t("btn_manifests") })) return;
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "maint";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
   setMaintDisabled(true);
   setProgressState({
     visible: true,
@@ -3109,6 +3283,10 @@ async function runManifests() {
   } catch (err) {
     const msg = t("job_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -3126,12 +3304,14 @@ async function runManifests() {
 }
 
 async function runAudit() {
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "maint";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
   setMaintDisabled(true);
   setProgressState({
     visible: true,
@@ -3151,6 +3331,10 @@ async function runAudit() {
   } catch (err) {
     const msg = t("audit_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -3183,15 +3367,17 @@ async function runDedupe(dry) {
     });
     if (!ok) return;
   }
-  const baseRow = installed.find((i) => i.key === state.base);
+  const baseRow = findBaseInstall() || installed.find((i) => i.key === state.base);
   const anchor = baseRow ? baseRow.game : "";
 
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "maint";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
   setMaintDisabled(true);
   setProgressState({
     visible: true,
@@ -3213,6 +3399,10 @@ async function runDedupe(dry) {
   } catch (err) {
     const msg = t("dedupe_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -3229,15 +3419,156 @@ async function runDedupe(dry) {
   }
 }
 
-async function runJournalClean() {
-  if (!await ask(t("jclean_confirm_body"),
-    { title: t("btn_journal_clean"), danger: true, okText: t("jclean_confirm_ok") })) return;
+let journalCleanPreviewSeq = 0;
+
+function journalCleanScopeNoun(scope) {
+  const s = String(scope || "invalid").toLowerCase();
+  if (s === "id") return t("jclean_noun_id");
+  if (s === "target") return t("jclean_noun_target");
+  if (s === "all") return t("jclean_noun_all");
+  return t("jclean_noun_invalid");
+}
+
+function journalCleanPayloadForScope(scope, opts = {}) {
+  const mode = String(scope || "invalid").toLowerCase();
+  const payload = { scope: mode };
+  if (mode === "id") {
+    payload.id = opts.id || journalSelected();
+  } else if (mode === "target") {
+    payload.target = opts.target || maintTarget();
+  }
+  return payload;
+}
+
+async function refreshJournalCleanPreview() {
+  const scopeEl = $("journalCleanScope");
+  const summaryEl = $("journalCleanPreviewSummary");
+  const listEl = $("journalCleanPreviewList");
+  const boxEl = $("journalCleanPreviewBox");
+  const confirmEl = $("journalCleanConfirm");
+  if (!scopeEl || !summaryEl) return;
+
+  const seq = ++journalCleanPreviewSeq;
+  const scope = scopeEl.value || "invalid";
+  const req = journalCleanPayloadForScope(scope);
+
+  if (boxEl && boxEl.classList) boxEl.classList.remove("is-error");
+  if (listEl) {
+    listEl.innerHTML = "";
+    listEl.hidden = true;
+  }
+  if (confirmEl) confirmEl.disabled = true;
+
+  if (scope === "id" && !req.id) {
+    summaryEl.textContent = t("jclean_need_id");
+    return;
+  }
+  if (scope === "target" && !req.target) {
+    summaryEl.textContent = t("jclean_need_dir");
+    return;
+  }
+
+  summaryEl.textContent = t("jclean_preview_loading");
+  try {
+    const res = await call("/api/journal-clean-preview", req);
+    if (seq !== journalCleanPreviewSeq) return;
+    const count = Number(res.matched || 0);
+    const backups = Number(res.backups_matched || 0);
+    const chBackups = Number(res.channel_backups_matched || 0);
+    if (count === 0 && backups === 0 && chBackups === 0) {
+      summaryEl.textContent = t("jclean_preview_empty");
+      if (confirmEl) confirmEl.disabled = true;
+      return;
+    }
+    const size = formatBytes(res.bytes || 0);
+    const parts = [];
+    if (count > 0) parts.push(t("jclean_preview_part_journals", { count }));
+    if (backups > 0) parts.push(t("jclean_item_backups", { backups }));
+    if (chBackups > 0) parts.push(t("jclean_item_ch_backups", { count: chBackups }));
+    summaryEl.textContent = t(count > 0 ? "jclean_preview_joined_list" : "jclean_preview_joined", {
+      items: parts.join(t("jclean_sep")),
+      size,
+    });
+    const names = Array.isArray(res.names) ? res.names : [];
+    if (listEl && names.length) {
+      const shown = names.slice(0, 8);
+      for (const name of shown) {
+        const li = document.createElement("li");
+        li.textContent = name;
+        listEl.appendChild(li);
+      }
+      if (count > shown.length) {
+        const more = document.createElement("li");
+        more.textContent = t("jclean_preview_more", { count: count - shown.length });
+        listEl.appendChild(more);
+      }
+      listEl.hidden = false;
+    }
+    if (confirmEl) confirmEl.disabled = false;
+  } catch (err) {
+    if (seq !== journalCleanPreviewSeq) return;
+    if (boxEl && boxEl.classList) boxEl.classList.add("is-error");
+    summaryEl.textContent = t("jclean_preview_fail", { error: err.message });
+    if (confirmEl) confirmEl.disabled = true;
+  }
+}
+
+function openJournalCleanDialog() {
+  const dlg = $("journalCleanDlg");
+  const scopeEl = $("journalCleanScope");
+  if (!dlg || typeof dlg.showModal !== "function" || !scopeEl) {
+    runJournalClean({ scope: "invalid" });
+    return;
+  }
+  if (dlg.open && typeof dlg.close === "function") {
+    dlg.close("cancel");
+  }
+  const hasId = Boolean(journalSelected());
+  const hasTarget = Boolean(maintTarget());
+  const opts = scopeEl.options || [];
+  for (let i = 0; i < opts.length; i += 1) {
+    if (opts[i].value === "id") opts[i].disabled = !hasId;
+    if (opts[i].value === "target") opts[i].disabled = !hasTarget;
+  }
+  scopeEl.value = "invalid";
+  dlg.showModal();
+  if ($("journalCleanCancel") && typeof $("journalCleanCancel").focus === "function") {
+    $("journalCleanCancel").focus();
+  }
+  return refreshJournalCleanPreview();
+}
+
+async function runJournalClean(opts = {}) {
+  const scope = String(opts.scope || "invalid").toLowerCase();
+  const dry = Boolean(opts.dry);
+  const req = journalCleanPayloadForScope(scope, opts);
+  if (scope === "id" && !req.id) {
+    log(t("jclean_need_id"));
+    return;
+  }
+  if (scope === "target" && !req.target) {
+    log(t("jclean_need_dir"));
+    return;
+  }
+  if (!opts.skipConfirm && !dry) {
+    const bodyKey = scope === "all"
+      ? "jclean_confirm_all"
+      : (scope === "target"
+        ? "jclean_confirm_target"
+        : (scope === "id" ? "jclean_confirm_id" : "jclean_confirm_body"));
+    const body = t(bodyKey, { id: req.id || "", dir: req.target || "" });
+    if (!await ask(body, { title: t("dlg_jclean_title"), danger: true, okText: t("jclean_confirm_ok") })) {
+      return;
+    }
+  }
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "maint";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
   setMaintDisabled(true);
   setProgressState({
     visible: true,
@@ -3251,12 +3582,18 @@ async function runJournalClean() {
     instant: true,
   });
   try {
-    const r = await call("/api/run", { action: "journal-clean" });
+    const payload = { action: "journal-clean", ...req };
+    if (dry) payload.dry = true;
+    const r = await call("/api/run", payload);
     state.jobId = r.id;
     pollJob();
   } catch (err) {
     const msg = t("job_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -3311,12 +3648,14 @@ async function runMaint(action, title, warning, extra) {
     : t(action === "game-update" && !(extra && extra.dry) ? "maint_ok_update" : "dlg_ok");
   if (!await ask(lines.join("\n"), { title, danger, okText })) return;
 
+  const prevJob = snapshotRunningJob();
   stopJobPoll();
   state.jobKind = "maint";
   state.jobLogCount = 0;
   state.pollErrors = 0;
   state.cancelling = false;
   state.lastJobSnap = null;
+  setBusy(true);
   setMaintDisabled(true);
   setProgressState({
     visible: true,
@@ -3344,6 +3683,10 @@ async function runMaint(action, title, warning, extra) {
   } catch (err) {
     const msg = t("job_start_fail", { error: err.message });
     log(msg);
+    if (restoreRunningJob(prevJob, msg)) return;
+    state.jobId = "";
+    state.jobKind = "";
+    setBusy(false);
     setProgressState({
       visible: true,
       status: "error",
@@ -3449,7 +3792,19 @@ $("btnRepairFull").addEventListener("click", () => runMaint(
   "repair", t("m_repair_full_title"), t("m_repair_full_warn"), { full: true }));
 $("btnRemovePreview").addEventListener("click", () => runMaint(
   "remove", t("m_remove_preview_title"), t("m_remove_preview_warn"), { dry: true }));
-$("btnJournalClean").addEventListener("click", runJournalClean);
+$("btnJournalClean").addEventListener("click", openJournalCleanDialog);
+if ($("journalCleanScope")) {
+  $("journalCleanScope").addEventListener("change", refreshJournalCleanPreview);
+}
+if ($("journalCleanConfirm")) {
+  $("journalCleanConfirm").addEventListener("click", () => {
+    const dlg = $("journalCleanDlg");
+    const scope = ($("journalCleanScope") && $("journalCleanScope").value) || "invalid";
+    const req = journalCleanPayloadForScope(scope);
+    if (dlg && typeof dlg.close === "function") dlg.close("ok");
+    runJournalClean({ ...req, skipConfirm: true });
+  });
+}
 $("btnAudit").addEventListener("click", runAudit);
 $("btnDedupePreview").addEventListener("click", () => runDedupe(true));
 $("btnDedupe").addEventListener("click", () => runDedupe(false));

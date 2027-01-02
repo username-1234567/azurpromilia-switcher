@@ -1132,7 +1132,8 @@ details.fold[open] > summary::before { content: "▾ "; }
   gap: 4px 12px;
 }
 .job-msg-item {
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: var(--muted);
 }
 .job-msg-item strong {
@@ -1390,6 +1391,37 @@ details.fold[open] > summary::before { content: "▾ "; }
   cursor: pointer;
 }
 
+.jclean-preview {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  font-size: 12.5px;
+}
+.jclean-preview-summary {
+  margin: 0;
+  color: var(--text);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.jclean-preview.is-error .jclean-preview-summary {
+  color: var(--fail);
+}
+.jclean-preview-list {
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  max-height: 140px;
+  overflow: auto;
+  display: grid;
+  gap: 3px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
 /* ───────── 提示气泡 ───────── */
 .toasts {
   position: fixed;
@@ -1583,6 +1615,16 @@ details.fold[open] > summary::before { content: "▾ "; }
   background: #f5f8fc;
   border-color: rgba(15, 23, 42, 0.065);
 }
+:root[data-theme="light"] .progress[data-status="done"] {
+  border-color: color-mix(in srgb, var(--ok) 35%, rgba(15, 23, 42, 0.08));
+}
+:root[data-theme="light"] .progress[data-status="warn"],
+:root[data-theme="light"] .progress[data-status="cancelled"] {
+  border-color: color-mix(in srgb, var(--warn) 42%, rgba(15, 23, 42, 0.08));
+}
+:root[data-theme="light"] .progress[data-status="error"] {
+  border-color: color-mix(in srgb, var(--fail) 38%, rgba(15, 23, 42, 0.08));
+}
 :root[data-theme="light"] details.fold {
   background: #f5f8fc;
   border-color: rgba(15, 23, 42, 0.065);
@@ -1648,7 +1690,8 @@ details.fold[open] > summary::before { content: "▾ "; }
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
-  .bar.is-indeterminate span {
+  .bar.is-indeterminate span,
+  .update-progress.is-indeterminate .update-progress-fill {
     width: 100% !important;
     transform: none !important;
     opacity: 0.55;
@@ -1658,10 +1701,12 @@ details.fold[open] > summary::before { content: "▾ "; }
 
 @media (forced-colors: active) {
   .bar,
-  .composition-bar {
+  .composition-bar,
+  .update-progress-track {
     border: 1px solid CanvasText;
   }
-  .bar span {
+  .bar span,
+  .update-progress-fill {
     background: Highlight;
     forced-color-adjust: none;
   }

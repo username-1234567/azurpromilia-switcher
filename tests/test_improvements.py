@@ -888,6 +888,382 @@ class ProgressAccuracyAndReportingTest(unittest.TestCase):
             self.assertFalse(res["env_ok"])
             self.assertEqual(res["plan_id"], "")
 
+    def test_manifests_job_starts_without_target_dir(self):
+        started: list[dict] = []
+
+        def _fake_run(job, payload):
+            started.append(dict(payload))
+            job.set_state(status="done", phase="完成", phase_key="done", result={"manifests": payload.get("keys")})
+
+        with mock.patch.object(jobs, "_run", side_effect=_fake_run):
+            info = jobs.start({"action": "manifests", "keys": ["cn", "global"]})
+        self.assertEqual(info["action"], "manifests")
+        self.assertEqual(info["kind"], "maint")
+        # 等待守护线程跑完 _fake_run
+        deadline = time.monotonic() + 2.0
+        while not started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["keys"], ["cn", "global"])
+
+    def test_job_log_offset_survives_400_line_rollover_and_stale_rate_resets(self):
+        job = jobs.Job(kind="maint", action="verify")
+        for i in range(410):
+            job.log(f"line-{i}")
+        snap = job.snapshot()
+        self.assertEqual(len(snap["logs"]), 400)
+        self.assertEqual(snap["log_total"], 410)
+        self.assertEqual(snap["log_offset"], 10)
+        self.assertEqual(snap["logs"][-1], "line-409")
+
+        job.speed_bps = 12_345_678.0
+        job.eta_sec = 42.0
+        job._rate_time = time.monotonic() - 10.0
+        stale_snap = job.snapshot()
+        self.assertEqual(stale_snap["speed_bps"], 0.0)
+        self.assertEqual(stale_snap["eta_sec"], 0.0)
+
+    def test_game_update_cancel_during_scan_does_not_raise_space_error(self):
+        from azp import game_update as gu
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "AzurPromilia_Game"
+            target.mkdir()
+            man = {
+                "version_code": "200",
+                "hash_kind": "md5",
+                "cdn_host": "https://cdn.invalid",
+                "files": {
+                    "huge.pak": {"size": 100 * (2**30), "md5": "0" * 32, "url": "huge.pak"},
+                },
+            }
+            cancel = threading.Event()
+            cancel.set()
+            res = gu.run(target, man, dry=False, cancel_event=cancel)
+            self.assertTrue(res.get("cancelled"))
+
+
+class JournalCleanTest(unittest.TestCase):
+    def _make_journal(self, jdir: Path, name: str, target: Path, backup_file: Path | None = None) -> Path:
+        jdir.mkdir(parents=True, exist_ok=True)
+        path = jdir / name
+        payload = {
+            "cmd": "gui",
+            "target": str(target.absolute()),
+            "time": time.time(),
+            "created": [{"path": str((target / "a.bin").absolute()), "size": 10}],
+            "backups": ([{"orig": str((target / "idx").absolute()), "saved": str(backup_file.resolve())}]
+                        if backup_file else []),
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_journal_clean_scopes_prune_backups_safely_and_keep_channel_backups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            jdir = out / "journal"
+            bdir = out / "backup"
+
+            # 渠道切换备份（构造两份旧 + 新）与外部文件，验证冗余去重、越界防护与全清逻辑
+            ch_bak_old = bdir / "channel" / "official" / "20260101-100000" / "app_config.dat"
+            ch_bak_new = bdir / "channel" / "official" / "20260102-100000" / "app_config.dat"
+            ch_bak_old.parent.mkdir(parents=True)
+            ch_bak_new.parent.mkdir(parents=True)
+            ch_bak_old.write_bytes(b"channel-cfg-old")
+            ch_bak_new.write_bytes(b"channel-cfg-new")
+            cn_source = out / "cn_sources" / "official" / "app_config.dat"
+            cn_source.parent.mkdir(parents=True)
+            cn_source.write_bytes(b"source-cfg")
+            outside_file = root / "important.txt"
+            outside_file.write_bytes(b"keep-me")
+
+            # 各账本关联备份 + 共享备份 + 无主孤立备份
+            bak_a1 = bdir / "20260101-100000" / "idx_a1"
+            bak_shared = bdir / "20260101-100001" / "idx_shared"
+            bak_b1 = bdir / "20260103-100000" / "idx_b1"
+            bak_inv = bdir / "20260104-100000" / "idx_inv"
+            bak_orphan = bdir / "20260106-100000" / "idx_orphan"
+            for p, content in [
+                (bak_a1, b"a1-backup"),
+                (bak_shared, b"shared-backup"),
+                (bak_b1, b"b1-backup"),
+                (bak_inv, b"inv-backup"),
+                (bak_orphan, b"orphan-backup"),
+            ]:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+
+            dir_a = root / "AzurPromilia_Game"
+            dir_b = root / "AzurPromilia_TC_game"
+            missing = root / "Deleted_Game"
+            dir_a.mkdir()
+            dir_b.mkdir()
+
+            j_a1 = self._make_journal(jdir, "20260101-100000-gui.json", dir_a, bak_a1)
+            # 给 j_a1 额外塞入共享备份、渠道备份与外部路径，验证共享保护与越界防护
+            d_a1 = journal.load(j_a1)
+            d_a1["backups"].extend([
+                {"orig": str((dir_a / "s").absolute()), "saved": str(bak_shared.resolve())},
+                {"orig": str((dir_a / "c").absolute()), "saved": str(ch_bak_new.resolve())},
+                {"orig": str((dir_a / "o").absolute()), "saved": str(outside_file.resolve())},
+            ])
+            j_a1.write_text(json.dumps(d_a1, ensure_ascii=False), encoding="utf-8")
+
+            j_a2 = self._make_journal(jdir, "20260102-100000-repair.json", dir_a, bak_shared)
+            j_b1 = self._make_journal(jdir, "20260103-100000-gui.json", dir_b, bak_b1)
+            j_inv = self._make_journal(jdir, "20260104-100000-gui.json", missing, bak_inv)
+            j_bad = jdir / "20260105-100000-broken.json"
+            j_bad.write_text("{not-json", encoding="utf-8")
+
+            # invalid 预览与清理：删失效账本、其备份、无主时间戳备份及多余旧渠道备份（保留最新 1 份）
+            prev_inv = journal.clean("invalid", journal_dir=jdir, backup_dir=bdir, dry=True)
+            self.assertEqual(prev_inv["matched"], 2)
+            self.assertEqual(prev_inv["backups_matched"], 2)
+            self.assertEqual(prev_inv["channel_backups_matched"], 1)
+            self.assertEqual(set(prev_inv["names"]), {j_inv.name, j_bad.name})
+            self.assertTrue(j_inv.exists() and bak_inv.exists() and bak_orphan.exists() and ch_bak_old.exists())
+
+            res_inv = journal.clean("invalid", journal_dir=jdir, backup_dir=bdir, dry=False)
+            self.assertEqual(res_inv["removed"], 2)
+            self.assertEqual(res_inv["backups_removed"], 2)
+            self.assertEqual(res_inv["channel_backups_removed"], 1)
+            self.assertFalse(j_inv.exists() or j_bad.exists())
+            self.assertFalse(bak_inv.exists() or bak_orphan.exists())
+            self.assertFalse(ch_bak_old.parent.exists())
+            self.assertTrue(ch_bak_new.exists())
+            self.assertTrue(j_a1.exists() and j_a2.exists() and j_b1.exists())
+            self.assertTrue(bak_a1.exists() and bak_shared.exists() and bak_b1.exists())
+            self.assertTrue(outside_file.exists())
+
+            # id 清理：删 j_a1 及独占 bak_a1；仍在 j_a2 中引用的 bak_shared、渠道备份与外部文件均保留
+            with self.assertRaises(ValueError):
+                journal.clean("id", ident="../escape.json", journal_dir=jdir, backup_dir=bdir, dry=False)
+            with self.assertRaises(ValueError):
+                journal.clean("id", ident="missing.json", journal_dir=jdir, backup_dir=bdir, dry=False)
+
+            res_id = journal.clean("id", ident=j_a1.name, journal_dir=jdir, backup_dir=bdir, dry=False)
+            self.assertEqual(res_id["removed"], 1)
+            self.assertEqual(res_id["backups_removed"], 1)
+            self.assertEqual(res_id["channel_backups_removed"], 0)
+            self.assertFalse(j_a1.exists() or bak_a1.exists() or bak_a1.parent.exists())
+            self.assertTrue(bak_shared.exists() and ch_bak_new.exists() and outside_file.exists())
+
+            # target 清理：删 j_a2 及现在无引用的 bak_shared，不动 dir_b、bak_b1 与渠道备份
+            res_tgt = journal.clean("target", target=dir_a, journal_dir=jdir, backup_dir=bdir, dry=False)
+            self.assertEqual(res_tgt["removed"], 1)
+            self.assertEqual(res_tgt["backups_removed"], 1)
+            self.assertEqual(res_tgt["channel_backups_removed"], 0)
+            self.assertFalse(j_a2.exists() or bak_shared.exists())
+            self.assertTrue(j_b1.exists() and bak_b1.exists() and ch_bak_new.exists())
+
+            # all 清理：清空剩余账本、覆盖备份与渠道切换备份，但仍保留 cn_sources/ 与外部文件
+            res_all = journal.clean("all", journal_dir=jdir, backup_dir=bdir, dry=False)
+            self.assertEqual(res_all["removed"], 1)
+            self.assertEqual(res_all["backups_removed"], 1)
+            self.assertEqual(res_all["channel_backups_removed"], 1)
+            self.assertEqual(journal.available(None, journal_dir=jdir), [])
+            self.assertFalse(bak_b1.exists() or ch_bak_new.exists())
+            self.assertTrue(cn_source.exists() and outside_file.exists())
+
+    def test_repeated_channel_switches_dedup_backups_and_prune_channel_journals(self):
+        from azp.ui import channels_swap
+
+        def make_cn(root: Path, cfg: bytes, has_bl: bool, sdk_tag: bytes) -> None:
+            (root / "mj_sdk" / "res").mkdir(parents=True, exist_ok=True)
+            (root / "mj_sdk" / "res" / "app_config.dat").write_bytes(cfg)
+            sdk = root / "AzurPromilia_Data" / "Plugins" / "mj_sdk"
+            (sdk / "CefView").mkdir(parents=True, exist_ok=True)
+            (sdk / "CefView" / "libcef.dll").write_bytes(b"SAME-CEF")
+            (sdk / "union_pcsdk.dll").write_bytes(sdk_tag)
+            if has_bl:
+                (sdk / "BLPlatform64").mkdir(exist_ok=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            src_dir = out / "cn_sources"
+            game = root / "AzurPromilia_Game"
+            bili_src = root / "Bili_Orig"
+            make_cn(game, b"OFFICIAL-V1", False, b"OFF-V1")
+            make_cn(bili_src, b"BILI-V1", True, b"BILI-V1")
+            channels_swap.extract(game, "official", source_dir=src_dir)
+            channels_swap.extract(bili_src, "bilibili", source_dir=src_dir)
+
+            with mock.patch("azp.preflight.running_games", return_value=[]):
+                # 连续反复切换 4 次（官 -> B -> 官 -> B -> 官）
+                pairs = [
+                    ("official", "bilibili"),
+                    ("bilibili", "official"),
+                    ("official", "bilibili"),
+                    ("bilibili", "official"),
+                ]
+                snaps = []
+                for frm, to in pairs:
+                    job = jobs.Job(kind="maint", action="channel-switch")
+                    jobs._run(job, {
+                        "action": "channel-switch",
+                        "target": str(game),
+                        "from": frm,
+                        "to": to,
+                        "out": str(out),
+                    })
+                    snap = job.snapshot()
+                    self.assertEqual(snap["status"], "done", snap["error"])
+                    snaps.append(snap)
+
+            # 第 3、4 次应直接复用已有备份；每渠道仅 1 份渠道备份；channel 账本与覆盖备份仅留最新 1 笔
+            self.assertFalse(snaps[0]["result"]["channel_switch"]["reused_backup"])
+            self.assertFalse(snaps[1]["result"]["channel_switch"]["reused_backup"])
+            self.assertTrue(snaps[2]["result"]["channel_switch"]["reused_backup"])
+            self.assertTrue(snaps[3]["result"]["channel_switch"]["reused_backup"])
+            self.assertEqual(len(channels_swap.list_backups("official", out / "backup" / "channel")), 1)
+            self.assertEqual(len(channels_swap.list_backups("bilibili", out / "backup" / "channel")), 1)
+            self.assertEqual(len(journal.available(game, journal_dir=out / "journal")), 1)
+
+            # 版本更新导致官服 SDK 变化后，再切走会新建备份并自动淘汰旧备份，仍只保留 1 份
+            (game / "AzurPromilia_Data" / "Plugins" / "mj_sdk" / "union_pcsdk.dll").write_bytes(b"OFF-V2")
+            with mock.patch("azp.preflight.running_games", return_value=[]):
+                job5 = jobs.Job(kind="maint", action="channel-switch")
+                jobs._run(job5, {
+                    "action": "channel-switch",
+                    "target": str(game),
+                    "from": "official",
+                    "to": "bilibili",
+                    "out": str(out),
+                })
+                snap5 = job5.snapshot()
+                self.assertEqual(snap5["status"], "done", snap5["error"])
+            self.assertFalse(snap5["result"]["channel_switch"]["reused_backup"])
+            off_baks = channels_swap.list_backups("official", out / "backup" / "channel")
+            self.assertEqual(len(off_baks), 1)
+            self.assertEqual((off_baks[0] / "Plugins_mj_sdk" / "union_pcsdk.dll").read_bytes(), b"OFF-V2")
+
+    def test_entry_save_same_second_collision_stays_in_custom_journal_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_jdir = root / "default_journal"
+            custom_jdir = root / "custom_journal"
+            game = root / "game"
+            game.mkdir()
+            with mock.patch.object(journal, "JOURNAL_DIR", default_jdir), \
+                 mock.patch.object(journal.time, "strftime", return_value="20260101-120000"):
+                e1 = journal.Entry("gui", game, journal_dir=custom_jdir)
+                e1.add_created(game / "a.bin", 1)
+                p1 = e1.save()
+                e2 = journal.Entry("gui", game, journal_dir=custom_jdir)
+                e2.add_created(game / "b.bin", 2)
+                p2 = e2.save()
+            self.assertEqual(p1.parent, custom_jdir)
+            self.assertEqual(p2.parent, custom_jdir)
+            self.assertNotEqual(p1.name, p2.name)
+            self.assertFalse(default_jdir.exists())
+
+    def test_cli_journal_clean_dry_run_guard_and_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            jdir = out / "journal"
+            dir_a = root / "AzurPromilia_Game"
+            dir_b = root / "AzurPromilia_TC_game"
+            dir_a.mkdir()
+            dir_b.mkdir()
+
+            j_a = self._make_journal(jdir, "20260101-100000-gui.json", dir_a)
+            j_b = self._make_journal(jdir, "20260102-100000-gui.json", dir_b)
+            j_inv = self._make_journal(jdir, "20260103-100000-gui.json", root / "Gone")
+
+            # 非交互终端不传 --yes 拒绝删除
+            fake_stdin = mock.Mock()
+            fake_stdin.isatty.return_value = False
+            with mock.patch.object(cli.sys, "stdin", fake_stdin), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["journal-clean", "--out", str(out)])
+            self.assertEqual(code, 1)
+            self.assertTrue(j_inv.exists())
+
+            # --dry-run 不删除
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["journal-clean", "--out", str(out), "--dry-run"])
+            self.assertEqual(code, 0)
+            self.assertTrue(j_inv.exists())
+
+            # 默认清理失效账本 + --yes
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["journal-clean", "--out", str(out), "--yes"])
+            self.assertEqual(code, 0)
+            self.assertFalse(j_inv.exists())
+            self.assertTrue(j_a.exists() and j_b.exists())
+
+            # 按 --target 清理
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["journal-clean", "--target", str(dir_a), "--out", str(out), "--yes"])
+            self.assertEqual(code, 0)
+            self.assertFalse(j_a.exists())
+            self.assertTrue(j_b.exists())
+
+            # 按 --all 清理
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["journal-clean", "--all", "--out", str(out), "--yes"])
+            self.assertEqual(code, 0)
+            self.assertFalse(j_b.exists())
+
+    def test_gui_journal_clean_preview_and_job_respect_custom_out_and_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "custom_out"
+            default_jdir = root / "default_journal"
+            jdir = out / "journal"
+            dir_a = root / "AzurPromilia_Game"
+            dir_b = root / "AzurPromilia_TC_game"
+            dir_a.mkdir()
+            dir_b.mkdir()
+
+            j_a = self._make_journal(jdir, "20260101-100000-gui.json", dir_a)
+            j_b = self._make_journal(jdir, "20260102-100000-gui.json", dir_b)
+
+            with mock.patch.object(journal, "JOURNAL_DIR", default_jdir):
+                prev = backend.journal_clean_preview({
+                    "scope": "target",
+                    "target": str(dir_a),
+                    "out": str(out),
+                })
+                self.assertEqual(prev["matched"], 1)
+                self.assertEqual(prev["names"], [j_a.name])
+                self.assertTrue(j_a.exists())
+
+                with self.assertRaises(ValueError):
+                    jobs.start({"action": "journal-clean", "scope": "id"})
+                with self.assertRaises(ValueError):
+                    jobs.start({"action": "journal-clean", "scope": "target"})
+                with self.assertRaises(ValueError):
+                    jobs.start({"action": "journal-clean", "scope": "bogus"})
+
+                job = jobs.Job(kind="maint", action="journal-clean")
+                jobs._run(job, {
+                    "action": "journal-clean",
+                    "scope": "id",
+                    "id": j_a.name,
+                    "out": str(out),
+                })
+                snap = job.snapshot()
+                self.assertEqual(snap["status"], "done", snap["error"])
+                self.assertEqual(snap["result"]["journal_clean"]["scope"], "id")
+                self.assertEqual(snap["result"]["journal_clean"]["removed"], 1)
+                self.assertFalse(j_a.exists())
+                self.assertTrue(j_b.exists())
+
+                job_all = jobs.Job(kind="maint", action="journal-clean")
+                jobs._run(job_all, {
+                    "action": "journal-clean",
+                    "scope": "all",
+                    "out": str(out),
+                })
+                snap_all = job_all.snapshot()
+                self.assertEqual(snap_all["status"], "done", snap_all["error"])
+                self.assertEqual(snap_all["result"]["journal_clean"]["removed"], 1)
+                self.assertFalse(j_b.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,17 @@ def fmt_gib(n: int | float) -> str:
     return f"{n / 2**30:.2f} GiB"
 
 
+def _fmt_bytes(n: int) -> str:
+    size = max(0, int(n))
+    if size >= 2**30:
+        return f"{size / 2**30:.2f} GiB"
+    if size >= 2**20:
+        return f"{size / 2**20:.2f} MiB"
+    if size >= 2**10:
+        return f"{size / 2**10:.1f} KiB"
+    return f"{size} B"
+
+
 def _load_prefs(out: Path) -> dict:
     try:
         data = json.loads((out / PREFS_NAME).read_text("utf-8"))
@@ -589,6 +600,96 @@ def cmd_rollback(args) -> int:
         return 2
     path.unlink(missing_ok=True)
     print("账本已作废，同一笔不能再回退。")
+    return 0
+
+
+def cmd_journal_clean(args) -> int:
+    """清理写入账本及不再被引用的覆盖备份（不动客户端文件与渠道切换备份）。"""
+    out_arg = getattr(args, "out", None)
+    jdir = (Path(out_arg) / "journal") if out_arg else None
+    bdir = (Path(out_arg) / "backup") if out_arg else None
+    target = Path(args.target) if args.target else None
+
+    if args.id:
+        scope = "id"
+        scope_desc = f"指定账本（{args.id}）及关联覆盖备份"
+    elif args.target:
+        scope = "target"
+        scope_desc = f"目标目录的全部账本及关联覆盖备份（{target}）"
+    elif args.all:
+        scope = "all"
+        scope_desc = "全部历史账本、覆盖备份及渠道切换备份"
+    else:
+        scope = "invalid"
+        scope_desc = "失效账本、无主覆盖备份及多余旧渠道备份（每渠道保留最新 1 份）"
+
+    preview = journal.clean(
+        scope,
+        target=target,
+        ident=args.id,
+        journal_dir=jdir,
+        backup_dir=bdir,
+        dry=True,
+    )
+    print(f"清理范围：{scope_desc}")
+    matched = preview["matched"]
+    b_matched = preview["backups_matched"]
+    ch_matched = preview["channel_backups_matched"]
+    if matched == 0 and b_matched == 0 and ch_matched == 0:
+        print("没有符合条件的账本或关联备份需要清理。")
+        if scope == "invalid":
+            print("如需清理有效历史账本，可使用 --id、--target 或 --all。")
+        return 0
+
+    parts: list[str] = []
+    if matched:
+        parts.append(f"{matched} 条账本")
+    if b_matched:
+        parts.append(f"{b_matched} 个覆盖备份")
+    if ch_matched:
+        parts.append(f"{ch_matched} 份渠道备份")
+    summary_items = "、".join(parts)
+    print(f"匹配到 {summary_items}（共约 {_fmt_bytes(preview['bytes'])}）：")
+    for name in preview["names"][:15]:
+        print(f"  {name}")
+    if matched > 15:
+        print(f"  … 其余 {matched - 15} 条账本")
+    print("将一并删除对应备份，不改动客户端文件与渠道源（cn_sources/）；删除后无法再按这些账本回滚。")
+
+    if args.dry_run:
+        print(f"试运行：将删除 {summary_items}，未做任何改动。")
+        return 0
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("当前不是交互终端，确认无误请加 --yes 再执行。")
+            return 1
+        if not _ask_yes(f"确认删除这 {summary_items}", default=False):
+            print("已取消。")
+            return 1
+
+    res = journal.clean(
+        scope,
+        target=target,
+        ident=args.id,
+        journal_dir=jdir,
+        backup_dir=bdir,
+        dry=False,
+    )
+    for err in res["errors"]:
+        print(f"  ! {err}")
+    done_parts: list[str] = []
+    if res["removed"] or (res["backups_removed"] == 0 and res["channel_backups_removed"] == 0):
+        done_parts.append(f"{res['removed']} 条账本")
+    if res["backups_removed"]:
+        done_parts.append(f"{res['backups_removed']} 个覆盖备份")
+    if res["channel_backups_removed"]:
+        done_parts.append(f"{res['channel_backups_removed']} 份渠道备份")
+    done_text = "、".join(done_parts)
+    if res["failed"]:
+        print(f"已删除 {done_text}，失败 {res['failed']} 项。")
+        return 2
+    print(f"已删除 {done_text}（释放约 {_fmt_bytes(res['bytes'])}）。")
     return 0
 
 
@@ -1301,6 +1402,17 @@ def build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--dry-run", action="store_true", help="只算不删")
     rb.add_argument("--yes", action="store_true", help="跳过确认")
     rb.set_defaults(func=cmd_rollback)
+
+    jc = sub.add_parser("journal-clean", help="清理写入账本及关联备份（不动客户端与渠道源）")
+    jc_scope = jc.add_mutually_exclusive_group()
+    jc_scope.add_argument("--invalid", action="store_true", help="清理失效账本、无主覆盖备份及多余旧渠道备份（默认）")
+    jc_scope.add_argument("--id", help="删除指定文件名的单条账本及其独占覆盖备份")
+    jc_scope.add_argument("--target", help="清空指定目标目录的全部账本及关联覆盖备份")
+    jc_scope.add_argument("--all", action="store_true", help="清空全部历史账本、覆盖备份及渠道切换备份（不动 cn_sources/）")
+    jc.add_argument("--out", default=None, help="自定义数据目录（默认使用 AZP_DATA_DIR 或系统数据目录）")
+    jc.add_argument("--dry-run", action="store_true", help="只预览将被删除的账本与备份，不实际删除")
+    jc.add_argument("--yes", action="store_true", help="跳过确认")
+    jc.set_defaults(func=cmd_journal_clean)
 
     default_out = str(paths.default_data_dir())
     q = sub.add_parser("quickstart", help="交互式向导：一条命令走完全流程")

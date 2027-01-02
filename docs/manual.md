@@ -115,7 +115,7 @@ GUI 执行使用已确认的一次性计划快照；修改源区、目标区或�
 - 重抓清单。
 - 预览或执行最近/指定账本的回滚。
 - 预览删除，或将客户端目录移入回收站。
-- 清理目标目录已经不存在的失效账本。
+- 清理账本（支持预览并按失效账本与冗余备份、选中单条、当前目录全部或全部历史账本一并清理对应备份，不动客户端文件与渠道源 `cn_sources/`）。
 - 提取国服渠道源并切换官服/B 服。
 - 局域网快传：把当前维护目录设为只读局域网分享源（6 位随机口令保护，仅暴露启动器清单内文件与索引），另一台同内网电脑填入地址与口令即可直连接收，接收端会自动复用本机同盘已有区服的硬链接并仅拉取差异文件。
 
@@ -271,6 +271,7 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
 | `update-game` | 原地更新到最新启动器版本并与同卷其他区共享硬链接 | `--region`、`--target`、`--share`、`--no-share`、`--no-clean`、`--out`、`--dry-run` |
 | `repair` | 只修复损坏或缺失文件 | `--target`、`--manifest`、`--base`、`--full`、`--out`、`--dry-run` |
 | `rollback` | 按账本撤销写入 | `--target`、`--id`、`--out`、`--dry-run`、`--yes` |
+| `journal-clean` | 清理写入账本及关联备份（不动客户端与 `cn_sources/`） | `--invalid`、`--id`、`--target`、`--all`、`--out`、`--dry-run`、`--yes` |
 | `remove` | 删除或移入回收站 | `--target`、`--base`、`--dry-run`、`--trash`、`--yes` |
 | `export` | 增量或完整导出 | `--plan` 或 `--full`、`--source`、`--dest`、`--hardlink` |
 | `import` | 从共享目录导入所需文件 | `--plan`、`--source`、`--target`、`--dry-run` |
@@ -360,6 +361,13 @@ Manjuu 系客户端需要 `--index-csv`，写入 `_index/version`、版本索引
     python -m azp rollback --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --yes
 
 可用 `--id` 指定账本。回滚只处理本工具记录的写入；已经被外部程序再次修改的文件会保留。部分文件无法处理时账本会被保留，以便继续处理。
+
+清理不再需要的历史账本及关联备份（默认清理失效账本、无主覆盖备份及多余旧渠道备份并每渠道保留最新 1 份；`--all` 会一并清空渠道切换备份，绝不动客户端文件与渠道源 `cn_sources/`；建议先 `--dry-run` 预览）：
+
+    python -m azp journal-clean --dry-run
+    python -m azp journal-clean --target "C:/AzurPromiliaGlobal/AzurPromilia_TC_game" --dry-run
+    python -m azp journal-clean --id "20261201-120000-gui.json" --yes
+    python -m azp journal-clean --all --dry-run
 
 ### 13.2 删除预览与回收站
 

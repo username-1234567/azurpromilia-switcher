@@ -370,15 +370,52 @@ def replace_file(tmp: Path, path: Path) -> None:
             os.replace(tmp, path)
 
 
-def _atomic_detach_file(path: Path) -> bool:
-    """把单个硬链接文件原地原子复制为独立副本；若已独立则返回 False。"""
+def _copy_file_cancellable(
+    src: Path,
+    dst: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_chunk=None,
+) -> bool:
+    """分块复制文件并在大文件复制期间响应取消与字节进度；返回 False 表示已取消。"""
+    chunk_size = 1 << 20
+    with src.open("rb") as fin, dst.open("wb") as fout:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            buf = fin.read(chunk_size)
+            if not buf:
+                break
+            fout.write(buf)
+            if on_chunk is not None:
+                on_chunk(len(buf))
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+    return True
+
+
+def _atomic_detach_file(
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_chunk=None,
+) -> bool:
+    """把单个硬链接文件原地原子复制为独立副本；若已独立或已取消则返回 False。"""
     st = path.stat()
     if st.st_nlink <= 1:
         return False
     orig_mode = stat.S_IMODE(st.st_mode)
     tmp = path.with_name(f".{path.name}.azpdetach.{uuid.uuid4().hex[:8]}")
     try:
-        shutil.copy2(path, tmp)
+        if on_chunk is not None or (cancel_event is not None and st.st_size >= (4 << 20)):
+            ok = _copy_file_cancellable(path, tmp, cancel_event=cancel_event, on_chunk=on_chunk)
+            if not ok:
+                _safe_unlink_temp(tmp)
+                return False
+        else:
+            shutil.copy2(path, tmp)
         try:
             os.replace(tmp, path)
         except PermissionError:
@@ -500,24 +537,52 @@ def detach(
     done_files = 0
     done_bytes = 0
     total_files = len(linked_entries)
+    last_emit = 0.0
+
+    def _emit_detach(cur_files: int, cur_bytes: int, force: bool = False) -> None:
+        nonlocal last_emit
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit) < 0.2:
+            return
+        last_emit = now
+        try:
+            on_progress(cur_files, total_files, min(cur_bytes, need_bytes), need_bytes)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if total_files:
+        _emit_detach(0, 0, force=True)
+
     for idx, (fp, sz) in enumerate(linked_entries, 1):
         if cancel_event is not None and cancel_event.is_set():
             res.cancelled = True
             break
+        copied_here = 0
+
+        def _on_detach_chunk(delta: int) -> None:
+            nonlocal copied_here
+            copied_here += delta
+            _emit_detach(done_files, done_bytes + copied_here, force=False)
+
         try:
-            if _atomic_detach_file(fp):
+            if _atomic_detach_file(
+                fp,
+                cancel_event=cancel_event,
+                on_chunk=_on_detach_chunk if (on_progress is not None and sz >= (4 << 20)) else None,
+            ):
                 res.detached_files += 1
                 res.detached_bytes += sz
+            elif cancel_event is not None and cancel_event.is_set():
+                res.cancelled = True
+                break
         except OSError as exc:
             rel = fp.relative_to(root).as_posix()
             res.failed.append((rel, str(exc)))
         done_files += 1
         done_bytes += sz
-        if on_progress is not None and (idx % 20 == 0 or idx == total_files):
-            try:
-                on_progress(done_files, total_files, done_bytes, need_bytes)
-            except Exception:  # noqa: BLE001
-                pass
+        _emit_detach(done_files, done_bytes, force=(idx == total_files))
 
     print(
         f"解除完成：已独立化 {res.detached_files:,} 个文件"
@@ -942,6 +1007,14 @@ def dedupe(
             res.skipped_dirs.append((str(root), reason))
             continue
         vol_groups.setdefault(dev, []).append(idx)
+        _notify(
+            "读取启动器清单",
+            idx + 1,
+            len(clean_roots),
+            0,
+            0,
+            f"读取启动器清单 {idx + 1}/{len(clean_roots)}",
+        )
 
     eligible_groups: list[list[int]] = []
     for _dev, group in vol_groups.items():
@@ -972,6 +1045,7 @@ def dedupe(
     _notify("扫描清单文件", 0, res.eligible_dirs, 0, 0, "正在比对各区启动器清单文件…")
     candidate_buckets: list[list[_DedupeFileEntry]] = []
     hash_needed: list[_DedupeFileEntry] = []
+    scanned_eligible = 0
 
     for group in eligible_groups:
         if cancel_event is not None and cancel_event.is_set():
@@ -979,6 +1053,9 @@ def dedupe(
             return res
         buckets: dict[tuple[str, int], list[_DedupeFileEntry]] = {}
         for dir_idx in group:
+            if cancel_event is not None and cancel_event.is_set():
+                res.cancelled = True
+                return res
             root = clean_roots[dir_idx]
             seen_canon: set[str] = set()
             for rel, expected_size in dir_manifests[dir_idx].items():
@@ -1004,6 +1081,15 @@ def dedupe(
                 buckets.setdefault(key, []).append(
                     _DedupeFileEntry(dir_idx=dir_idx, root=root, rel=rel, path=fp, st=st)
                 )
+            scanned_eligible += 1
+            _notify(
+                "扫描清单文件",
+                scanned_eligible,
+                res.eligible_dirs,
+                0,
+                0,
+                f"已扫描 {scanned_eligible}/{res.eligible_dirs}",
+            )
 
         for entries in buckets.values():
             if len({e.dir_idx for e in entries}) < 2:

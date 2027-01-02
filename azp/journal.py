@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -78,7 +79,7 @@ class Entry:
                 n = 1
                 while path.exists():
                     # 同一秒里跑两笔要能分开，否则后一笔的第一次保存会把前一笔的账本覆盖掉
-                    path = JOURNAL_DIR / f"{stamp}-{self.cmd}.{n}.json"
+                    path = jroot / f"{stamp}-{self.cmd}.{n}.json"
                     n += 1
                 self._path = path
             payload = {
@@ -113,9 +114,9 @@ def available(target: Path | None = None, journal_dir: Path | None = None) -> li
             continue
         try:
             # 账本里写的是 absolute()，这里也要按同一基准比，否则相对路径永远对不上
-            same = (Path(data["target"]).resolve()
-                    == target.absolute().resolve())
-        except (KeyError, OSError):
+            same = (os.path.normcase(str(Path(data["target"]).resolve()))
+                    == os.path.normcase(str(target.absolute().resolve())))
+        except (KeyError, OSError, TypeError, ValueError):
             same = False
         if same:
             keep.append(path)
@@ -226,3 +227,385 @@ def rollback(path: Path, dry: bool = False) -> tuple[int, int, int, list[str]]:
                 cur = cur.parent
 
     return removed, restored, skipped, notes
+
+
+CLEAN_SCOPES = ("invalid", "id", "target", "all")
+_BACKUP_STAMP_RE = re.compile(r"^\d{8}-\d{6}$")
+_CHANNEL_SERVERS = ("official", "bilibili")
+
+
+def _norm_path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
+def _journal_backup_paths(path: Path) -> list[Path]:
+    """读取一条账本里记录的所有覆盖备份路径。"""
+    try:
+        data = load(path)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    backups = data.get("backups")
+    if not isinstance(backups, list):
+        return []
+    result: list[Path] = []
+    for item in backups:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("saved")
+        if isinstance(raw, str) and raw.strip():
+            result.append(Path(raw))
+    return result
+
+
+def _safe_backup_file(path: Path, backup_root: Path, channel_root: Path) -> Path | None:
+    """仅允许清理位于 backup_root 内且不在 backup/channel/ 下的常规备份文件。"""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if backup_root not in resolved.parents:
+        return None
+    if resolved == channel_root or channel_root in resolved.parents:
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def is_invalid(path: Path) -> bool:
+    """判断一条账本是否已失效（JSON 损坏、缺目标目录或目标目录已不存在）。"""
+    try:
+        data = load(path)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    raw_target = data.get("target")
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return True
+    try:
+        return not Path(raw_target).exists()
+    except OSError:
+        return True
+
+
+def _stale_channel_backup_dirs(channel_root: Path, keep: int) -> list[Path]:
+    """列出 backup/channel/<server>/ 下超出保留数量 keep 的历史渠道备份目录。"""
+    if not channel_root.is_dir():
+        return []
+    keep_n = max(0, int(keep))
+    stale: list[Path] = []
+    for srv in _CHANNEL_SERVERS:
+        sroot = channel_root / srv
+        if not sroot.is_dir():
+            continue
+        try:
+            dirs = sorted((p for p in sroot.iterdir() if p.is_dir()), key=lambda p: p.name)
+        except OSError:
+            continue
+        if keep_n == 0:
+            stale.extend(dirs)
+        elif len(dirs) > keep_n:
+            stale.extend(dirs[:-keep_n])
+    return stale
+
+
+def _dir_total_bytes(root: Path) -> int:
+    total = 0
+    try:
+        for sub in root.rglob("*"):
+            if sub.is_file():
+                try:
+                    total += sub.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def prune_cmd(
+    cmd: str,
+    target: Path,
+    *,
+    keep: int = 1,
+    journal_dir: Path | None = None,
+    backup_dir: Path | None = None,
+) -> dict:
+    """收敛同一目标目录、同一 cmd 的旧账本及无引用覆盖备份（默认仅保留最新 keep 条）。"""
+    root = JOURNAL_DIR if journal_dir is None else journal_dir
+    if backup_dir is not None:
+        broot = backup_dir
+    elif journal_dir is not None:
+        broot = journal_dir.parent / "backup"
+    else:
+        broot = BACKUP_DIR
+
+    keep_n = max(0, int(keep))
+    same_target = available(target, journal_dir=root)
+    cmd_entries: list[Path] = []
+    for path in same_target:
+        try:
+            data = load(path)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and str(data.get("cmd") or "") == cmd:
+            cmd_entries.append(path)
+
+    stale = cmd_entries if keep_n == 0 else (cmd_entries[:-keep_n] if len(cmd_entries) > keep_n else [])
+    removed = 0
+    backups_removed = 0
+    for path in stale:
+        try:
+            res = clean("id", ident=path.name, journal_dir=root, backup_dir=broot, dry=False)
+            removed += res["removed"]
+            backups_removed += res["backups_removed"]
+        except ValueError:
+            continue
+    return {"removed": removed, "backups_removed": backups_removed}
+
+
+def clean(
+    scope: str = "invalid",
+    *,
+    target: Path | None = None,
+    ident: str | None = None,
+    journal_dir: Path | None = None,
+    backup_dir: Path | None = None,
+    dry: bool = False,
+) -> dict:
+    """按范围预览或清理写入账本及其不再被引用的覆盖备份。
+
+    仅删除 journal/*.json 与 backup/ 下对应的覆盖备份（不动客户端文件，也不动
+    backup/channel/ 渠道切换备份）。
+
+    scope 取值：
+    - invalid：目标目录已不存在或内容损坏的失效账本（含无主覆盖备份）
+    - id：指定文件名的单条账本及其独占覆盖备份
+    - target：指定目标目录的全部账本及其独占覆盖备份
+    - all：数据目录中的全部账本及所有非渠道覆盖备份
+    """
+    mode = str(scope or "invalid").strip().lower()
+    if mode not in CLEAN_SCOPES:
+        raise ValueError(f"不支持的账本清理范围：{scope}")
+
+    root = JOURNAL_DIR if journal_dir is None else journal_dir
+    if backup_dir is not None:
+        broot = backup_dir
+    elif journal_dir is not None:
+        broot = journal_dir.parent / "backup"
+    else:
+        broot = BACKUP_DIR
+
+    all_journals = available(None, journal_dir=root)
+    matched: list[Path] = []
+
+    if mode == "invalid":
+        matched = [p for p in all_journals if is_invalid(p)]
+    elif mode == "id":
+        name = str(ident or "").strip()
+        if not name:
+            raise ValueError("请先指定要清理的账本文件名")
+        found = find(None, name, journal_dir=root)
+        if found is None or found.suffix.lower() != ".json" or not found.is_file():
+            raise ValueError(f"找不到指定账本：{name}")
+        matched = [found]
+    elif mode == "target":
+        if target is None or not str(target).strip():
+            raise ValueError("请先指定要清理账本的目标目录")
+        matched = available(target, journal_dir=root)
+    elif mode == "all":
+        matched = list(all_journals)
+
+    matched_keys = {_norm_path_key(p) for p in matched}
+    matched_backup_map: dict[str, list[Path]] = {
+        _norm_path_key(p): _journal_backup_paths(p) for p in matched
+    }
+
+    retained_backup_keys: set[str] = set()
+    for p in all_journals:
+        if _norm_path_key(p) in matched_keys:
+            continue
+        for bp in _journal_backup_paths(p):
+            try:
+                retained_backup_keys.add(_norm_path_key(bp))
+            except OSError:
+                continue
+
+    journal_bytes = 0
+    names: list[str] = []
+    errors: list[str] = []
+    removed = 0
+    deleted_journals: list[Path] = []
+
+    for path in matched:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if dry:
+            journal_bytes += size
+            names.append(path.name)
+            removed += 1
+            deleted_journals.append(path)
+            continue
+        try:
+            path.unlink()
+            journal_bytes += size
+            names.append(path.name)
+            removed += 1
+            deleted_journals.append(path)
+        except FileNotFoundError:
+            deleted_journals.append(path)
+            continue
+        except OSError as exc:
+            errors.append(f"删不掉 {path.name}：{exc}")
+            # 账本未能删掉时保留它引用的备份，避免破坏可回滚性
+            for bp in matched_backup_map.get(_norm_path_key(path), ()):
+                try:
+                    retained_backup_keys.add(_norm_path_key(bp))
+                except OSError:
+                    continue
+
+    backup_candidates: dict[str, Path] = {}
+    broot_resolved: Path | None = None
+    channel_resolved: Path | None = None
+    if broot.exists():
+        try:
+            broot_resolved = broot.resolve()
+            channel_resolved = (broot / "channel").resolve()
+        except OSError:
+            broot_resolved = None
+
+    if broot_resolved is not None and channel_resolved is not None:
+        for jp in deleted_journals:
+            for bp in matched_backup_map.get(_norm_path_key(jp), ()):
+                safe = _safe_backup_file(bp, broot_resolved, channel_resolved)
+                if safe is None:
+                    continue
+                bkey = _norm_path_key(safe)
+                if bkey not in retained_backup_keys:
+                    backup_candidates[bkey] = safe
+
+        if mode in ("invalid", "all"):
+            try:
+                children = sorted(broot.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if not child.is_dir() or not _BACKUP_STAMP_RE.match(child.name):
+                    continue
+                try:
+                    subfiles = list(child.rglob("*"))
+                except OSError:
+                    continue
+                for sub in subfiles:
+                    safe = _safe_backup_file(sub, broot_resolved, channel_resolved)
+                    if safe is None:
+                        continue
+                    bkey = _norm_path_key(safe)
+                    if bkey not in retained_backup_keys:
+                        backup_candidates[bkey] = safe
+
+    backup_bytes = 0
+    backups_removed = 0
+    backup_parents: set[Path] = set()
+    for bp in sorted(backup_candidates.values()):
+        try:
+            size = bp.stat().st_size
+        except OSError:
+            size = 0
+        if dry:
+            backup_bytes += size
+            backups_removed += 1
+            continue
+        try:
+            bp.unlink()
+            backup_bytes += size
+            backups_removed += 1
+            backup_parents.add(bp.parent)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"删不掉备份 {bp.name}：{exc}")
+
+    if not dry and broot_resolved is not None and channel_resolved is not None:
+        for parent in sorted(backup_parents, key=lambda p: len(p.parts), reverse=True):
+            cur = parent
+            while cur != broot_resolved and broot_resolved in cur.parents:
+                if cur == channel_resolved or channel_resolved in cur.parents:
+                    break
+                try:
+                    cur.rmdir()
+                except OSError:
+                    break
+                cur = cur.parent
+        if mode in ("invalid", "all"):
+            try:
+                children = list(broot.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if child.is_dir() and _BACKUP_STAMP_RE.match(child.name):
+                    try:
+                        child.rmdir()
+                    except OSError:
+                        pass
+
+    channel_backups_matched = 0
+    channel_backups_removed = 0
+    channel_backup_bytes = 0
+    if channel_resolved is not None and mode in ("invalid", "all"):
+        # invalid 仅清多余旧渠道备份（每渠道保留最新 1 份）；all 清空全部渠道切换备份（不动 cn_sources/）
+        keep_channel = 1 if mode == "invalid" else 0
+        stale_ch_dirs = _stale_channel_backup_dirs(channel_resolved, keep=keep_channel)
+        channel_backups_matched = len(stale_ch_dirs)
+        for ch_dir in stale_ch_dirs:
+            size = _dir_total_bytes(ch_dir)
+            if dry:
+                channel_backup_bytes += size
+                channel_backups_removed += 1
+                continue
+            try:
+                shutil.rmtree(ch_dir)
+                channel_backup_bytes += size
+                channel_backups_removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(f"删不掉渠道备份 {ch_dir.parent.name}/{ch_dir.name}：{exc}")
+        if not dry:
+            for srv in _CHANNEL_SERVERS:
+                sroot = channel_resolved / srv
+                if sroot.is_dir():
+                    try:
+                        sroot.rmdir()
+                    except OSError:
+                        pass
+            if channel_resolved.is_dir():
+                try:
+                    channel_resolved.rmdir()
+                except OSError:
+                    pass
+
+    return {
+        "scope": mode,
+        "dry": dry,
+        "matched": len(matched),
+        "removed": removed,
+        "backups_matched": len(backup_candidates),
+        "backups_removed": backups_removed,
+        "channel_backups_matched": channel_backups_matched,
+        "channel_backups_removed": channel_backups_removed,
+        "failed": len(errors),
+        "journal_bytes": journal_bytes,
+        "backup_bytes": backup_bytes + channel_backup_bytes,
+        "bytes": journal_bytes + backup_bytes + channel_backup_bytes,
+        "names": names,
+        "errors": errors,
+    }

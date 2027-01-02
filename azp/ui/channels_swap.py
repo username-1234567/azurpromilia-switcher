@@ -28,6 +28,7 @@ SERVER_TO_REGION = {"official": "cn", "bilibili": "bili"}
 REGION_TO_SERVER = {"cn": "official", "bili": "bilibili"}
 SOURCE_DIR = paths.default_data_dir() / "cn_sources"
 BACKUP_DIR = paths.default_data_dir() / "backup" / "channel"
+MAX_BACKUPS_PER_SERVER = 1
 _CEF_DIR_NAME = "CefView"
 _SWITCH_MARKER = ".azp_switching"
 _CONFIG_MANIFEST_PATH = "mj_sdk/res/app_config.dat"
@@ -77,6 +78,128 @@ def _dir_files_map(root: Path) -> dict[str, tuple[int, Path]]:
             rel = fp.relative_to(root).as_posix().lower()
             entries[rel] = (fp.stat().st_size, fp)
     return entries
+
+
+def _dir_subdirs_set(root: Path) -> set[str]:
+    dirs: set[str] = set()
+    for dirpath, dirnames, _ in os.walk(root):
+        base = Path(dirpath)
+        for name in dirnames:
+            rel = (base / name).relative_to(root).as_posix().lower()
+            dirs.add(rel)
+    return dirs
+
+
+def _dir_tree_matches(src_dir: Path, dst_dir: Path) -> bool:
+    """比较两个目录的完整结构与内容（含空子目录、文件路径、大小与 SHA-256）。"""
+    if not src_dir.is_dir() or not dst_dir.is_dir():
+        return False
+    try:
+        if _dir_subdirs_set(src_dir) != _dir_subdirs_set(dst_dir):
+            return False
+        src_map = _dir_files_map(src_dir)
+        dst_map = _dir_files_map(dst_dir)
+    except OSError:
+        return False
+    if src_map.keys() != dst_map.keys():
+        return False
+    for rel, (src_size, src_fp) in src_map.items():
+        dst_size, dst_fp = dst_map[rel]
+        if src_size != dst_size:
+            return False
+        try:
+            if _file_sha256(src_fp) != _file_sha256(dst_fp):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _snapshot_matches(cfg: Path, sdk: Path, backup: Path) -> bool:
+    """检查已有渠道备份快照是否与当前客户端的 app_config.dat + Plugins/mj_sdk 完全一致。"""
+    bak_cfg = backup / "app_config.dat"
+    bak_sdk = backup / "Plugins_mj_sdk"
+    if not bak_cfg.is_file() or not bak_sdk.is_dir():
+        return False
+    try:
+        if cfg.stat().st_size != bak_cfg.stat().st_size:
+            return False
+        if _file_sha256(cfg) != _file_sha256(bak_cfg):
+            return False
+    except OSError:
+        return False
+    return _dir_tree_matches(sdk, bak_sdk)
+
+
+def list_backups(server: str, backup_dir: Path = BACKUP_DIR) -> list[Path]:
+    """按从旧到新列出指定渠道的已有备份快照目录。"""
+    sroot = backup_dir / server
+    if not sroot.is_dir():
+        return []
+    try:
+        dirs = [p for p in sroot.iterdir() if p.is_dir()]
+    except OSError:
+        return []
+    return sorted(dirs, key=lambda p: p.name)
+
+
+def prune_backups(
+    backup_dir: Path = BACKUP_DIR,
+    *,
+    server: str | None = None,
+    keep: int = MAX_BACKUPS_PER_SERVER,
+    dry: bool = False,
+) -> dict:
+    """清理多余的历史渠道备份，每个渠道仅保留最新 keep 份。"""
+    targets = (server,) if server else SERVERS
+    keep_n = max(0, int(keep))
+    stale: list[Path] = []
+    for srv in targets:
+        existing = list_backups(srv, backup_dir)
+        if keep_n == 0:
+            stale.extend(existing)
+        elif len(existing) > keep_n:
+            stale.extend(existing[:-keep_n])
+
+    removed = 0
+    total_bytes = 0
+    errors: list[str] = []
+    for path in stale:
+        dir_bytes = 0
+        try:
+            for sub in path.rglob("*"):
+                if sub.is_file():
+                    try:
+                        dir_bytes += sub.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        if dry:
+            total_bytes += dir_bytes
+            removed += 1
+            continue
+        try:
+            shutil.rmtree(path)
+            total_bytes += dir_bytes
+            removed += 1
+        except OSError as exc:
+            errors.append(f"删不掉渠道备份 {path.name}：{exc}")
+
+    if not dry:
+        for srv in targets:
+            sroot = backup_dir / srv
+            if sroot.is_dir():
+                try:
+                    sroot.rmdir()
+                except OSError:
+                    pass
+    return {
+        "matched": len(stale),
+        "removed": removed,
+        "bytes": total_bytes,
+        "errors": errors,
+    }
 
 
 def _cefview_matches(src_cef: Path, dst_cef: Path) -> bool:
@@ -545,11 +668,21 @@ def switch(game_root: Path, from_server: str, to_server: str,
             _stage_and_commit_source(cfg, sdk, source_dir / from_server)
             refreshed_source = True
 
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup = backup_dir / from_server / stamp
-    backup.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(cfg, backup / "app_config.dat")
-    shutil.copytree(sdk, backup / "Plugins_mj_sdk", dirs_exist_ok=True)
+    existing_backups = list_backups(from_server, backup_dir)
+    reused_backup = False
+    if existing_backups and _snapshot_matches(cfg, sdk, existing_backups[-1]):
+        backup = existing_backups[-1]
+        reused_backup = True
+    else:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = backup_dir / from_server / stamp
+        suffix = 1
+        while backup.exists():
+            backup = backup_dir / from_server / f"{stamp}.{suffix}"
+            suffix += 1
+        backup.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cfg, backup / "app_config.dat")
+        shutil.copytree(sdk, backup / "Plugins_mj_sdk", dirs_exist_ok=True)
     backup_had_marker = (backup / "Plugins_mj_sdk" / _SWITCH_MARKER).exists()
     if journal is not None:
         journal.backup(cfg)
@@ -573,10 +706,14 @@ def switch(game_root: Path, from_server: str, to_server: str,
             pass
         raise
 
+    # 切换成功后自动收敛同渠道旧备份，避免反复切换堆积重复 CefView 副本
+    prune_backups(backup_dir, server=from_server, keep=MAX_BACKUPS_PER_SERVER)
+
     if details is not None:
         details["incremental"] = incremental
         details["refreshed_source"] = refreshed_source
         details["repaired_mismatch"] = not info["consistent"]
+        details["reused_backup"] = reused_backup
     return backup
 
 
